@@ -180,6 +180,7 @@ import java.io.FileInputStream
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
 
@@ -465,6 +466,10 @@ class ChatService(
     private val contextSummaryInProgressConversations = ConcurrentHashMap.newKeySet<Uuid>()
 
     private val keepAliveActiveGenerationCount = AtomicInteger(0)
+
+    // 用户手动取消或发生网络错误后置位，待下次发起生成前清理连接池中的闲置连接，
+    // 防止已假死的 HTTP/2 连接在取消单个流后仍被重试复用。
+    private val pendingConnectionPoolEviction = AtomicBoolean(false)
 
     private val olderHistoryLoadMutexes = ConcurrentHashMap<Uuid, Mutex>()
 
@@ -1406,8 +1411,27 @@ class ChatService(
     ): Boolean {
         val job = getGenerationJob(conversationId) ?: return false
         generationCancelReasons[conversationId] = reason
+        if (reason == GenerationCancelReason.USER) {
+            markConnectionPoolEvictionPending(evictNow = false)
+        }
         job.cancel()
         return true
+    }
+
+    private fun markConnectionPoolEvictionPending(evictNow: Boolean) {
+        pendingConnectionPoolEviction.set(true)
+        if (evictNow) {
+            appScope.launch(Dispatchers.IO) {
+                runCatching { okHttpClient.connectionPool.evictAll() }
+            }
+        }
+    }
+
+    private suspend fun evictIdleConnectionsIfPending() {
+        if (!pendingConnectionPoolEviction.compareAndSet(true, false)) return
+        withContext(Dispatchers.IO) {
+            runCatching { okHttpClient.connectionPool.evictAll() }
+        }
     }
 
     private fun consumeGenerationCancelReason(conversationId: Uuid): GenerationCancelReason? {
@@ -2476,6 +2500,7 @@ class ChatService(
         }
 
         runCatching {
+            evictIdleConnectionsIfPending()
             val conversation = getConversationFlow(conversationId).value
 
             // reset suggestions
@@ -3036,6 +3061,7 @@ class ChatService(
         }.onFailure {
             if (networkAutoContinueTriggered) {
                 // onCompletion 已判别命中网络波动续写，跳过 interrupted 收尾，此处执行续写。
+                markConnectionPoolEvictionPending(evictNow = false)
                 val finalConversation = getConversationFlow(conversationId).value
                 val candidate = resolveContinueCandidate(finalConversation)
                 if (candidate != null && candidate.message.getToolCalls().isEmpty()) {
@@ -3068,6 +3094,9 @@ class ChatService(
                 generationCancelReason
             }
             val isUserCancelled = it is CancellationException && resolvedCancelReason == GenerationCancelReason.USER
+            if (isUserCancelled || it.shouldAutoContinueOnNetworkError()) {
+                markConnectionPoolEvictionPending(evictNow = true)
+            }
             if (useLiveUpdate) {
                 liveUpdateStates.remove(conversationId)
                 if (it is CancellationException) {

@@ -36,6 +36,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.sync.ObjectStorageSync
 import me.rerere.rikkahub.data.sync.WebdavSync
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -44,6 +45,29 @@ import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+internal const val DEFAULT_OKHTTP_PING_INTERVAL_SECONDS = 20L
+internal const val DEFAULT_OKHTTP_MAX_REQUESTS = 64
+internal const val DEFAULT_OKHTTP_MAX_REQUESTS_PER_HOST = 16
+
+internal fun OkHttpClient.Builder.applyAppNetworkDefaults(): OkHttpClient.Builder {
+    return connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.MINUTES)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        // HTTP/2 心跳保活：底层 TCP 半断开/假死时可快速感知并踢出连接池，避免后续重试复用死连接；
+        // 健康连接上的慢思考模型会正常回复 PING ACK，不受此间隔影响。
+        .pingInterval(DEFAULT_OKHTTP_PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
+        // 提高单域名并发上限（默认 5），避免取消后尚未彻底退出的旧流或并发请求堵住同一域名的新请求。
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = DEFAULT_OKHTTP_MAX_REQUESTS
+                maxRequestsPerHost = DEFAULT_OKHTTP_MAX_REQUESTS_PER_HOST
+            }
+        )
+        .followSslRedirects(true)
+        .followRedirects(true)
+        .retryOnConnectionFailure(true)
+}
 
 val dataSourceModule = module {
     single { me.rerere.rikkahub.data.interactive.InteractiveScriptRunner(get()) }
@@ -244,12 +268,7 @@ val dataSourceModule = module {
         val acceptLang = AcceptLanguageBuilder.fromAndroid(get())
             .build()
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.MINUTES)
-            .writeTimeout(120, TimeUnit.SECONDS)
-            .followSslRedirects(true)
-            .followRedirects(true)
-            .retryOnConnectionFailure(true)
+            .applyAppNetworkDefaults()
             .addInterceptor { chain ->
                 val original = chain.request()
                 val builder = original.newBuilder()

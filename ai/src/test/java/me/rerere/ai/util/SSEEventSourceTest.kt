@@ -1,5 +1,7 @@
 package me.rerere.ai.util
 
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
@@ -7,7 +9,9 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
+import okio.Timeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -113,6 +117,56 @@ class SSEEventSourceTest {
         source.processResponse(response(body = "{\"ok\":true}", contentType = null))
 
         assertTrue(failure is IllegalStateException)
+    }
+
+    @Test
+    fun `cancel before connect cancels call without enqueuing`() {
+        val fakeCall = FakeCall(request)
+        val source = SSEEventSource(
+            request = request,
+            listener = object : EventSourceListener() {},
+        )
+
+        source.cancel()
+        source.connect(Call.Factory { fakeCall })
+
+        assertTrue(fakeCall.canceled)
+        assertFalse(fakeCall.enqueued)
+    }
+
+    @Test
+    fun `cancel after connect cancels underlying call`() {
+        val fakeCall = FakeCall(request)
+        val source = SSEEventSource(
+            request = request,
+            listener = object : EventSourceListener() {},
+        )
+
+        source.connect(Call.Factory { fakeCall })
+        source.cancel()
+
+        assertTrue(fakeCall.enqueued)
+        assertTrue(fakeCall.canceled)
+    }
+
+    private class FakeCall(
+        private val req: Request,
+    ) : Call {
+        var enqueued = false
+        var canceled = false
+
+        override fun request(): Request = req
+        override fun execute(): Response = error("unused")
+        override fun enqueue(responseCallback: Callback) {
+            enqueued = true
+        }
+        override fun cancel() {
+            canceled = true
+        }
+        override fun isExecuted(): Boolean = enqueued
+        override fun isCanceled(): Boolean = canceled
+        override fun timeout(): Timeout = Timeout.NONE
+        override fun clone(): Call = FakeCall(req)
     }
 
     private fun response(

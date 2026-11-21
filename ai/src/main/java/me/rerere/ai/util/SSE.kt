@@ -17,16 +17,20 @@ class SSEEventSource(
 ) : EventSource,
     ServerSentEventReader.Callback,
     Callback {
+    @Volatile
     private var call: Call? = null
 
     @Volatile
     private var canceled = false
 
     fun connect(callFactory: Call.Factory) {
-        call =
-            callFactory.newCall(request).apply {
-                enqueue(this@SSEEventSource)
-            }
+        val newCall = callFactory.newCall(request)
+        call = newCall
+        if (canceled) {
+            newCall.cancel()
+            return
+        }
+        newCall.enqueue(this)
     }
 
     override fun onResponse(
