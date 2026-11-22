@@ -69,6 +69,8 @@ import me.rerere.rikkahub.ui.pages.backup.BackupPage
 import me.rerere.rikkahub.ui.pages.chat.ChatPage
 import me.rerere.rikkahub.ui.pages.developer.DeveloperPage
 import me.rerere.rikkahub.ui.pages.imggen.ImageGenPage
+import me.rerere.rikkahub.ui.pages.mediacreation.MediaCreationPage
+import me.rerere.rikkahub.ui.pages.mediacreation.MediaCreationSessionsPage
 import me.rerere.rikkahub.ui.pages.logs.RequestLogDetailPage
 import me.rerere.rikkahub.ui.pages.logs.RequestLogsOverviewPage
 import me.rerere.rikkahub.ui.pages.menu.MenuPage
@@ -80,6 +82,8 @@ import me.rerere.rikkahub.ui.pages.setting.SettingCustomToolPromptsPage
 import me.rerere.rikkahub.ui.pages.setting.SettingDisplayPage
 
 import me.rerere.rikkahub.ui.pages.setting.SettingMcpPage
+import me.rerere.rikkahub.ui.pages.setting.SettingMediaPage
+import me.rerere.rikkahub.ui.pages.setting.SettingMediaProviderDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingModelPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPage
 import me.rerere.rikkahub.ui.pages.setting.SettingProviderDetailPage
@@ -159,6 +163,7 @@ class RouteActivity : ComponentActivity() {
     private var pendingConversationId by mutableStateOf<String?>(null)
     private var pendingDirectChat by mutableStateOf<DirectChatData?>(null)
     private var pendingWebServerSettings by mutableStateOf(false)
+    private var pendingMediaSessionId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -188,6 +193,7 @@ class RouteActivity : ComponentActivity() {
             TextSelectionHandler(navStack)
             NotificationHandler(navStack)
             WebServerSettingsHandler(navStack)
+            MediaCreationSessionHandler(navStack)
             RikkahubTheme {
                 setSingletonImageLoaderFactory { context ->
                     ImageLoader.Builder(context)
@@ -280,6 +286,22 @@ class RouteActivity : ComponentActivity() {
             if (pending) {
                 pendingWebServerSettings = false
                 navBackStack.navigate(Screen.SettingWeb)
+            }
+        }
+    }
+
+    @Composable
+    private fun MediaCreationSessionHandler(navBackStack: NavHostController) {
+        val sessionId = pendingMediaSessionId
+        LaunchedEffect(sessionId) {
+            if (!sessionId.isNullOrBlank()) {
+                pendingMediaSessionId = null
+                val currentMediaId = runCatching {
+                    navBackStack.currentBackStackEntry?.toRoute<Screen.MediaCreation>()?.id
+                }.getOrNull()
+                if (currentMediaId != sessionId) {
+                    navBackStack.navigate(Screen.MediaCreation(sessionId))
+                }
             }
         }
     }
@@ -461,6 +483,13 @@ class RouteActivity : ComponentActivity() {
         if (intent?.getBooleanExtra("webServerSettings", false) == true ||
             intent?.action == "android.service.quicksettings.action.QS_TILE_PREFERENCES") {
             pendingWebServerSettings = true
+        }
+
+        val mediaSessionId = intent?.getStringExtra(
+            me.rerere.rikkahub.service.MediaCreationForegroundService.EXTRA_MEDIA_SESSION_ID
+        )?.let { raw -> runCatching { Uuid.parse(raw) }.getOrNull()?.toString() }
+        if (mediaSessionId != null) {
+            pendingMediaSessionId = mediaSessionId
         }
     }
 
@@ -645,6 +674,24 @@ class RouteActivity : ComponentActivity() {
                         ImageGenPage()
                     }
 
+                    composable<Screen.MediaCreationSessions> {
+                        MediaCreationSessionsPage()
+                    }
+
+                    composable<Screen.MediaCreation> { backStackEntry ->
+                        val route = backStackEntry.toRoute<Screen.MediaCreation>()
+                        val validId = remember(route.id) {
+                            runCatching { Uuid.parse(route.id) }.getOrNull()?.toString()
+                        }
+                        if (validId != null) {
+                            MediaCreationPage(id = validId)
+                        } else {
+                            LaunchedEffect(route.id) {
+                                navBackStack.popBackStack()
+                            }
+                        }
+                    }
+
                     composable<Screen.WebView> { backStackEntry ->
                         val route = backStackEntry.toRoute<Screen.WebView>()
                         WebViewPage(route.url, route.content)
@@ -689,6 +736,24 @@ class RouteActivity : ComponentActivity() {
 
                     composable<Screen.SettingTTS> {
                         SettingTTSPage()
+                    }
+
+                    composable<Screen.SettingMedia> {
+                        SettingMediaPage()
+                    }
+
+                    composable<Screen.SettingMediaProviderDetail> { backStackEntry ->
+                        val route = backStackEntry.toRoute<Screen.SettingMediaProviderDetail>()
+                        val validId = remember(route.providerId) {
+                            runCatching { Uuid.parse(route.providerId) }.getOrNull()
+                        }
+                        if (validId != null) {
+                            SettingMediaProviderDetailPage(id = validId)
+                        } else {
+                            LaunchedEffect(route.providerId) {
+                                navBackStack.popBackStack()
+                            }
+                        }
                     }
 
                     composable<Screen.SettingMcp> {
@@ -840,6 +905,12 @@ sealed interface Screen {
     data object ImageGen : Screen
 
     @Serializable
+    data object MediaCreationSessions : Screen
+
+    @Serializable
+    data class MediaCreation(val id: String) : Screen
+
+    @Serializable
     data class WebView(val url: String = "", val content: String = "") : Screen
 
     @Serializable
@@ -871,6 +942,12 @@ sealed interface Screen {
 
     @Serializable
     data object SettingTTS : Screen
+
+    @Serializable
+    data object SettingMedia : Screen
+
+    @Serializable
+    data class SettingMediaProviderDetail(val providerId: String) : Screen
 
     @Serializable
     data object SettingMcp : Screen

@@ -1,0 +1,2 @@
+-keep class me.rerere.mediagen.model.** { *; }
+-keep class me.rerere.mediagen.provider.MediaGenerationProviderSetting** { *; }

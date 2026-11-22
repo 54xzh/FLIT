@@ -140,6 +140,11 @@
         android:foregroundServiceType="dataSync" />
 
     <service
+        android:name=".service.MediaCreationForegroundService"
+        android:exported="false"
+        android:foregroundServiceType="dataSync" />
+
+    <service
         android:name=".service.WebServerTileService"
         android:label="@string/tile_web_server_label"
         android:icon="@drawable/ic_tile_web_server"

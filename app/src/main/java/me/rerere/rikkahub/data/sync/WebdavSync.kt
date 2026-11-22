@@ -175,6 +175,7 @@ private val FILES_DIR_BACKUP_PATHS = listOf(
     "chat_uploads",
     "avatars",
     "images",
+    "media_creation",
     "skills",
     "python/wheels",
     "custom_fonts",

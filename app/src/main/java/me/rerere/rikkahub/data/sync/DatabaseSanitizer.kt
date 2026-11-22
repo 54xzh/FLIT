@@ -40,6 +40,10 @@ object DatabaseSanitizer {
         "memory_summary_state",
         "memory_summary_changes",
         "memory_consolidation_records",
+        // 媒体创作：按父表 -> 子表顺序恢复，保证外键约束合法
+        "media_creation_session",
+        "media_creation_node",
+        "media_creation_record",
     )
 
     data class SanitizationResult(

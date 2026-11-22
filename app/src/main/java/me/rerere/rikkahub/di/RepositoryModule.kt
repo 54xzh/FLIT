@@ -5,6 +5,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.ProjectRepository
 import me.rerere.rikkahub.data.repository.CachedOpenRouterModelCapabilityProvider
 import me.rerere.rikkahub.data.repository.GenMediaRepository
+import me.rerere.rikkahub.data.repository.MediaCreationRepository
 import me.rerere.rikkahub.data.repository.LorebookEntryRevisionRepository
 import me.rerere.rikkahub.data.repository.KeywordMemoryTokenizer
 import me.rerere.rikkahub.data.repository.MemoryRepository
@@ -71,6 +72,15 @@ val repositoryModule = module {
 
     single {
         GenMediaRepository(get())
+    }
+
+    single {
+        MediaCreationRepository(
+            context = get(),
+            database = get(),
+            dao = get(),
+            json = get(),
+        )
     }
 
     single {

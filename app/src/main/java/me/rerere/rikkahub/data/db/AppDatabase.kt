@@ -22,6 +22,7 @@ import me.rerere.rikkahub.data.db.dao.DailyActivityDAO
 import me.rerere.rikkahub.data.db.dao.EmbeddingCacheDAO
 import me.rerere.rikkahub.data.db.dao.LorebookEntryRevisionDao
 import me.rerere.rikkahub.data.db.dao.GenMediaDAO
+import me.rerere.rikkahub.data.db.dao.MediaCreationDAO
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.dao.MemoryConsolidationDao
 import me.rerere.rikkahub.data.db.dao.MemorySummaryDao
@@ -42,6 +43,9 @@ import me.rerere.rikkahub.data.db.entity.DailyActivityEntity
 import me.rerere.rikkahub.data.db.entity.EmbeddingCacheEntity
 import me.rerere.rikkahub.data.db.entity.GenMediaEntity
 import me.rerere.rikkahub.data.db.entity.LorebookEntryRevisionEntity
+import me.rerere.rikkahub.data.db.entity.MediaCreationNodeEntity
+import me.rerere.rikkahub.data.db.entity.MediaCreationRecordEntity
+import me.rerere.rikkahub.data.db.entity.MediaCreationSessionEntity
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
 import me.rerere.rikkahub.data.db.entity.MemoryConsolidationClaimEntity
 import me.rerere.rikkahub.data.db.entity.MemoryConsolidationRecordEntity
@@ -96,8 +100,11 @@ import me.rerere.rikkahub.utils.JsonInstant
         MemoryConsolidationClaimEntity::class,
         LocalModelEntity::class,
         ProjectEntity::class,
+        MediaCreationSessionEntity::class,
+        MediaCreationNodeEntity::class,
+        MediaCreationRecordEntity::class,
     ],
-    version = 58,
+    version = 59,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -196,8 +203,73 @@ abstract class AppDatabase : RoomDatabase() {
 
     abstract fun localModelDao(): LocalModelDao
 
+    abstract fun mediaCreationDao(): MediaCreationDAO
+
     companion object {
         const val TAG = "AppDatabase"
+        val MIGRATION_58_59 = object : Migration(58, 59) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_creation_session` (
+                        `id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `draft` TEXT NOT NULL,
+                        `create_at` INTEGER NOT NULL,
+                        `update_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_creation_node` (
+                        `id` TEXT NOT NULL,
+                        `session_id` TEXT NOT NULL,
+                        `selected_record_id` TEXT NOT NULL,
+                        `create_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`session_id`) REFERENCES `media_creation_session`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_creation_node_session_id` ON `media_creation_node` (`session_id`)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_creation_record` (
+                        `id` TEXT NOT NULL,
+                        `session_id` TEXT NOT NULL,
+                        `node_id` TEXT NOT NULL,
+                        `provider_id` TEXT NOT NULL,
+                        `provider_name` TEXT NOT NULL,
+                        `model_id` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `prompt` TEXT NOT NULL,
+                        `params` TEXT NOT NULL,
+                        `inputs` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `task_id` TEXT,
+                        `error` TEXT,
+                        `outputs` TEXT NOT NULL,
+                        `create_at` INTEGER NOT NULL,
+                        `update_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`session_id`) REFERENCES `media_creation_session`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`node_id`) REFERENCES `media_creation_node`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_creation_record_session_id` ON `media_creation_record` (`session_id`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_creation_record_node_id` ON `media_creation_record` (`node_id`)"
+                )
+                Log.i(TAG, "migrate: migrate from 58 to 59 success")
+            }
+        }
         val MIGRATION_57_58 = object : Migration(57, 58) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 fun existingColumns(table: String): Set<String> {

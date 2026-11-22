@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.migration.WorkspaceMigration
 import me.rerere.rikkahub.data.migration.SkillUuidMigration
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.AutoBackupScheduler
+import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.service.ModelNameGenerationService
 import me.rerere.rikkahub.service.MemorySummaryRequirementChangeService
 import me.rerere.rikkahub.service.WelcomePhrasesService
@@ -230,6 +231,17 @@ val appModule = module {
             chatService = get(),
             conversationRepo = get(),
             settingsStore = get(),
+        )
+    }
+
+    single {
+        MediaCreationService(
+            context = get(),
+            appScope = get(),
+            settingsStore = get(),
+            repository = get(),
+            manager = get(),
+            okHttpClient = get(),
         )
     }
 }

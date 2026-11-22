@@ -41,6 +41,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.normalizeProviderApiKeys
 import me.rerere.ai.provider.syncEnabledApiKeysToLegacyField
+import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LEARNING_MODE_PROMPT
@@ -320,6 +321,9 @@ class SettingsStore(
         // TTS
         val TTS_PROVIDERS = stringPreferencesKey("tts_providers")
         val SELECTED_TTS_PROVIDER = stringPreferencesKey("selected_tts_provider")
+
+        // 媒体生成
+        val MEDIA_GENERATION_PROVIDERS = stringPreferencesKey("media_generation_providers")
 
         // Web Server
         val WEB_SERVER_ENABLED = booleanPreferencesKey("web_server_enabled")
@@ -618,6 +622,11 @@ class SettingsStore(
                 } ?: emptyList(),
                 selectedTTSProviderId = preferences[SELECTED_TTS_PROVIDER]?.let { Uuid.parse(it) }
                     ?: DEFAULT_SYSTEM_TTS_ID,
+                mediaGenerationProviders = preferences[MEDIA_GENERATION_PROVIDERS]?.let { raw ->
+                    runCatching {
+                        JsonInstant.decodeFromString<List<MediaGenerationProviderSetting>>(raw)
+                    }.getOrDefault(emptyList())
+                } ?: emptyList(),
                 consolidationWorkerIntervalMinutes = preferences[CONSOLIDATION_WORKER_INTERVAL] ?: 15,
                 consolidationRequiresDeviceIdle = preferences[CONSOLIDATION_REQUIRES_DEVICE_IDLE] ?: false,
                 webServerEnabled = preferences[WEB_SERVER_ENABLED] == true,
@@ -767,6 +776,7 @@ class SettingsStore(
                 groupChatTemplates = dedupedGroupChats,
                 chatTarget = sanitizedChatTarget,
                 ttsProviders = settings.ttsProviders.distinctBy { it.id },
+                mediaGenerationProviders = settings.mediaGenerationProviders.distinctBy { it.id },
                 favoriteModels = settings.favoriteModels.filter { uuid ->
                     settings.providers.flatMap { it.models }.any { it.id == uuid }
                 }
@@ -1057,6 +1067,9 @@ class SettingsStore(
                 finalSettingsToSave.selectedTTSProviderId?.let {
                     preferences[SELECTED_TTS_PROVIDER] = it.toString()
                 } ?: preferences.remove(SELECTED_TTS_PROVIDER)
+                preferences[MEDIA_GENERATION_PROVIDERS] = JsonInstant.encodeToString(
+                    finalSettingsToSave.mediaGenerationProviders
+                )
 
                 preferences[CONSOLIDATION_WORKER_INTERVAL] = finalSettingsToSave.consolidationWorkerIntervalMinutes
                 preferences[CONSOLIDATION_REQUIRES_DEVICE_IDLE] = finalSettingsToSave.consolidationRequiresDeviceIdle
@@ -1338,6 +1351,7 @@ data class Settings(
     val objectStorageConfig: ObjectStorageConfig = ObjectStorageConfig(),
     val ttsProviders: List<TTSProviderSetting> = DEFAULT_TTS_PROVIDERS,
     val selectedTTSProviderId: Uuid = DEFAULT_SYSTEM_TTS_ID,
+    val mediaGenerationProviders: List<MediaGenerationProviderSetting> = emptyList(),
     val consolidationWorkerIntervalMinutes: Int = 15,
     val consolidationRequiresDeviceIdle: Boolean = false,
 

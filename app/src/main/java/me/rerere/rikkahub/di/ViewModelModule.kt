@@ -12,6 +12,8 @@ import me.rerere.rikkahub.ui.pages.backup.BackupVM
 import me.rerere.rikkahub.ui.pages.chat.ChatVM
 import me.rerere.rikkahub.ui.pages.developer.DeveloperVM
 import me.rerere.rikkahub.ui.pages.imggen.ImgGenVM
+import me.rerere.rikkahub.ui.pages.mediacreation.MediaCreationSessionsVM
+import me.rerere.rikkahub.ui.pages.mediacreation.MediaCreationVM
 import me.rerere.rikkahub.ui.pages.logs.RequestLogsVM
 import me.rerere.rikkahub.ui.pages.logs.RequestLogDetailVM
 import me.rerere.rikkahub.ui.pages.setting.SettingVM
@@ -95,6 +97,17 @@ val viewModelModule = module {
     }
     viewModelOf(::BackupVM)
     viewModelOf(::ImgGenVM)
+    viewModelOf(::MediaCreationSessionsVM)
+    viewModel<MediaCreationVM> { params ->
+        MediaCreationVM(
+            id = params.get(),
+            context = get(),
+            settingsStore = get(),
+            repository = get(),
+            service = get(),
+            appScope = get(),
+        )
+    }
     viewModelOf(::RequestLogsVM)
     viewModel<RequestLogDetailVM> {
         RequestLogDetailVM(

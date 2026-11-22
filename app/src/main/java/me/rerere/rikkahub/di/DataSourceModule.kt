@@ -118,6 +118,7 @@ val dataSourceModule = module {
                 AppDatabase.MIGRATION_55_56,
                 AppDatabase.MIGRATION_56_57,
                 AppDatabase.MIGRATION_57_58,
+                AppDatabase.MIGRATION_58_59,
             )
             .build()
     }
@@ -214,6 +215,14 @@ val dataSourceModule = module {
 
     single {
         get<AppDatabase>().localModelDao()
+    }
+
+    single {
+        get<AppDatabase>().mediaCreationDao()
+    }
+
+    single {
+        me.rerere.mediagen.provider.MediaGenerationManager(client = get())
     }
 
     single { LocalRuntimeManager(context = get(), appScope = get<AppScope>()) }
