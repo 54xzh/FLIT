@@ -11,6 +11,8 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class GeminiLiveEndpointResolverTest {
+    private val parser = Json { ignoreUnknownKeys = true }
+
     @Test
     fun `resolves Gemini Developer API default endpoint`() = runBlocking {
         val setting = ProviderSetting.Google(
@@ -173,7 +175,7 @@ class GeminiLiveEndpointResolverTest {
               "projectId": "p1"
             }
         """.trimIndent()
-        val decoded = Json { ignoreUnknownKeys = true }
+        val decoded = parser
             .decodeFromString(ProviderSetting.serializer(), legacyJson) as ProviderSetting.Google
 
         assertEquals("global", decoded.location)

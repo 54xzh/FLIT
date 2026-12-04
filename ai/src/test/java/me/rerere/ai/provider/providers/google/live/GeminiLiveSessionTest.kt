@@ -245,5 +245,42 @@ class GeminiLiveSessionTest {
         assertEquals(0, wsClient.readTimeoutMillis)
         assertEquals(0, wsClient.callTimeoutMillis)
         assertEquals(15_000, wsClient.pingIntervalMillis)
+
+        // Default token provider is cached per proxy configuration
+        val tp1 = liveClient.resolveTokenProvider(ProviderProxy.None)
+        val tp2 = liveClient.resolveTokenProvider(ProviderProxy.None)
+        assertTrue(tp1 === tp2)
+    }
+
+    @Test
+    fun `connect can be retried after an initial failure without hanging`() = runBlocking {
+        val transport = FakeTransport(autoOpen = true)
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(modelId = "gemini-4-live"),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            handshakeTimeoutMillis = 5_000L,
+            reconnectDelayMillis = { 0L },
+        )
+
+        // First connect fails before setupComplete
+        val firstAttempt = async(Dispatchers.Unconfined) {
+            runCatching { session.connect() }
+        }
+        assertEquals(1, transport.connections.size)
+        transport.connections[0].simulateFailure(IOException("transient handshake error"))
+        val firstResult = withTimeout(2_000L) { firstAttempt.await() }
+        assertTrue(firstResult.isFailure)
+        assertTrue(session.state.value is GeminiLiveConnectionState.Error)
+
+        // Retry connect opens a second socket and completes cleanly on setupComplete
+        val secondAttempt = async(Dispatchers.Unconfined) { session.connect() }
+        assertEquals(2, transport.connections.size)
+        transport.connections[1].simulateMessage("""{"setupComplete": {}}""")
+        withTimeout(2_000L) { secondAttempt.await() }
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+
+        session.close()
     }
 }

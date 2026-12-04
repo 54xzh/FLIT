@@ -8,6 +8,7 @@ import me.rerere.ai.provider.providers.vertex.ServiceAccountTokenProvider
 import me.rerere.ai.util.KeyRoulette
 import me.rerere.ai.util.configureClientWithProxy
 import okhttp3.OkHttpClient
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -19,8 +20,7 @@ import java.util.concurrent.TimeUnit
 class GeminiLiveClient(
     private val baseHttpClient: OkHttpClient,
     private val keyRoulette: KeyRoulette = KeyRoulette.default(),
-    private val serviceAccountTokenProvider: ServiceAccountTokenProvider =
-        ServiceAccountTokenProvider(baseHttpClient),
+    private val serviceAccountTokenProvider: ServiceAccountTokenProvider? = null,
     private val transportFactory: ((OkHttpClient) -> LiveWebSocketTransport)? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val pingIntervalMillis: Long = DEFAULT_PING_INTERVAL_MILLIS,
@@ -28,6 +28,8 @@ class GeminiLiveClient(
     private val maxReconnectAttempts: Int = GeminiLiveSession.DEFAULT_MAX_RECONNECT_ATTEMPTS,
     private val reconnectDelayMillis: (Int) -> Long = GeminiLiveSession.DEFAULT_RECONNECT_DELAY_MILLIS,
 ) {
+    private val defaultTokenProviders = ConcurrentHashMap<ProviderProxy, ServiceAccountTokenProvider>()
+
     internal fun buildWebSocketClient(proxy: ProviderProxy): OkHttpClient {
         return baseHttpClient
             .configureClientWithProxy(proxy)
@@ -36,6 +38,13 @@ class GeminiLiveClient(
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(pingIntervalMillis, TimeUnit.MILLISECONDS)
             .build()
+    }
+
+    internal fun resolveTokenProvider(proxy: ProviderProxy): ServiceAccountTokenProvider {
+        serviceAccountTokenProvider?.let { return it }
+        return defaultTokenProviders.computeIfAbsent(proxy) { targetProxy ->
+            ServiceAccountTokenProvider(baseHttpClient.configureClientWithProxy(targetProxy))
+        }
     }
 
     /**
@@ -50,6 +59,7 @@ class GeminiLiveClient(
         val wsHttpClient = buildWebSocketClient(providerSetting.proxy)
         val transport = transportFactory?.invoke(wsHttpClient)
             ?: OkHttpLiveWebSocketTransport(wsHttpClient)
+        val tokenProvider = resolveTokenProvider(providerSetting.proxy)
 
         return GeminiLiveSession(
             config = config,
@@ -60,7 +70,7 @@ class GeminiLiveClient(
                     customHeaders = config.customHeaders,
                     keyRoulette = keyRoulette,
                     fetchAccessToken = { email, privateKeyPem ->
-                        serviceAccountTokenProvider.fetchAccessToken(
+                        tokenProvider.fetchAccessToken(
                             serviceAccountEmail = email,
                             privateKeyPem = privateKeyPem,
                         )

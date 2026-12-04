@@ -64,7 +64,7 @@ class GeminiLiveSession internal constructor(
      * Throws [GeminiLiveException] (or the underlying failure) if handshake fails.
      */
     suspend fun connect() {
-        val deferred = synchronized(stateLock) {
+        val (deferred, generationToOpen) = synchronized(stateLock) {
             if (closedByClient) {
                 throw GeminiLiveException(
                     code = GeminiLiveErrorCode.SESSION_CLOSED,
@@ -74,22 +74,18 @@ class GeminiLiveSession internal constructor(
             if (_state.value is GeminiLiveConnectionState.Ready) {
                 return
             }
-            pendingConnectDeferred?.let { return@synchronized it }
-            CompletableDeferred<Unit>().also { newDeferred ->
-                pendingConnectDeferred = newDeferred
-                _state.value = GeminiLiveConnectionState.Connecting
+            pendingConnectDeferred?.let { existing ->
+                return@synchronized existing to null
             }
+            val newDeferred = CompletableDeferred<Unit>()
+            pendingConnectDeferred = newDeferred
+            activeGeneration += 1
+            _state.value = GeminiLiveConnectionState.Connecting
+            newDeferred to activeGeneration
         }
 
-        val isInitiator = synchronized(stateLock) {
-            pendingConnectDeferred === deferred && activeGeneration == 0L
-        }
-        if (isInitiator) {
-            val generation = synchronized(stateLock) {
-                activeGeneration += 1
-                activeGeneration
-            }
-            openConnection(generation = generation, isReconnect = false)
+        if (generationToOpen != null) {
+            openConnection(generation = generationToOpen, isReconnect = false)
         }
 
         deferred.await()
