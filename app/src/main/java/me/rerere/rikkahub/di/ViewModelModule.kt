@@ -41,7 +41,8 @@ val viewModelModule = module {
             updateChecker = get(),
             analytics = get(),
             appScope = get(),
-            modelQuotaRepo = get()
+            modelQuotaRepo = get(),
+            liveSessionCoordinator = get(),
         )
     }
     viewModelOf(::SettingVM)

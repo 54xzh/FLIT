@@ -65,6 +65,9 @@ import me.rerere.rikkahub.data.repository.ModelQuotaRepository
 import me.rerere.rikkahub.data.repository.ProjectRepository
 import me.rerere.rikkahub.data.repository.QuotaUsageResult
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.live.LiveCallStatus
+import me.rerere.rikkahub.service.live.LiveSessionCoordinator
+import me.rerere.rikkahub.service.live.LiveSessionState
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import me.rerere.rikkahub.utils.UiState
@@ -93,6 +96,7 @@ class ChatVM(
     private val analytics: FirebaseAnalytics,
     private val appScope: me.rerere.rikkahub.AppScope,
     private val modelQuotaRepo: ModelQuotaRepository,
+    private val liveSessionCoordinator: LiveSessionCoordinator,
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     private val memoryConsolidationScheduler = MemoryConsolidationScheduler(context)
@@ -582,6 +586,65 @@ class ChatVM(
 
     // MCP管理器 (从ChatService获取)
     val mcpManager = chatService.mcpManager
+
+    // Gemini Live 实时语音会话状态（音频电平与实时字幕高频更新，仅在 LiveCallOverlay 内订阅）
+    val liveSessionState: StateFlow<LiveSessionState> = liveSessionCoordinator.state
+
+    // 粗粒度会话状态快照（仅状态或所属会话切换时发射，避免高频音频电平导致 ChatList 重组）
+    val isLiveCallActiveForCurrentConversation: StateFlow<Boolean> = liveSessionCoordinator.state
+        .map { it.isSessionRunning && it.conversationId == _conversationId }
+        .distinctUntilChanged()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            liveSessionCoordinator.state.value.let { it.isSessionRunning && it.conversationId == _conversationId },
+        )
+
+    val liveCallOverlayStatus: StateFlow<Pair<LiveCallStatus, Uuid?>> = liveSessionCoordinator.state
+        .map { it.status to it.conversationId }
+        .distinctUntilChanged()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            liveSessionCoordinator.state.value.let { it.status to it.conversationId },
+        )
+
+    fun startLiveCall() {
+        val currentSettings = settings.value
+        val assistantId = currentSettings.assistants
+            .firstOrNull { it.id == conversation.value.assistantId }
+            ?.id
+            ?: currentSettings.assistantId
+        // 使用 appScope + Dispatchers.IO：离开聊天页时不能取消正在建立或进行中的实时通话
+        appScope.launch(Dispatchers.IO) {
+            liveSessionCoordinator.startSession(
+                conversationId = _conversationId,
+                assistantId = assistantId,
+            )
+        }
+    }
+
+    fun stopLiveCall() {
+        appScope.launch(Dispatchers.IO) {
+            liveSessionCoordinator.stopSession()
+        }
+    }
+
+    fun toggleLiveMute() {
+        liveSessionCoordinator.toggleMute()
+    }
+
+    fun toggleLiveSpeakerphone() {
+        liveSessionCoordinator.toggleSpeakerphone()
+    }
+
+    fun dismissLiveError() {
+        if (liveSessionCoordinator.state.value.status == LiveCallStatus.Error) {
+            appScope.launch(Dispatchers.IO) {
+                liveSessionCoordinator.stopSession()
+            }
+        }
+    }
 
     // 切换聊天目标（助手/群聊）。
     // 走 updateChatTarget 的「锁内读最新值再改写」路径，而不是整份组合期快照覆盖；

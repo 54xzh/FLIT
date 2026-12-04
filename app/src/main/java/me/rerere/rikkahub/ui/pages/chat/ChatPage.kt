@@ -1,7 +1,12 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -115,6 +120,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.service.selectWelcomePhrase
 import me.rerere.rikkahub.service.WelcomePhrasesService
+import me.rerere.rikkahub.service.live.LiveCallStatus
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.MessageInputStyle
@@ -647,6 +653,8 @@ private fun ChatPageContent(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val softwareKeyboardController = LocalSoftwareKeyboardController.current
+    val haptics = rememberPremiumHaptics(enabled = setting.displaySetting.enableUIHaptics)
     val welcomePhrasesService = koinInject<WelcomePhrasesService>()
     var previewMode by rememberSaveable { mutableStateOf(false) }
     var isTemporaryChat by rememberSaveable { mutableStateOf(false) }
@@ -664,6 +672,97 @@ private fun ChatPageContent(
     val quotaUsage by vm.quotaUsageFlow.collectAsStateWithLifecycle()
     val selectedProjectId by vm.selectedProjectId.collectAsStateWithLifecycle()
     val projects by vm.projects.collectAsStateWithLifecycle()
+    val isLiveCallActiveForCurrentConversation by vm.isLiveCallActiveForCurrentConversation.collectAsStateWithLifecycle()
+    val liveCallOverlayStatus by vm.liveCallOverlayStatus.collectAsStateWithLifecycle()
+    var livePanelPreference by rememberSaveable(conversation.id) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(liveCallOverlayStatus.first) {
+        if (liveCallOverlayStatus.first == LiveCallStatus.Idle) {
+            livePanelPreference = null
+        }
+    }
+    val liveOverlayMode = remember(liveCallOverlayStatus, conversation.id, livePanelPreference) {
+        resolveLiveCallOverlayMode(
+            status = liveCallOverlayStatus.first,
+            activeConversationId = liveCallOverlayStatus.second,
+            currentConversationId = conversation.id,
+            panelPreference = livePanelPreference,
+        )
+    }
+    BackHandler(enabled = liveOverlayMode == LiveCallOverlayMode.Expanded) {
+        if (liveCallOverlayStatus.first == LiveCallStatus.Error) {
+            vm.dismissLiveError()
+        } else {
+            livePanelPreference = false
+        }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            if (loadingJob != null) {
+                toaster.show(
+                    context.getString(R.string.live_call_wait_text_generation),
+                    type = ToastType.Warning,
+                )
+                return@rememberLauncherForActivityResult
+            }
+            val currentAssistant = setting.getAssistantById(conversation.assistantId)
+                ?: setting.getCurrentAssistant()
+            if (resolveAvailableLiveModel(setting, currentAssistant) == null) {
+                toaster.show(
+                    context.getString(R.string.live_call_no_model_configured),
+                    type = ToastType.Warning,
+                )
+                return@rememberLauncherForActivityResult
+            }
+            livePanelPreference = true
+            vm.startLiveCall()
+        } else {
+            toaster.show(
+                context.getString(R.string.live_call_mic_permission_denied),
+                type = ToastType.Warning,
+            )
+        }
+    }
+
+    fun requestLiveCallStart(fromRetry: Boolean = false) {
+        if (!fromRetry) {
+            haptics.perform(HapticPattern.Pop)
+        }
+        softwareKeyboardController?.hide()
+        val liveState = vm.liveSessionState.value
+        if (!fromRetry && liveState.isSessionRunning && liveState.conversationId == conversation.id) {
+            livePanelPreference = true
+            return
+        }
+        if (loadingJob != null) {
+            toaster.show(
+                context.getString(R.string.live_call_wait_text_generation),
+                type = ToastType.Warning,
+            )
+            return
+        }
+        val currentAssistant = setting.getAssistantById(conversation.assistantId)
+            ?: setting.getCurrentAssistant()
+        if (resolveAvailableLiveModel(setting, currentAssistant) == null) {
+            toaster.show(
+                context.getString(R.string.live_call_no_model_configured),
+                type = ToastType.Warning,
+            )
+            return
+        }
+        val hasMicPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMicPermission) {
+            livePanelPreference = true
+            vm.startLiveCall()
+        } else {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
     var initialEntryHandled by remember(conversation.id, initialSearchQuery) { mutableStateOf(false) }
     val conversationMessageCount = remember(conversation.totalMessageNodeCount, conversation.messageNodes.size) {
         LargeContextWarningPolicy.resolveMessageCount(conversation)
@@ -734,10 +833,16 @@ private fun ChatPageContent(
 
     val density = LocalDensity.current
     var chatInputHeightPx by remember { mutableStateOf(0) }
+    var liveOverlayHeightPx by remember { mutableStateOf(0) }
+    val activeBottomChromeHeightPx = if (liveOverlayMode == LiveCallOverlayMode.Expanded && liveOverlayHeightPx > 0) {
+        liveOverlayHeightPx
+    } else {
+        chatInputHeightPx
+    }
     val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val chatInputChromeHeightDp = remember(chatInputHeightPx, imeBottomPx, density) {
+    val chatInputChromeHeightDp = remember(activeBottomChromeHeightPx, imeBottomPx, density) {
         with(density) {
-            (chatInputHeightPx - imeBottomPx).coerceAtLeast(0).toDp()
+            (activeBottomChromeHeightPx - imeBottomPx).coerceAtLeast(0).toDp()
         }
     }
     val chatListBottomPadding = remember(chatInputChromeHeightDp) {
@@ -1670,197 +1775,221 @@ private fun ChatPageContent(
 
                 val messageInputStyle = setting.displaySetting.messageInputStyle
                 val useMinimalInput = messageInputStyle == MessageInputStyle.MINIMAL
+                val showChatInput = liveOverlayMode != LiveCallOverlayMode.Expanded
 
-                if (useMinimalInput) {
-                    MinimalChatInput(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .onSizeChanged { chatInputHeightPx = it.height },
-                        state = inputState,
-                        settings = setting,
-                        currentChatModel = currentChatModel,
-                        currentProject = activeProject,
-                        conversation = conversation,
-                        mcpManager = vm.mcpManager,
-                        uiMode = if (isGroupChatTemplate) ChatInputUiMode.GroupChat else ChatInputUiMode.Normal,
-                        chatSuggestions = conversation.chatSuggestions,
-                        onClickSuggestion = { suggestion ->
-                            if (currentChatModel != null) {
-                                requestSendScrollForNextUserMessage()
-                                vm.handleMessageSend(
-                                    listOf(me.rerere.ai.ui.UIMessagePart.Text(suggestion)),
-                                    isTemporaryChat = isTemporaryChat
-                                )
-                            } else {
-                                toaster.show("Please select a model first", type = ToastType.Error)
-                            }
-                        },
-                        onCancelClick = {
-                            vm.cancelGenerationByUser()
-                        },
-                        enableSearch = if (isGroupChatTemplate) false else enableWebSearch,
-                        onToggleSearch = {
-                            if (enableWebSearch) {
-                                vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Off)
-                            } else {
-                                // Turn on search - restore last selected external providers
-                                if (setting.searchServices.isNotEmpty()) {
-                                    val restored = lastExternalProviderIndices
-                                        .asSequence()
-                                        .filter { it >= 0 && it <= setting.searchServices.lastIndex }
-                                        .distinct()
-                                        .sorted()
-                                        .toList()
-                                        .ifEmpty {
-                                            listOf(setting.searchServiceSelected.coerceIn(0, setting.searchServices.lastIndex))
-                                        }
-
-                                    val mode = when (restored.size) {
-                                        0 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Off
-                                        1 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(restored.first())
-                                        else -> me.rerere.rikkahub.data.model.AssistantSearchMode.MultiProvider(restored)
-                                    }
-                                    vm.updateAssistantSearchMode(mode)
+                AnimatedVisibility(
+                    visible = showChatInput,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    enter = fadeIn(spring(dampingRatio = 0.6f, stiffness = 300f)),
+                    exit = fadeOut(spring(dampingRatio = 0.6f, stiffness = 300f)),
+                    label = "chat_input_live_overlay_swap",
+                ) {
+                    if (useMinimalInput) {
+                        MinimalChatInput(
+                            modifier = Modifier
+                                .onSizeChanged { chatInputHeightPx = it.height },
+                            state = inputState,
+                            settings = setting,
+                            currentChatModel = currentChatModel,
+                            currentProject = activeProject,
+                            conversation = conversation,
+                            mcpManager = vm.mcpManager,
+                            uiMode = if (isGroupChatTemplate) ChatInputUiMode.GroupChat else ChatInputUiMode.Normal,
+                            chatSuggestions = conversation.chatSuggestions,
+                            onClickSuggestion = { suggestion ->
+                                if (currentChatModel != null) {
+                                    requestSendScrollForNextUserMessage()
+                                    vm.handleMessageSend(
+                                        listOf(me.rerere.ai.ui.UIMessagePart.Text(suggestion)),
+                                        isTemporaryChat = isTemporaryChat
+                                    )
+                                } else {
+                                    toaster.show("Please select a model first", type = ToastType.Error)
                                 }
-                            }
-                        },
-                        onSendClick = { dispatchInput() },
-                        onLongSendClick = { dispatchInput(answer = false) },
-                        onUpdateChatModel = {
-                            vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
-                        },
-                        onUpdateAssistant = {
-                            vm.updateSettings(
-                                setting.copy(
-                                    assistants = setting.assistants.map { assistant ->
-                                        if (assistant.id == it.id) {
-                                            it
-                                        } else {
-                                            assistant
-                                        }
-                                    }
-                                )
-                            )
-                        },
-                        onUpdateSearchService = { index ->
-                            // Only persist the selection to the assistant's searchMode to avoid double-update flicker
-                            // The global setting 'searchServiceSelected' is deprecated in favor of assistant-specific settings
-                            vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(index))
-                        },
-                        onClearContext = {
-                            vm.handleMessageTruncate()
-                        },
-                        onUpdateConversation = { updatedConversation ->
-                            vm.updateConversation(updatedConversation)
-                            vm.saveConversationAsync()
-                        },
-                        onUpdateSettings = { updatedSettings ->
-                            vm.updateSettings(updatedSettings)
-                        },
-                        onNavigateToLorebook = { lorebookId ->
-                            navController.navigate(Screen.SettingLorebookDetail(lorebookId))
-                        },
-                        onRefreshContext = { vm.refreshContext() },
-                        onClearThoughtSignatures = {
-                            vm.clearGeminiThoughtSignatures(currentChatModel?.modelId)
-                        },
-                        autoHideSuggestions = autoHideSuggestions,
-                        onSuggestionsTopYChanged = { suggestionsTopInWindow = it },
-                    )
-                } else {
-                    ChatInput(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .onSizeChanged { chatInputHeightPx = it.height },
-                        state = inputState,
-                        settings = setting,
-                        currentChatModel = currentChatModel,
-                        currentProject = activeProject,
-                        conversation = conversation,
-                        mcpManager = vm.mcpManager,
-                        uiMode = if (isGroupChatTemplate) ChatInputUiMode.GroupChat else ChatInputUiMode.Normal,
-                        chatSuggestions = conversation.chatSuggestions,
-                        onClickSuggestion = { suggestion ->
-                            if (currentChatModel != null) {
-                                requestSendScrollForNextUserMessage()
-                                vm.handleMessageSend(
-                                    listOf(me.rerere.ai.ui.UIMessagePart.Text(suggestion)),
-                                    isTemporaryChat = isTemporaryChat
-                                )
-                            } else {
-                                toaster.show("Please select a model first", type = ToastType.Error)
-                            }
-                        },
-                        onCancelClick = {
-                            vm.cancelGenerationByUser()
-                        },
-                        enableSearch = if (isGroupChatTemplate) false else enableWebSearch,
-                        onToggleSearch = {
-                            if (enableWebSearch) {
-                                vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Off)
-                            } else {
-                                // Turn on search - restore last selected external providers
-                                if (setting.searchServices.isNotEmpty()) {
-                                    val restored = lastExternalProviderIndices
-                                        .asSequence()
-                                        .filter { it >= 0 && it <= setting.searchServices.lastIndex }
-                                        .distinct()
-                                        .sorted()
-                                        .toList()
-                                        .ifEmpty {
-                                            listOf(setting.searchServiceSelected.coerceIn(0, setting.searchServices.lastIndex))
-                                        }
+                            },
+                            onCancelClick = {
+                                vm.cancelGenerationByUser()
+                            },
+                            enableSearch = if (isGroupChatTemplate) false else enableWebSearch,
+                            onToggleSearch = {
+                                if (enableWebSearch) {
+                                    vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Off)
+                                } else {
+                                    // Turn on search - restore last selected external providers
+                                    if (setting.searchServices.isNotEmpty()) {
+                                        val restored = lastExternalProviderIndices
+                                            .asSequence()
+                                            .filter { it >= 0 && it <= setting.searchServices.lastIndex }
+                                            .distinct()
+                                            .sorted()
+                                            .toList()
+                                            .ifEmpty {
+                                                listOf(setting.searchServiceSelected.coerceIn(0, setting.searchServices.lastIndex))
+                                            }
 
-                                    val mode = when (restored.size) {
-                                        0 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Off
-                                        1 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(restored.first())
-                                        else -> me.rerere.rikkahub.data.model.AssistantSearchMode.MultiProvider(restored)
-                                    }
-                                    vm.updateAssistantSearchMode(mode)
-                                }
-                            }
-                        },
-                        onSendClick = { dispatchInput() },
-                        onLongSendClick = { dispatchInput(answer = false) },
-                        onUpdateChatModel = {
-                            vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
-                        },
-                        onUpdateAssistant = {
-                            vm.updateSettings(
-                                setting.copy(
-                                    assistants = setting.assistants.map { assistant ->
-                                        if (assistant.id == it.id) {
-                                            it
-                                        } else {
-                                            assistant
+                                        val mode = when (restored.size) {
+                                            0 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Off
+                                            1 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(restored.first())
+                                            else -> me.rerere.rikkahub.data.model.AssistantSearchMode.MultiProvider(restored)
                                         }
+                                        vm.updateAssistantSearchMode(mode)
                                     }
+                                }
+                            },
+                            onSendClick = { dispatchInput() },
+                            onLongSendClick = { dispatchInput(answer = false) },
+                            onUpdateChatModel = {
+                                vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
+                            },
+                            onUpdateAssistant = {
+                                vm.updateSettings(
+                                    setting.copy(
+                                        assistants = setting.assistants.map { assistant ->
+                                            if (assistant.id == it.id) {
+                                                it
+                                            } else {
+                                                assistant
+                                            }
+                                        }
+                                    )
                                 )
-                            )
-                        },
-                        onUpdateSearchService = { index ->
-                            // Only persist the selection to the assistant's searchMode to avoid double-update flicker
-                            // The global setting 'searchServiceSelected' is deprecated in favor of assistant-specific settings
-                            vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(index))
-                        },
-                        onClearContext = {
-                            vm.handleMessageTruncate()
-                        },
-                        onUpdateConversation = { updatedConversation ->
-                            vm.updateConversation(updatedConversation)
-                            vm.saveConversationAsync()
-                        },
-                        onUpdateSettings = { updatedSettings ->
-                            vm.updateSettings(updatedSettings)
-                        },
-                        onNavigateToLorebook = { lorebookId ->
-                            navController.navigate(Screen.SettingLorebookDetail(lorebookId))
-                        },
-                        onRefreshContext = { vm.refreshContext() },
-                        autoHideSuggestions = autoHideSuggestions,
-                        onSuggestionsTopYChanged = { suggestionsTopInWindow = it },
-                    )
+                            },
+                            onUpdateSearchService = { index ->
+                                // Only persist the selection to the assistant's searchMode to avoid double-update flicker
+                                // The global setting 'searchServiceSelected' is deprecated in favor of assistant-specific settings
+                                vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(index))
+                            },
+                            onClearContext = {
+                                vm.handleMessageTruncate()
+                            },
+                            onUpdateConversation = { updatedConversation ->
+                                vm.updateConversation(updatedConversation)
+                                vm.saveConversationAsync()
+                            },
+                            onUpdateSettings = { updatedSettings ->
+                                vm.updateSettings(updatedSettings)
+                            },
+                            onNavigateToLorebook = { lorebookId ->
+                                navController.navigate(Screen.SettingLorebookDetail(lorebookId))
+                            },
+                            onRefreshContext = { vm.refreshContext() },
+                            onClearThoughtSignatures = {
+                                vm.clearGeminiThoughtSignatures(currentChatModel?.modelId)
+                            },
+                            autoHideSuggestions = autoHideSuggestions,
+                            onSuggestionsTopYChanged = { suggestionsTopInWindow = it },
+                            isLiveCallActive = isLiveCallActiveForCurrentConversation,
+                            onLiveCallClick = if (isGroupChatTemplate) null else ({ requestLiveCallStart() }),
+                        )
+                    } else {
+                        ChatInput(
+                            modifier = Modifier
+                                .onSizeChanged { chatInputHeightPx = it.height },
+                            state = inputState,
+                            settings = setting,
+                            currentChatModel = currentChatModel,
+                            currentProject = activeProject,
+                            conversation = conversation,
+                            mcpManager = vm.mcpManager,
+                            uiMode = if (isGroupChatTemplate) ChatInputUiMode.GroupChat else ChatInputUiMode.Normal,
+                            chatSuggestions = conversation.chatSuggestions,
+                            onClickSuggestion = { suggestion ->
+                                if (currentChatModel != null) {
+                                    requestSendScrollForNextUserMessage()
+                                    vm.handleMessageSend(
+                                        listOf(me.rerere.ai.ui.UIMessagePart.Text(suggestion)),
+                                        isTemporaryChat = isTemporaryChat
+                                    )
+                                } else {
+                                    toaster.show("Please select a model first", type = ToastType.Error)
+                                }
+                            },
+                            onCancelClick = {
+                                vm.cancelGenerationByUser()
+                            },
+                            enableSearch = if (isGroupChatTemplate) false else enableWebSearch,
+                            onToggleSearch = {
+                                if (enableWebSearch) {
+                                    vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Off)
+                                } else {
+                                    // Turn on search - restore last selected external providers
+                                    if (setting.searchServices.isNotEmpty()) {
+                                        val restored = lastExternalProviderIndices
+                                            .asSequence()
+                                            .filter { it >= 0 && it <= setting.searchServices.lastIndex }
+                                            .distinct()
+                                            .sorted()
+                                            .toList()
+                                            .ifEmpty {
+                                                listOf(setting.searchServiceSelected.coerceIn(0, setting.searchServices.lastIndex))
+                                            }
+
+                                        val mode = when (restored.size) {
+                                            0 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Off
+                                            1 -> me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(restored.first())
+                                            else -> me.rerere.rikkahub.data.model.AssistantSearchMode.MultiProvider(restored)
+                                        }
+                                        vm.updateAssistantSearchMode(mode)
+                                    }
+                                }
+                            },
+                            onSendClick = { dispatchInput() },
+                            onLongSendClick = { dispatchInput(answer = false) },
+                            onUpdateChatModel = {
+                                vm.setChatModel(assistant = setting.getCurrentAssistant(), model = it)
+                            },
+                            onUpdateAssistant = {
+                                vm.updateSettings(
+                                    setting.copy(
+                                        assistants = setting.assistants.map { assistant ->
+                                            if (assistant.id == it.id) {
+                                                it
+                                            } else {
+                                                assistant
+                                            }
+                                        }
+                                    )
+                                )
+                            },
+                            onUpdateSearchService = { index ->
+                                // Only persist the selection to the assistant's searchMode to avoid double-update flicker
+                                // The global setting 'searchServiceSelected' is deprecated in favor of assistant-specific settings
+                                vm.updateAssistantSearchMode(me.rerere.rikkahub.data.model.AssistantSearchMode.Provider(index))
+                            },
+                            onClearContext = {
+                                vm.handleMessageTruncate()
+                            },
+                            onUpdateConversation = { updatedConversation ->
+                                vm.updateConversation(updatedConversation)
+                                vm.saveConversationAsync()
+                            },
+                            onUpdateSettings = { updatedSettings ->
+                                vm.updateSettings(updatedSettings)
+                            },
+                            onNavigateToLorebook = { lorebookId ->
+                                navController.navigate(Screen.SettingLorebookDetail(lorebookId))
+                            },
+                            onRefreshContext = { vm.refreshContext() },
+                            autoHideSuggestions = autoHideSuggestions,
+                            onSuggestionsTopYChanged = { suggestionsTopInWindow = it },
+                            isLiveCallActive = isLiveCallActiveForCurrentConversation,
+                            onLiveCallClick = if (isGroupChatTemplate) null else ({ requestLiveCallStart() }),
+                        )
+                    }
                 }
+
+                // Gemini Live voice call floating overlay (state collection isolated from ChatList)
+                ChatLiveCallOverlayHost(
+                    vm = vm,
+                    settings = setting,
+                    currentConversationId = conversation.id,
+                    overlayMode = liveOverlayMode,
+                    miniPillTopOffset = if (topBarBlurEnabled) topBarHeight else 0.dp,
+                    onCollapse = { livePanelPreference = false },
+                    onExpand = { livePanelPreference = true },
+                    onRetry = { requestLiveCallStart(fromRetry = true) },
+                    onExpandedHeightChanged = { liveOverlayHeightPx = it },
+                )
 
                 val disambiguationState = mentionDisambiguationState
                 if (disambiguationState != null) {
@@ -1939,7 +2068,7 @@ private fun ChatPageContent(
                 InteractiveChartTooltipLayer(
                     Modifier.matchParentSize()
                         .padding(top = if (topBarBlurEnabled) topBarHeight else 0.dp,
-                            bottom = with(density) { chatInputHeightPx.toDp() }),
+                            bottom = with(density) { activeBottomChromeHeightPx.toDp() }),
                 )
 
                 if (showLargeContextWarningDialog) {
