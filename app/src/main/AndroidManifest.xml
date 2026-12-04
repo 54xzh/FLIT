@@ -4,6 +4,8 @@
 
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.CAMERA" />
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
   <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
   <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -20,7 +22,12 @@
   <uses-permission android:name="android.permission.VIBRATE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+  <uses-feature
+    android:name="android.hardware.microphone"
+    android:required="false" />
 
   <uses-feature
     android:name="android.hardware.camera"
@@ -143,6 +150,11 @@
         android:name=".service.MediaCreationForegroundService"
         android:exported="false"
         android:foregroundServiceType="dataSync" />
+
+    <service
+        android:name=".service.live.LiveCallForegroundService"
+        android:exported="false"
+        android:foregroundServiceType="microphone" />
 
     <service
         android:name=".service.WebServerTileService"
