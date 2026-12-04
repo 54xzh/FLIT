@@ -1088,6 +1088,7 @@
   <string name="setting_provider_page_live_location_hint">留空則沿用上方預設位置；若預設位置為 global，請在此指定區域（如 us-central1）。</string>
   <string name="setting_model_page_live_model">即時語音模型</string>
   <string name="setting_model_page_live_model_desc">全域預設的即時語音對話模型</string>
+  <string name="setting_model_page_live_model_desc_with_voice">全域預設的即時語音對話模型 · 音色：%1$s</string>
   <string name="setting_model_page_live_voice">即時語音音色</string>
   <string name="setting_model_page_live_voice_desc">選擇常用預設音色，或輸入任意 Gemini Live 預設音色名稱；留空則使用模型預設音色。</string>
   <string name="setting_model_page_live_voice_default">預設（自動）</string>

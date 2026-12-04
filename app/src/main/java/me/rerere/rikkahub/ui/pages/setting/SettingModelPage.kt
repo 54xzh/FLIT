@@ -9,7 +9,6 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,11 +19,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -752,7 +753,7 @@ private fun DefaultLiveModelSetting(
     vm: SettingVM
 ) {
     val haptics = rememberPremiumHaptics(enabled = settings.displaySetting.enableUIHaptics)
-    val focusManager = LocalFocusManager.current
+    var showModal by remember { mutableStateOf(false) }
     var voiceInput by remember { mutableStateOf(settings.liveVoiceName.orEmpty()) }
     var pendingVoiceTarget by remember { mutableStateOf<String?>(null) }
     var hasPendingVoiceUpdate by remember { mutableStateOf(false) }
@@ -787,6 +788,13 @@ private fun DefaultLiveModelSetting(
     }
 
     val effectiveVoice = voiceInput.trim().takeIf { it.isNotBlank() }
+    val settingsInteractionSource = remember { MutableInteractionSource() }
+    val isSettingsPressed by settingsInteractionSource.collectIsPressedAsState()
+    val settingsScale by animateFloatAsState(
+        targetValue = if (isSettingsPressed) 0.85f else 1f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+        label = "liveSettingsButtonScale"
+    )
 
     ModelFeatureCard(
         icon = {
@@ -796,7 +804,15 @@ private fun DefaultLiveModelSetting(
             Text(stringResource(R.string.setting_model_page_live_model), maxLines = 1)
         },
         description = {
-            Text(stringResource(R.string.setting_model_page_live_model_desc))
+            Text(
+                text = if (effectiveVoice != null) {
+                    stringResource(R.string.setting_model_page_live_model_desc_with_voice, effectiveVoice)
+                } else {
+                    stringResource(R.string.setting_model_page_live_model_desc)
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         },
         actions = {
             Box(modifier = Modifier.weight(1f)) {
@@ -820,95 +836,162 @@ private fun DefaultLiveModelSetting(
                     modifier = Modifier.wrapContentWidth()
                 )
             }
-        },
-        extraContent = {
-            HorizontalDivider(
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            )
-
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
+            IconButton(
+                onClick = {
+                    haptics.perform(HapticPattern.Pop)
+                    showModal = true
+                },
+                interactionSource = settingsInteractionSource,
+                modifier = Modifier.graphicsLayer {
+                    scaleX = settingsScale
+                    scaleY = settingsScale
+                }
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = stringResource(R.string.setting_model_page_live_voice),
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Text(
-                        text = stringResource(R.string.setting_model_page_live_voice_desc),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = LocalContentColor.current.copy(alpha = 0.7f)
-                    )
-                }
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    LiveVoiceChip(
-                        label = stringResource(R.string.setting_model_page_live_voice_default),
-                        selected = effectiveVoice == null,
-                        onClick = {
-                            haptics.perform(HapticPattern.Pop)
-                            focusManager.clearFocus()
-                            updateLiveVoice(rawInput = "", normalized = null)
-                        }
-                    )
-                    GEMINI_LIVE_PRESET_VOICES.forEach { preset ->
-                        LiveVoiceChip(
-                            label = preset,
-                            selected = effectiveVoice != null && effectiveVoice.equals(preset, ignoreCase = true),
-                            onClick = {
-                                haptics.perform(HapticPattern.Pop)
-                                focusManager.clearFocus()
-                                updateLiveVoice(rawInput = preset, normalized = preset)
-                            }
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = voiceInput,
-                    onValueChange = { raw ->
-                        val normalized = raw.trim().takeIf { it.isNotBlank() }
-                        updateLiveVoice(rawInput = raw, normalized = normalized)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    shape = AppShapes.InputField,
-                    label = {
-                        Text(stringResource(R.string.setting_model_page_live_voice_custom_label))
-                    },
-                    placeholder = {
-                        Text(stringResource(R.string.setting_model_page_live_voice_custom_placeholder))
-                    },
-                    trailingIcon = if (voiceInput.isNotEmpty()) {
-                        {
-                            IconButton(
-                                onClick = {
-                                    haptics.perform(HapticPattern.Pop)
-                                    updateLiveVoice(rawInput = "", normalized = null)
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = stringResource(R.string.a11y_clear)
-                                )
-                            }
-                        }
-                    } else {
-                        null
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(
-                        onDone = { focusManager.clearFocus() }
-                    )
+                Icon(
+                    imageVector = Icons.Rounded.Settings,
+                    contentDescription = stringResource(R.string.setting_model_page_live_voice)
                 )
             }
         }
     )
+
+    if (showModal) {
+        ModalBottomSheet(
+            onDismissRequest = {
+                voiceInput = effectiveVoice.orEmpty()
+                showModal = false
+            },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            val focusManager = LocalFocusManager.current
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                FormItem(
+                    label = {
+                        Text(stringResource(R.string.setting_model_page_live_voice))
+                    },
+                    description = {
+                        Text(stringResource(R.string.setting_model_page_live_voice_desc))
+                    }
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                    ) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            LiveVoiceChip(
+                                label = stringResource(R.string.setting_model_page_live_voice_default),
+                                selected = effectiveVoice == null,
+                                onClick = {
+                                    haptics.perform(HapticPattern.Pop)
+                                    focusManager.clearFocus()
+                                    updateLiveVoice(rawInput = "", normalized = null)
+                                }
+                            )
+                            GEMINI_LIVE_PRESET_VOICES.forEach { preset ->
+                                LiveVoiceChip(
+                                    label = preset,
+                                    selected = effectiveVoice != null && effectiveVoice.equals(preset, ignoreCase = true),
+                                    onClick = {
+                                        haptics.perform(HapticPattern.Pop)
+                                        focusManager.clearFocus()
+                                        updateLiveVoice(rawInput = preset, normalized = preset)
+                                    }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = voiceInput,
+                            onValueChange = { raw ->
+                                val normalized = raw.trim().takeIf { it.isNotBlank() }
+                                updateLiveVoice(rawInput = raw, normalized = normalized)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            shape = AppShapes.InputField,
+                            label = {
+                                Text(stringResource(R.string.setting_model_page_live_voice_custom_label))
+                            },
+                            placeholder = {
+                                Text(stringResource(R.string.setting_model_page_live_voice_custom_placeholder))
+                            },
+                            trailingIcon = if (voiceInput.isNotEmpty()) {
+                                {
+                                    val clearInteractionSource = remember { MutableInteractionSource() }
+                                    val isClearPressed by clearInteractionSource.collectIsPressedAsState()
+                                    val clearScale by animateFloatAsState(
+                                        targetValue = if (isClearPressed) 0.85f else 1f,
+                                        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+                                        label = "liveVoiceClearScale"
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            haptics.perform(HapticPattern.Pop)
+                                            focusManager.clearFocus()
+                                            updateLiveVoice(rawInput = "", normalized = null)
+                                        },
+                                        interactionSource = clearInteractionSource,
+                                        modifier = Modifier.graphicsLayer {
+                                            scaleX = clearScale
+                                            scaleY = clearScale
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.a11y_clear)
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = { focusManager.clearFocus() }
+                            )
+                        )
+
+                        if (effectiveVoice != null) {
+                            val resetInteractionSource = remember { MutableInteractionSource() }
+                            val isResetPressed by resetInteractionSource.collectIsPressedAsState()
+                            val resetScale by animateFloatAsState(
+                                targetValue = if (isResetPressed) 0.85f else 1f,
+                                animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+                                label = "liveVoiceResetScale"
+                            )
+                            TextButton(
+                                onClick = {
+                                    haptics.perform(HapticPattern.Pop)
+                                    focusManager.clearFocus()
+                                    updateLiveVoice(rawInput = "", normalized = null)
+                                },
+                                shape = AppShapes.ButtonPill,
+                                interactionSource = resetInteractionSource,
+                                modifier = Modifier.graphicsLayer {
+                                    scaleX = resetScale
+                                    scaleY = resetScale
+                                }
+                            ) {
+                                Text(stringResource(R.string.setting_model_page_reset_to_default))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -950,7 +1033,6 @@ private fun ModelFeatureCard(
     icon: @Composable () -> Unit,
     title: @Composable () -> Unit,
     actions: @Composable RowScope.() -> Unit,
-    extraContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     Card(
         modifier = modifier,
@@ -998,8 +1080,6 @@ private fun ModelFeatureCard(
             ) {
                 actions()
             }
-
-            extraContent?.invoke(this)
         }
     }
 }
