@@ -2,9 +2,15 @@ package me.rerere.rikkahub.ui.pages.setting
 
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -14,7 +20,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -30,8 +40,12 @@ import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,7 +58,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -63,8 +79,22 @@ import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.nav.OneUITopAppBar
 import me.rerere.rikkahub.ui.components.ui.FormItem
+import me.rerere.rikkahub.ui.hooks.HapticPattern
+import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
+import me.rerere.rikkahub.ui.theme.AppShapes
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
+
+private val GEMINI_LIVE_PRESET_VOICES = listOf(
+    "Puck",
+    "Charon",
+    "Kore",
+    "Fenrir",
+    "Aoede",
+    "Zephyr",
+    "Leda",
+    "Orus",
+)
 
 @Composable
 fun SettingModelPage(vm: SettingVM = koinViewModel()) {
@@ -92,6 +122,10 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
         ) {
             item {
                 DefaultChatModelSetting(settings = settings, vm = vm)
+            }
+
+            item {
+                DefaultLiveModelSetting(settings = settings, vm = vm)
             }
 
             item {
@@ -713,16 +747,214 @@ private fun DefaultEmbeddingModelSetting(
 }
 
 @Composable
+private fun DefaultLiveModelSetting(
+    settings: Settings,
+    vm: SettingVM
+) {
+    val haptics = rememberPremiumHaptics(enabled = settings.displaySetting.enableUIHaptics)
+    val focusManager = LocalFocusManager.current
+    var voiceInput by remember { mutableStateOf(settings.liveVoiceName.orEmpty()) }
+    var pendingVoiceTarget by remember { mutableStateOf<String?>(null) }
+    var hasPendingVoiceUpdate by remember { mutableStateOf(false) }
+
+    LaunchedEffect(settings.liveVoiceName) {
+        val saved = settings.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }
+        if (hasPendingVoiceUpdate) {
+            if (saved == pendingVoiceTarget) {
+                hasPendingVoiceUpdate = false
+            }
+            return@LaunchedEffect
+        }
+        if (voiceInput.trim().takeIf { it.isNotBlank() } != saved) {
+            voiceInput = saved.orEmpty()
+        }
+    }
+
+    fun updateLiveVoice(rawInput: String, normalized: String?) {
+        voiceInput = rawInput
+        val currentSaved = settings.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }
+        if (normalized == currentSaved && !hasPendingVoiceUpdate) {
+            return
+        }
+        if (hasPendingVoiceUpdate && normalized == pendingVoiceTarget) {
+            return
+        }
+        pendingVoiceTarget = normalized
+        hasPendingVoiceUpdate = true
+        vm.updateSettings { current ->
+            current.copy(liveVoiceName = normalized)
+        }
+    }
+
+    val effectiveVoice = voiceInput.trim().takeIf { it.isNotBlank() }
+
+    ModelFeatureCard(
+        icon = {
+            Icon(Icons.Rounded.GraphicEq, null)
+        },
+        title = {
+            Text(stringResource(R.string.setting_model_page_live_model), maxLines = 1)
+        },
+        description = {
+            Text(stringResource(R.string.setting_model_page_live_model_desc))
+        },
+        actions = {
+            Box(modifier = Modifier.weight(1f)) {
+                ModelSelector(
+                    modelId = settings.liveModelId,
+                    type = ModelType.LIVE,
+                    onSelect = { model ->
+                        haptics.perform(HapticPattern.Pop)
+                        vm.updateSettings { current ->
+                            current.copy(liveModelId = model.id)
+                        }
+                    },
+                    onClear = {
+                        haptics.perform(HapticPattern.Pop)
+                        vm.updateSettings { current ->
+                            current.copy(liveModelId = null)
+                        }
+                    },
+                    allowClear = true,
+                    providers = settings.providers,
+                    modifier = Modifier.wrapContentWidth()
+                )
+            }
+        },
+        extraContent = {
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            )
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = stringResource(R.string.setting_model_page_live_voice),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = stringResource(R.string.setting_model_page_live_voice_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = LocalContentColor.current.copy(alpha = 0.7f)
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    LiveVoiceChip(
+                        label = stringResource(R.string.setting_model_page_live_voice_default),
+                        selected = effectiveVoice == null,
+                        onClick = {
+                            haptics.perform(HapticPattern.Pop)
+                            focusManager.clearFocus()
+                            updateLiveVoice(rawInput = "", normalized = null)
+                        }
+                    )
+                    GEMINI_LIVE_PRESET_VOICES.forEach { preset ->
+                        LiveVoiceChip(
+                            label = preset,
+                            selected = effectiveVoice != null && effectiveVoice.equals(preset, ignoreCase = true),
+                            onClick = {
+                                haptics.perform(HapticPattern.Pop)
+                                focusManager.clearFocus()
+                                updateLiveVoice(rawInput = preset, normalized = preset)
+                            }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = voiceInput,
+                    onValueChange = { raw ->
+                        val normalized = raw.trim().takeIf { it.isNotBlank() }
+                        updateLiveVoice(rawInput = raw, normalized = normalized)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = AppShapes.InputField,
+                    label = {
+                        Text(stringResource(R.string.setting_model_page_live_voice_custom_label))
+                    },
+                    placeholder = {
+                        Text(stringResource(R.string.setting_model_page_live_voice_custom_placeholder))
+                    },
+                    trailingIcon = if (voiceInput.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = {
+                                    haptics.perform(HapticPattern.Pop)
+                                    updateLiveVoice(rawInput = "", normalized = null)
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.a11y_clear)
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(
+                        onDone = { focusManager.clearFocus() }
+                    )
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun LiveVoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+        label = "liveVoiceChipScale"
+    )
+
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = label,
+                maxLines = 1
+            )
+        },
+        shape = AppShapes.ButtonPill,
+        interactionSource = interactionSource,
+        modifier = Modifier.graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+    )
+}
+
+@Composable
 private fun ModelFeatureCard(
     modifier: Modifier = Modifier,
     description: @Composable () -> Unit = {},
     icon: @Composable () -> Unit,
     title: @Composable () -> Unit,
-    actions: @Composable RowScope.() -> Unit
+    actions: @Composable RowScope.() -> Unit,
+    extraContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     Card(
         modifier = modifier,
-        shape = me.rerere.rikkahub.ui.theme.AppShapes.CardLarge,
+        shape = AppShapes.CardLarge,
         colors = androidx.compose.material3.CardDefaults.cardColors(
             containerColor = if (LocalDarkMode.current) androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerLow else androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHigh
         )
@@ -766,6 +998,8 @@ private fun ModelFeatureCard(
             ) {
                 actions()
             }
+
+            extraContent?.invoke(this)
         }
     }
 }

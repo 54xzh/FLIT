@@ -1359,6 +1359,13 @@
     <string name="setting_provider_page_live_location">Live API Location</string>
     <string name="setting_provider_page_live_location_placeholder">e.g. us-central1 (optional)</string>
     <string name="setting_provider_page_live_location_hint">Leave empty to use the default location above. Specify a regional location if default is global.</string>
+    <string name="setting_model_page_live_model">Live Voice Model</string>
+    <string name="setting_model_page_live_model_desc">Global default model for real-time voice conversations.</string>
+    <string name="setting_model_page_live_voice">Live Voice Preset</string>
+    <string name="setting_model_page_live_voice_desc">Pick a standard Gemini Live voice or enter any preset voice name. Leave blank to use the model default.</string>
+    <string name="setting_model_page_live_voice_default">Default (Auto)</string>
+    <string name="setting_model_page_live_voice_custom_label">Custom voice name</string>
+    <string name="setting_model_page_live_voice_custom_placeholder">e.g. Puck, Aoede, or any preset name</string>
     <string name="setting_provider_page_model_count">%d models</string>
     <string name="setting_provider_page_model_display_name">Display Name</string>
     <string name="setting_provider_page_model_display_name_placeholder">e.g. GPT-3.5 (for UI)</string>
