@@ -117,10 +117,13 @@ class LiveSessionCoordinatorTest {
         val stopCount = AtomicInteger(0)
         val flushCount = AtomicInteger(0)
         val enqueuedPlayback = CopyOnWriteArrayList<ByteArray>()
+        @Volatile
+        var startFailure: Throwable? = null
 
         override suspend fun start(onAudioCaptured: suspend (ByteArray) -> Unit) {
-            captureCallback = onAudioCaptured
             startCount.incrementAndGet()
+            startFailure?.let { throw it }
+            captureCallback = onAudioCaptured
             _state.update { it.copy(isRunning = true) }
             startedDeferred.complete(Unit)
         }
@@ -653,6 +656,102 @@ class LiveSessionCoordinatorTest {
             fixture.platform.emitAction(LiveCallServiceAction.HANG_UP)
             awaitCondition { fixture.coordinator.state.value.status == LiveCallStatus.Idle }
             assertTrue(videoStopped)
+        } finally {
+            fixture.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `audioEngine start failure transitions cleanly to Error stops foreground and releases reference`() = runBlocking {
+        val liveModel = Model(
+            id = Uuid.random(),
+            modelId = "gemini-4-live",
+            displayName = "Gemini 4 Live",
+            type = ModelType.LIVE,
+        )
+        val googleProvider = ProviderSetting.Google(
+            id = Uuid.random(),
+            name = "Google",
+            apiKey = "test-key",
+            models = listOf(liveModel),
+        )
+        val assistant = Assistant(id = Uuid.random(), name = "Assistant")
+        val conversationId = Uuid.random()
+        val conversation = Conversation.ofId(id = conversationId, assistantId = assistant.id)
+
+        val fixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+        )
+        fixture.audioEngine.startFailure = LiveAudioInitializationException("AudioRecord init failed")
+
+        try {
+            val startDeferred = async { fixture.coordinator.startSession(conversationId) }
+            awaitCondition { fixture.transport.connections.isNotEmpty() }
+            val conn = fixture.transport.connections.first()
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            startDeferred.await()
+
+            awaitCondition { fixture.coordinator.state.value.status == LiveCallStatus.Error }
+            assertEquals("AudioRecord init failed", fixture.coordinator.state.value.errorMessage)
+            assertTrue(fixture.platform.stopCount.get() >= 1)
+            assertEquals(listOf(conversationId), fixture.store.acquiredReferences.toList())
+            assertEquals(listOf(conversationId), fixture.store.releasedReferences.toList())
+        } finally {
+            fixture.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `rapid consecutive turnComplete batches persist in strict FIFO order`() = runBlocking {
+        val liveModel = Model(
+            id = Uuid.random(),
+            modelId = "gemini-4-live",
+            displayName = "Gemini 4 Live",
+            type = ModelType.LIVE,
+        )
+        val googleProvider = ProviderSetting.Google(
+            id = Uuid.random(),
+            name = "Google",
+            apiKey = "test-key",
+            models = listOf(liveModel),
+        )
+        val assistant = Assistant(id = Uuid.random(), name = "Assistant")
+        val conversationId = Uuid.random()
+        val conversation = Conversation.ofId(id = conversationId, assistantId = assistant.id)
+
+        val fixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+        )
+
+        try {
+            val startDeferred = async { fixture.coordinator.startSession(conversationId) }
+            awaitCondition { fixture.transport.connections.isNotEmpty() }
+            val conn = fixture.transport.connections.first()
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            withTimeout(3_000L) { fixture.audioEngine.startedDeferred.await() }
+
+            val totalRounds = 12
+            for (i in 1..totalRounds) {
+                conn.simulateMessage("""{"serverContent":{"inputTranscription":{"text":"User-$i","finished":true}}}""")
+                conn.simulateMessage("""{"serverContent":{"outputTranscription":{"text":"Assistant-$i","finished":true}}}""")
+                conn.simulateMessage("""{"serverContent":{"turnComplete":true}}""")
+            }
+
+            fixture.coordinator.stopSession()
+
+            val persisted = fixture.store.current(conversationId)!!
+            val expectedTexts = (1..totalRounds).flatMap { i -> listOf("User-$i", "Assistant-$i") }
+            val actualTexts = persisted.currentMessages.map {
+                (it.parts.first() as UIMessagePart.Text).text
+            }
+            assertEquals(expectedTexts, actualTexts)
         } finally {
             fixture.scope.cancel()
         }

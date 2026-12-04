@@ -54,7 +54,6 @@ import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import java.time.Instant
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
@@ -277,21 +276,11 @@ class LiveSessionCoordinator(
         val playbackGeneration = AtomicLong(0L)
         val hasCompletedInitialSetup = AtomicBoolean(false)
         val audioReadyDeferred = CompletableDeferred<Unit>()
-        val pendingPersistenceJobs = CopyOnWriteArrayList<Job>()
+        val persistenceChannel = Channel<List<FinalizedLiveTurn>>(capacity = Channel.UNLIMITED)
+        @Volatile
+        var persistenceWorkerJob: Job? = null
         val toolJobsLock = Any()
         val activeToolJobs = mutableMapOf<String, Job>()
-
-        fun trackPersistenceJob(job: Job) {
-            pendingPersistenceJobs.add(job)
-            job.invokeOnCompletion { pendingPersistenceJobs.remove(job) }
-        }
-
-        suspend fun joinPendingPersistence() {
-            val snapshot = pendingPersistenceJobs.toList()
-            for (job in snapshot) {
-                runCatching { job.join() }
-            }
-        }
 
         fun drainPlaybackChannel() {
             while (true) {
@@ -607,6 +596,23 @@ class LiveSessionCoordinator(
     }
 
     private fun startSessionCollectors(active: ActiveLiveSession) {
+        // 0. Single-worker FIFO persistence pipeline (runs on coordinatorScope so sessionScope cancel never drops saves)
+        active.persistenceWorkerJob = coordinatorScope.launch(ioDispatcher) {
+            for (turns in active.persistenceChannel) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        persistTurns(
+                            conversationId = active.conversationId,
+                            modelId = active.modelId,
+                            turns = turns,
+                        )
+                    }.onFailure {
+                        Log.w(TAG, "Failed to persist Live turns: ${it.message}", it)
+                    }
+                }
+            }
+        }
+
         // 1. Sequential playback worker: waits until audio engine starts, then drains generation-tagged PCM chunks
         active.sessionScope.launch(ioDispatcher) {
             runCatching { active.audioReadyDeferred.await() }
@@ -868,12 +874,14 @@ class LiveSessionCoordinator(
                     active.audioReadyDeferred.completeExceptionally(t)
                     Log.e(TAG, "Failed to start LiveAudioEngine: ${t.message}", t)
                     if (isCurrentSession(active)) {
-                        teardownIfCurrent(
-                            target = active,
-                            targetStatus = LiveCallStatus.Error,
-                            errorMessage = t.message ?: "Failed to start audio engine",
-                            reason = "Audio engine startup failed",
-                        )
+                        coordinatorScope.launch(ioDispatcher) {
+                            teardownIfCurrent(
+                                target = active,
+                                targetStatus = LiveCallStatus.Error,
+                                errorMessage = t.message ?: "Failed to start audio engine",
+                                reason = "Audio engine startup failed",
+                            )
+                        }
                     }
                 }
             }
@@ -965,20 +973,10 @@ class LiveSessionCoordinator(
         turns: List<FinalizedLiveTurn>,
     ) {
         if (turns.isEmpty()) return
-        val job = coordinatorScope.launch(ioDispatcher) {
-            withContext(NonCancellable) {
-                runCatching {
-                    persistTurns(
-                        conversationId = active.conversationId,
-                        modelId = active.modelId,
-                        turns = turns,
-                    )
-                }.onFailure {
-                    Log.w(TAG, "Failed to persist Live turns: ${it.message}", it)
-                }
-            }
+        val result = active.persistenceChannel.trySend(turns)
+        if (result.isFailure) {
+            Log.w(TAG, "Persistence channel already closed; dropping ${turns.size} late turn(s)")
         }
-        active.trackPersistenceJob(job)
     }
 
     private suspend fun persistTurns(
@@ -1093,21 +1091,14 @@ class LiveSessionCoordinator(
         runCatching { active.liveSession.close(reason = reason) }
         active.sessionScope.cancel()
 
-        // Wait for any already-queued turn persistence, then flush any trailing utterance
+        // Enqueue any trailing utterance into the FIFO persistence channel, close it, and wait for drain
         withContext(NonCancellable) {
-            active.joinPendingPersistence()
             val trailingTurns = active.transcriptAggregator.flushAll()
             if (trailingTurns.isNotEmpty()) {
-                runCatching {
-                    persistTurns(
-                        conversationId = active.conversationId,
-                        modelId = active.modelId,
-                        turns = trailingTurns,
-                    )
-                }.onFailure {
-                    Log.w(TAG, "Failed to flush trailing Live turns: ${it.message}", it)
-                }
+                active.persistenceChannel.trySend(trailingTurns)
             }
+            active.persistenceChannel.close()
+            runCatching { active.persistenceWorkerJob?.join() }
         }
 
         runCatching { platformController.stopForeground() }
