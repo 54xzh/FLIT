@@ -41,7 +41,9 @@ object LiveContextBridge {
      * Assembles the full Gemini Live `systemInstruction` mirroring regular text chat:
      * 1. Assistant system prompt (rendered with placeholders/templates when provided).
      * 2. Project context block (`## 当前项目上下文` / `<project_context>`) when in a project.
-     * 3. `<app_context>` bundle containing (when enabled and non-blank):
+     * 3. Extra live voice prompt (`## Live Voice Conversation Guidelines` / `<live_voice_prompt>`)
+     *    when [extraVoicePrompt] is non-blank.
+     * 4. `<app_context>` bundle containing (when enabled and non-blank):
      *    - Stable session memories (`SYSTEM_PROMPT_AFTER`, sorted by ID)
      *    - Long-term memory summary (project summary first, then global summary respecting
      *      `assistant.enableMemory`, `assistant.enableMemorySummary`, `project.enableMemorySummary`,
@@ -55,6 +57,7 @@ object LiveContextBridge {
         assistant: Assistant?,
         conversation: Conversation? = null,
         promptContext: LivePromptContext = LivePromptContext(),
+        extraVoicePrompt: String? = null,
     ): String? {
         val assistantPrompt = (promptContext.renderedAssistantSystemPrompt ?: assistant?.systemPrompt)
             ?.trim()
@@ -73,6 +76,8 @@ object LiveContextBridge {
         } else {
             ""
         }
+
+        val liveVoicePromptBlock = buildLiveVoicePromptSection(extraVoicePrompt)
 
         val effectiveSessionMemories = if (assistant?.enableSessionMemory == true) {
             conversation?.sessionMemories
@@ -108,6 +113,7 @@ object LiveContextBridge {
         val sections = listOf(
             assistantPrompt,
             projectContextBlock,
+            liveVoicePromptBlock,
             appContextBundle,
         ).filter { it.isNotBlank() }
 
@@ -286,6 +292,17 @@ object LiveContextBridge {
             collapsed
         } else {
             collapsed.take(maxLength).trimEnd()
+        }
+    }
+
+    private fun buildLiveVoicePromptSection(extraVoicePrompt: String?): String {
+        val trimmed = extraVoicePrompt?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        return buildString {
+            appendLine("## Live Voice Conversation Guidelines")
+            appendLine("<live_voice_prompt>")
+            appendLine(trimmed)
+            append("</live_voice_prompt>")
         }
     }
 

@@ -37,6 +37,7 @@ import me.rerere.ai.provider.providers.google.live.LiveWebSocketListener
 import me.rerere.ai.provider.providers.google.live.LiveWebSocketTransport
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LIVE_VOICE_PROMPT
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getEffectiveLiveModel
 import me.rerere.rikkahub.data.datastore.sanitize
@@ -286,6 +287,7 @@ class LiveSessionCoordinatorTest {
         textGenerationActive: Boolean = false,
         temporaryConversation: Boolean = false,
         promptContextProvider: LivePromptContextProvider = LivePromptContextProvider.NoOp,
+        liveVoicePromptOverride: String? = null,
     ): Fixture {
         val transport = FakeTransport()
         val liveClient = GeminiLiveClient(
@@ -302,13 +304,18 @@ class LiveSessionCoordinatorTest {
             temporaryConversation = temporaryConversation,
         )
         val platform = FakePlatformController(permissionGranted = permissionGranted)
-        val settings = Settings(
+        val baseSettings = Settings(
             assistantId = assistant.id,
             assistants = listOf(assistant),
             providers = listOf(googleProvider) + extraProviders,
             liveModelId = liveModel.id,
             liveVoiceName = "Aoede",
         )
+        val settings = if (liveVoicePromptOverride != null) {
+            baseSettings.copy(liveVoicePrompt = liveVoicePromptOverride)
+        } else {
+            baseSettings
+        }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val coordinator = LiveSessionCoordinator(
             coordinatorScope = scope,
@@ -1047,6 +1054,145 @@ class LiveSessionCoordinatorTest {
             )
         } finally {
             fixture.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `startSession injects default custom and blank liveVoicePrompt into setup systemInstruction`() = runBlocking {
+        val liveModel = Model(
+            id = Uuid.random(),
+            modelId = "gemini-4-live",
+            displayName = "Gemini 4 Live",
+            type = ModelType.LIVE,
+            inputModalities = listOf(Modality.AUDIO),
+            outputModalities = listOf(Modality.AUDIO),
+        )
+        val googleProvider = ProviderSetting.Google(
+            id = Uuid.random(),
+            name = "Google",
+            apiKey = "test-api-key",
+            models = listOf(liveModel),
+        )
+        val assistant = Assistant(
+            id = Uuid.random(),
+            name = "Voice Assistant",
+            systemPrompt = "You are FLIT.",
+        )
+        val conversationId = Uuid.random()
+        val conversation = Conversation.ofId(id = conversationId, assistantId = assistant.id)
+
+        fun extractSystemInstruction(frameJson: String): String? {
+            val root = jsonParser.parseToJsonElement(frameJson) as? JsonObject ?: return null
+            val setup = root["setup"] as? JsonObject ?: return null
+            val systemInstruction = setup["systemInstruction"] as? JsonObject ?: return null
+            val parts = systemInstruction["parts"] as? JsonArray ?: return null
+            val firstPart = parts.firstOrNull() as? JsonObject ?: return null
+            return (firstPart["text"] as? JsonPrimitive)?.contentOrNull
+        }
+
+        // 1. Default Settings injects DEFAULT_LIVE_VOICE_PROMPT automatically
+        val defaultFixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+        )
+        try {
+            val startDeferred = async { defaultFixture.coordinator.startSession(conversationId) }
+            awaitCondition { defaultFixture.transport.connections.isNotEmpty() }
+            val conn = defaultFixture.transport.connections.first()
+            awaitCondition { conn.sentFrames.isNotEmpty() }
+
+            val instruction = extractSystemInstruction(conn.sentFrames[0])
+            assertNotNull(instruction)
+            val text = requireNotNull(instruction)
+            assertTrue(text.contains("You are FLIT."))
+            assertTrue(text.contains("## Live Voice Conversation Guidelines"))
+            assertTrue(text.contains(DEFAULT_LIVE_VOICE_PROMPT))
+
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            defaultFixture.coordinator.stopSession()
+        } finally {
+            defaultFixture.scope.cancel()
+        }
+
+        // 2. Custom liveVoicePrompt overrides DEFAULT_LIVE_VOICE_PROMPT
+        val customPrompt = "Answer in one brief spoken sentence only."
+        val customFixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+            liveVoicePromptOverride = customPrompt,
+        )
+        try {
+            val startDeferred = async { customFixture.coordinator.startSession(conversationId) }
+            awaitCondition { customFixture.transport.connections.isNotEmpty() }
+            val conn = customFixture.transport.connections.first()
+            awaitCondition { conn.sentFrames.isNotEmpty() }
+
+            val instruction = extractSystemInstruction(conn.sentFrames[0])
+            assertNotNull(instruction)
+            val text = requireNotNull(instruction)
+            assertTrue(text.contains("You are FLIT."))
+            assertTrue(text.contains("## Live Voice Conversation Guidelines"))
+            assertTrue(text.contains(customPrompt))
+            assertFalse(text.contains(DEFAULT_LIVE_VOICE_PROMPT))
+
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            customFixture.coordinator.stopSession()
+        } finally {
+            customFixture.scope.cancel()
+        }
+
+        // 3. Blank liveVoicePrompt is cleanly omitted without extra headers
+        val blankFixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+            liveVoicePromptOverride = "   \n  ",
+        )
+        try {
+            val startDeferred = async { blankFixture.coordinator.startSession(conversationId) }
+            awaitCondition { blankFixture.transport.connections.isNotEmpty() }
+            val conn = blankFixture.transport.connections.first()
+            awaitCondition { conn.sentFrames.isNotEmpty() }
+
+            val instruction = extractSystemInstruction(conn.sentFrames[0])
+            assertEquals("You are FLIT.", instruction)
+
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            blankFixture.coordinator.stopSession()
+        } finally {
+            blankFixture.scope.cancel()
+        }
+
+        // 4. Empty liveVoicePrompt with empty assistant omits systemInstruction completely
+        val emptyAssistant = assistant.copy(systemPrompt = "")
+        val emptyAllFixture = createTestFixture(
+            conversation = conversation,
+            assistant = emptyAssistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+            liveVoicePromptOverride = "",
+        )
+        try {
+            val startDeferred = async { emptyAllFixture.coordinator.startSession(conversationId) }
+            awaitCondition { emptyAllFixture.transport.connections.isNotEmpty() }
+            val conn = emptyAllFixture.transport.connections.first()
+            awaitCondition { conn.sentFrames.isNotEmpty() }
+
+            assertNull(extractSystemInstruction(conn.sentFrames[0]))
+
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            emptyAllFixture.coordinator.stopSession()
+        } finally {
+            emptyAllFixture.scope.cancel()
         }
     }
 }

@@ -1865,6 +1865,9 @@
   <string name="setting_model_page_live_voice_default">默认（自动）</string>
   <string name="setting_model_page_live_voice_custom_label">自定义音色名称</string>
   <string name="setting_model_page_live_voice_custom_placeholder">例如 Puck、Aoede 或其他预设音色名</string>
+  <string name="setting_model_page_live_voice_prompt">语音额外提示词</string>
+  <string name="setting_model_page_live_voice_prompt_desc">在实时语音通话时附加到系统提示词中，用于引导更自然的口语表达；清空即可停用。</string>
+  <string name="setting_model_page_live_voice_prompt_placeholder">留空则不附加额外语音提示词</string>
     <string name="setting_provider_page_manage_multi_keys_with_count">管理 Key（已启用 %1$d/%2$d）</string>
   <string name="setting_provider_page_model_count">%d个模型</string>
   <string name="setting_provider_page_model_display_name">模型显示名称</string>

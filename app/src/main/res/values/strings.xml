@@ -1396,6 +1396,9 @@
     <string name="setting_model_page_live_voice_default">Default (Auto)</string>
     <string name="setting_model_page_live_voice_custom_label">Custom voice name</string>
     <string name="setting_model_page_live_voice_custom_placeholder">e.g. Puck, Aoede, or any preset name</string>
+    <string name="setting_model_page_live_voice_prompt">Extra Voice Prompt</string>
+    <string name="setting_model_page_live_voice_prompt_desc">Appended to system instructions during Live voice calls to guide natural spoken responses. Clear it to disable.</string>
+    <string name="setting_model_page_live_voice_prompt_placeholder">Leave blank to disable extra voice prompt</string>
     <string name="setting_provider_page_model_count">%d models</string>
     <string name="setting_provider_page_model_display_name">Display Name</string>
     <string name="setting_provider_page_model_display_name_placeholder">e.g. GPT-3.5 (for UI)</string>

@@ -642,6 +642,7 @@ class LiveSessionCoordinator(
                     assistant = assistant,
                     conversation = conversation,
                     promptContext = promptContext,
+                    extraVoicePrompt = settings.liveVoicePrompt,
                 ),
                 responseModalities = listOf("AUDIO"),
                 voiceName = settings.getEffectiveLiveVoiceName(assistant),

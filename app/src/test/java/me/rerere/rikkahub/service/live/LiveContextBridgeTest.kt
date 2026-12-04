@@ -3,6 +3,7 @@ package me.rerere.rikkahub.service.live
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LIVE_VOICE_PROMPT
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Project
@@ -400,5 +401,69 @@ class LiveContextBridgeTest {
         assertTrue(idxStableSession < idxMemorySummary)
         assertTrue(idxMemorySummary < idxContextSummary)
         assertTrue(idxContextSummary < idxDynamicSession)
+    }
+
+    @Test
+    fun `buildSystemInstruction injects default and custom extraVoicePrompt and omits blank values`() {
+        val assistantId = Uuid.random()
+        val assistant = Assistant(id = assistantId, systemPrompt = "You are FLIT.")
+        val project = Project(
+            assistantId = assistantId,
+            name = "Voice Lab",
+            systemPrompt = "Focus on clarity.",
+        )
+
+        // Default live voice prompt is injected as a dedicated section between project context and app_context
+        val withDefault = LiveContextBridge.buildSystemInstruction(
+            assistant = assistant,
+            conversation = Conversation(
+                id = Uuid.random(),
+                assistantId = assistantId,
+                projectId = project.id,
+                messageNodes = emptyList(),
+                contextSummary = "Earlier summary.",
+            ),
+            promptContext = LivePromptContext(project = project),
+            extraVoicePrompt = DEFAULT_LIVE_VOICE_PROMPT,
+        )
+        assertNotNull(withDefault)
+        val defaultText = requireNotNull(withDefault)
+        assertTrue(defaultText.contains("## Live Voice Conversation Guidelines"))
+        assertTrue(defaultText.contains("<live_voice_prompt>\n$DEFAULT_LIVE_VOICE_PROMPT\n</live_voice_prompt>"))
+        assertTrue(defaultText.indexOf("## 当前项目上下文") < defaultText.indexOf("## Live Voice Conversation Guidelines"))
+        assertTrue(defaultText.indexOf("## Live Voice Conversation Guidelines") < defaultText.indexOf("<app_context>"))
+
+        // Custom prompt is trimmed and works even when assistant prompt is empty
+        val customOnly = LiveContextBridge.buildSystemInstruction(
+            assistant = Assistant(id = assistantId, systemPrompt = "   "),
+            extraVoicePrompt = "  Speak slowly and warmly. \n",
+        )
+        assertEquals(
+            "## Live Voice Conversation Guidelines\n<live_voice_prompt>\nSpeak slowly and warmly.\n</live_voice_prompt>",
+            customOnly,
+        )
+
+        // Blank or whitespace-only extraVoicePrompt is cleanly omitted with no dangling header
+        val blankWithAssistant = LiveContextBridge.buildSystemInstruction(
+            assistant = assistant,
+            extraVoicePrompt = "   \n\t  ",
+        )
+        assertEquals("You are FLIT.", blankWithAssistant)
+        assertFalse(requireNotNull(blankWithAssistant).contains("## Live Voice Conversation Guidelines"))
+        assertFalse(blankWithAssistant.contains("<live_voice_prompt>"))
+
+        // Empty extraVoicePrompt with empty assistant returns null
+        assertNull(
+            LiveContextBridge.buildSystemInstruction(
+                assistant = Assistant(id = assistantId, systemPrompt = ""),
+                extraVoicePrompt = "",
+            )
+        )
+        assertNull(
+            LiveContextBridge.buildSystemInstruction(
+                assistant = null,
+                extraVoicePrompt = "   ",
+            )
+        )
     }
 }

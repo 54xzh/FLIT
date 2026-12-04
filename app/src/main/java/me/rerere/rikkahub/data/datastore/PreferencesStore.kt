@@ -45,6 +45,7 @@ import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LEARNING_MODE_PROMPT
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LIVE_VOICE_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_MODEL_NAME_GENERATION_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_OCR_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_SUGGESTION_PROMPT
@@ -285,6 +286,7 @@ class SettingsStore(
         val EMBEDDING_MODEL = stringPreferencesKey("embedding_model")
         val LIVE_MODEL = stringPreferencesKey("live_model")
         val LIVE_VOICE_NAME = stringPreferencesKey("live_voice_name")
+        val LIVE_VOICE_PROMPT = stringPreferencesKey("live_voice_prompt")
 
         // 提供商
         val PROVIDERS = stringPreferencesKey("providers")
@@ -566,6 +568,7 @@ class SettingsStore(
                 embeddingModelId = preferences[EMBEDDING_MODEL]?.let { Uuid.parse(it) } ?: Uuid.random(),
                 liveModelId = preferences[LIVE_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                 liveVoiceName = preferences[LIVE_VOICE_NAME]?.takeIf { it.isNotBlank() },
+                liveVoicePrompt = preferences[LIVE_VOICE_PROMPT] ?: DEFAULT_LIVE_VOICE_PROMPT,
                 assistantId = assistantId,
                 writeGeneration = preferences[SETTINGS_WRITE_GENERATION] ?: 0L,
                 chatTarget = preferences[CHAT_TARGET]?.let { raw ->
@@ -1050,6 +1053,7 @@ class SettingsStore(
                 finalSettingsToSave.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }?.let {
                     preferences[LIVE_VOICE_NAME] = it
                 } ?: preferences.remove(LIVE_VOICE_NAME)
+                preferences[LIVE_VOICE_PROMPT] = finalSettingsToSave.liveVoicePrompt
 
                 preferences[PROVIDERS] = JsonInstant.encodeToString(finalSettingsToSave.providers)
 
@@ -1340,6 +1344,7 @@ data class Settings(
     val embeddingModelId: Uuid = Uuid.random(),
     val liveModelId: Uuid? = null,
     val liveVoiceName: String? = null,
+    val liveVoicePrompt: String = DEFAULT_LIVE_VOICE_PROMPT,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,
     val chatTarget: ChatTarget = ChatTarget.Assistant(DEFAULT_ASSISTANT_ID),
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,

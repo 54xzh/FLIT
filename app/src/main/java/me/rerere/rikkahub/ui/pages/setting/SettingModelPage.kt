@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -70,6 +73,7 @@ import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material.icons.rounded.Translate
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LIVE_VOICE_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_MODEL_NAME_GENERATION_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_OCR_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_SUGGESTION_PROMPT
@@ -757,6 +761,9 @@ private fun DefaultLiveModelSetting(
     var voiceInput by remember { mutableStateOf(settings.liveVoiceName.orEmpty()) }
     var pendingVoiceTarget by remember { mutableStateOf<String?>(null) }
     var hasPendingVoiceUpdate by remember { mutableStateOf(false) }
+    var promptInput by remember { mutableStateOf(settings.liveVoicePrompt) }
+    var pendingPromptTarget by remember { mutableStateOf<String?>(null) }
+    var hasPendingPromptUpdate by remember { mutableStateOf(false) }
 
     LaunchedEffect(settings.liveVoiceName) {
         val saved = settings.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }
@@ -768,6 +775,19 @@ private fun DefaultLiveModelSetting(
         }
         if (voiceInput.trim().takeIf { it.isNotBlank() } != saved) {
             voiceInput = saved.orEmpty()
+        }
+    }
+
+    LaunchedEffect(settings.liveVoicePrompt) {
+        val saved = settings.liveVoicePrompt
+        if (hasPendingPromptUpdate) {
+            if (saved == pendingPromptTarget) {
+                hasPendingPromptUpdate = false
+            }
+            return@LaunchedEffect
+        }
+        if (promptInput != saved) {
+            promptInput = saved
         }
     }
 
@@ -784,6 +804,21 @@ private fun DefaultLiveModelSetting(
         hasPendingVoiceUpdate = true
         vm.updateSettings { current ->
             current.copy(liveVoiceName = normalized)
+        }
+    }
+
+    fun updateLiveVoicePrompt(newValue: String) {
+        promptInput = newValue
+        if (newValue == settings.liveVoicePrompt && !hasPendingPromptUpdate) {
+            return
+        }
+        if (hasPendingPromptUpdate && newValue == pendingPromptTarget) {
+            return
+        }
+        pendingPromptTarget = newValue
+        hasPendingPromptUpdate = true
+        vm.updateSettings { current ->
+            current.copy(liveVoicePrompt = newValue)
         }
     }
 
@@ -868,6 +903,8 @@ private fun DefaultLiveModelSetting(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .imePadding()
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -982,6 +1019,61 @@ private fun DefaultLiveModelSetting(
                                 modifier = Modifier.graphicsLayer {
                                     scaleX = resetScale
                                     scaleY = resetScale
+                                }
+                            ) {
+                                Text(stringResource(R.string.setting_model_page_reset_to_default))
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                FormItem(
+                    label = {
+                        Text(stringResource(R.string.setting_model_page_live_voice_prompt))
+                    },
+                    description = {
+                        Text(stringResource(R.string.setting_model_page_live_voice_prompt_desc))
+                    }
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = promptInput,
+                            onValueChange = { updateLiveVoicePrompt(it) },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 4,
+                            maxLines = 10,
+                            shape = AppShapes.InputField,
+                            placeholder = {
+                                Text(stringResource(R.string.setting_model_page_live_voice_prompt_placeholder))
+                            },
+                        )
+
+                        if (promptInput != DEFAULT_LIVE_VOICE_PROMPT) {
+                            val resetPromptInteractionSource = remember { MutableInteractionSource() }
+                            val isResetPromptPressed by resetPromptInteractionSource.collectIsPressedAsState()
+                            val resetPromptScale by animateFloatAsState(
+                                targetValue = if (isResetPromptPressed) 0.85f else 1f,
+                                animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+                                label = "liveVoicePromptResetScale"
+                            )
+                            TextButton(
+                                onClick = {
+                                    haptics.perform(HapticPattern.Pop)
+                                    focusManager.clearFocus()
+                                    updateLiveVoicePrompt(DEFAULT_LIVE_VOICE_PROMPT)
+                                },
+                                shape = AppShapes.ButtonPill,
+                                interactionSource = resetPromptInteractionSource,
+                                modifier = Modifier.graphicsLayer {
+                                    scaleX = resetPromptScale
+                                    scaleY = resetPromptScale
                                 }
                             ) {
                                 Text(stringResource(R.string.setting_model_page_reset_to_default))
