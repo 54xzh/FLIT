@@ -11,10 +11,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -62,8 +59,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -72,6 +67,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,15 +116,10 @@ internal enum class LiveVisualizerPhase {
 internal data class LiveAvatarScaleMetrics(
     val activeEnergy: Float,
     val avatarScale: Float,
-    val innerHaloScale: Float,
-    val outerHaloScale: Float,
-    val haloAlpha: Float,
 )
 
 private const val LIVE_AVATAR_NOISE_FLOOR = 0.02f
 private const val LIVE_AVATAR_MAX_SCALE_BOOST = 0.22f
-private const val LIVE_INNER_HALO_MAX_SCALE_BOOST = 0.30f
-private const val LIVE_OUTER_HALO_MAX_SCALE_BOOST = 0.42f
 
 /**
  * Determines whether the Live Voice Call UI should be hidden, shown as the full-screen voice call
@@ -231,7 +222,7 @@ internal fun resolveLiveVisualizerPhase(state: LiveSessionState): LiveVisualizer
 }
 
 /**
- * Maps live voice session energy levels into avatar and concentric halo scale targets.
+ * Maps live voice session energy levels into avatar scale targets.
  *
  * - Idle / Ending / Error remain calm at `1.0f`.
  * - Connecting / Reconnecting gently breathe using [connectingPulse] (`0f..1f`).
@@ -246,20 +237,10 @@ internal fun resolveLiveAvatarScaleMetrics(
 
     return when (state.status) {
         LiveCallStatus.Idle,
-        LiveCallStatus.Ending -> LiveAvatarScaleMetrics(
-            activeEnergy = 0f,
-            avatarScale = 1f,
-            innerHaloScale = 1f,
-            outerHaloScale = 1f,
-            haloAlpha = 0.08f,
-        )
-
+        LiveCallStatus.Ending,
         LiveCallStatus.Error -> LiveAvatarScaleMetrics(
             activeEnergy = 0f,
             avatarScale = 1f,
-            innerHaloScale = 1f,
-            outerHaloScale = 1f,
-            haloAlpha = 0.14f,
         )
 
         LiveCallStatus.Connecting,
@@ -269,9 +250,6 @@ internal fun resolveLiveAvatarScaleMetrics(
             LiveAvatarScaleMetrics(
                 activeEnergy = energy,
                 avatarScale = 1f + energy * 0.16f,
-                innerHaloScale = 1f + energy * 0.36f,
-                outerHaloScale = 1f + energy * 0.56f,
-                haloAlpha = 0.12f + energy * 0.26f,
             )
         }
 
@@ -285,17 +263,9 @@ internal fun resolveLiveAvatarScaleMetrics(
                 ((raw - LIVE_AVATAR_NOISE_FLOOR) / (1f - LIVE_AVATAR_NOISE_FLOOR)).coerceIn(0f, 1f)
             }
             val energy = if (normalized <= 0f) 0f else normalized.pow(0.65f).coerceIn(0f, 1f)
-            val haloAlpha = when {
-                energy > 0f -> 0.16f + energy * 0.28f
-                state.isMuted -> 0.08f
-                else -> 0.14f
-            }
             LiveAvatarScaleMetrics(
                 activeEnergy = energy,
                 avatarScale = 1f + energy * LIVE_AVATAR_MAX_SCALE_BOOST,
-                innerHaloScale = 1f + energy * LIVE_INNER_HALO_MAX_SCALE_BOOST,
-                outerHaloScale = 1f + energy * LIVE_OUTER_HALO_MAX_SCALE_BOOST,
-                haloAlpha = haloAlpha,
             )
         }
     }
@@ -460,10 +430,10 @@ internal fun BoxScope.ChatLiveCallOverlayHost(
         visible = overlayMode == LiveCallOverlayMode.CompactBar,
         modifier = Modifier
             .align(Alignment.TopCenter)
-            .padding(top = compactBarTopOffset + 8.dp, start = 12.dp, end = 12.dp),
+            .padding(top = compactBarTopOffset + 4.dp, start = 16.dp, end = 16.dp),
         enter = fadeIn(spring(dampingRatio = 0.6f, stiffness = 300f)) +
             scaleIn(
-                initialScale = 0.90f,
+                initialScale = 0.94f,
                 animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
             ) +
             slideInVertically(
@@ -472,7 +442,7 @@ internal fun BoxScope.ChatLiveCallOverlayHost(
             ),
         exit = fadeOut(spring(dampingRatio = 0.6f, stiffness = 300f)) +
             scaleOut(
-                targetScale = 0.90f,
+                targetScale = 0.94f,
                 animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
             ) +
             slideOutVertically(
@@ -483,8 +453,6 @@ internal fun BoxScope.ChatLiveCallOverlayHost(
     ) {
         LiveCallCompactBar(
             state = liveState,
-            assistant = assistant,
-            assistantName = assistantName,
             enableHaptics = enableHaptics,
             onReturnToVoice = onReturnToVoice,
             onToggleMute = { vm.toggleLiveMute() },
@@ -579,21 +547,6 @@ private fun LiveCallFullScreenView(
         animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
         label = "live_avatar_scale",
     )
-    val animatedInnerHaloScale by animateFloatAsState(
-        targetValue = metrics.innerHaloScale,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-        label = "live_inner_halo_scale",
-    )
-    val animatedOuterHaloScale by animateFloatAsState(
-        targetValue = metrics.outerHaloScale,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-        label = "live_outer_halo_scale",
-    )
-    val animatedHaloAlpha by animateFloatAsState(
-        targetValue = metrics.haloAlpha,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-        label = "live_halo_alpha",
-    )
 
     val accentColor by animateColorAsState(
         targetValue = when (phase) {
@@ -604,7 +557,7 @@ private fun LiveCallFullScreenView(
             LiveVisualizerPhase.Error -> MaterialTheme.colorScheme.error
         },
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-        label = "live_ambient_accent_color",
+        label = "live_status_accent_color",
     )
 
     val statusCaption = when (phase) {
@@ -629,167 +582,145 @@ private fun LiveCallFullScreenView(
                 onClick = {},
             ),
         color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            // Soft radial ambient glow centered behind the avatar
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val glowCenter = Offset(size.width * 0.5f, size.height * 0.45f)
-                val baseRadius = minOf(size.width, size.height) * 0.52f
-                val reactiveRadius = (baseRadius * (0.90f + (animatedOuterHaloScale - 1f) * 0.55f))
-                    .coerceAtLeast(1f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            accentColor.copy(alpha = (animatedHaloAlpha * 0.65f).coerceIn(0.05f, 0.28f)),
-                            accentColor.copy(alpha = (animatedHaloAlpha * 0.22f).coerceIn(0.02f, 0.10f)),
-                            Color.Transparent,
-                        ),
-                        center = glowCenter,
-                        radius = reactiveRadius,
-                    ),
-                    radius = reactiveRadius,
-                    center = glowCenter,
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+        ) {
+            // Top bar: restrained status + model name + Switch to Chat tonal pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Top bar: Live status pill + model name + Switch to Chat button
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top,
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            LiveStatusBadge(
-                                status = state.status,
-                                connectedAtMillis = state.connectedAtMillis,
-                            )
-                            if (isOtherConversation && state.isSessionRunning) {
-                                Text(
-                                    text = stringResource(R.string.live_call_other_conversation),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Text(
-                            text = modelDisplayName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
-                    }
-
-                    if (!isError) {
-                        Spacer(modifier = Modifier.width(12.dp))
-                        LiveFidgetCompactPillButton(
-                            text = stringResource(R.string.live_call_action_switch_to_chat),
-                            icon = Icons.AutoMirrored.Rounded.Chat,
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = MaterialTheme.colorScheme.onSurface,
-                            border = BorderStroke(
-                                1.dp,
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                            ),
-                            onClick = {
-                                haptics.perform(HapticPattern.Pop)
-                                onSwitchToChat()
+                        LiveStatusDot(status = state.status)
+                        LiveStatusText(
+                            status = state.status,
+                            connectedAtMillis = state.connectedAtMillis,
+                            color = if (isError) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
                             },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
                         )
-                    }
-                }
-
-                // Center hero area: Assistant Avatar + Name + Status label (or centered Error card)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (isError) {
-                        LiveFullScreenErrorCard(
-                            errorMessage = state.errorMessage
-                                ?: stringResource(R.string.live_call_error_generic),
-                            enableHaptics = enableHaptics,
-                            onRetry = onRetry,
-                            onClose = onDismissError,
-                        )
-                    } else {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(20.dp),
-                        ) {
-                            LiveVoiceAvatarCenterpiece(
-                                assistant = assistant,
-                                assistantName = assistantName,
-                                accentColor = accentColor,
-                                avatarScale = animatedAvatarScale,
-                                innerHaloScale = animatedInnerHaloScale,
-                                outerHaloScale = animatedOuterHaloScale,
-                                haloAlpha = animatedHaloAlpha,
+                        if (isOtherConversation && state.isSessionRunning) {
+                            Text(
+                                text = stringResource(R.string.live_call_other_conversation),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            ) {
-                                Text(
-                                    text = assistantName,
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = statusCaption,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = if (phase == LiveVisualizerPhase.Muted) {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    } else {
-                                        accentColor
-                                    },
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                         }
                     }
-                }
-
-                // Bottom tactile controls dock
-                if (!isError) {
-                    LiveFullScreenControlsDock(
-                        isMuted = state.isMuted,
-                        isSpeakerphoneOn = state.isSpeakerphoneOn,
-                        audioRoute = state.audioRoute,
-                        isEnding = state.status == LiveCallStatus.Ending,
-                        enableHaptics = enableHaptics,
-                        onToggleMute = onToggleMute,
-                        onToggleSpeakerphone = onToggleSpeakerphone,
-                        onHangUp = onHangUp,
+                    Text(
+                        text = modelDisplayName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+
+                if (!isError) {
+                    Spacer(modifier = Modifier.width(12.dp))
+                    LiveFidgetCompactPillButton(
+                        text = stringResource(R.string.live_call_action_switch_to_chat),
+                        icon = Icons.AutoMirrored.Rounded.Chat,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        onClick = {
+                            haptics.perform(HapticPattern.Pop)
+                            onSwitchToChat()
+                        },
+                    )
+                }
+            }
+
+            // Center hero area: flat Assistant Avatar + Name + Status label (or flat Error card)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isError) {
+                    LiveFullScreenErrorCard(
+                        errorMessage = state.errorMessage
+                            ?: stringResource(R.string.live_call_error_generic),
+                        enableHaptics = enableHaptics,
+                        onRetry = onRetry,
+                        onClose = onDismissError,
+                    )
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        LiveVoiceAvatarCenterpiece(
+                            assistant = assistant,
+                            assistantName = assistantName,
+                            avatarScale = animatedAvatarScale,
+                        )
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Text(
+                                text = assistantName,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = statusCaption,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (phase == LiveVisualizerPhase.Muted) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    accentColor
+                                },
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Bottom tactile controls dock
+            if (!isError) {
+                LiveFullScreenControlsDock(
+                    isMuted = state.isMuted,
+                    isSpeakerphoneOn = state.isSpeakerphoneOn,
+                    audioRoute = state.audioRoute,
+                    isEnding = state.status == LiveCallStatus.Ending,
+                    enableHaptics = enableHaptics,
+                    onToggleMute = onToggleMute,
+                    onToggleSpeakerphone = onToggleSpeakerphone,
+                    onHangUp = onHangUp,
+                )
             }
         }
     }
@@ -799,66 +730,26 @@ private fun LiveCallFullScreenView(
 private fun LiveVoiceAvatarCenterpiece(
     assistant: Assistant,
     assistantName: String,
-    accentColor: Color,
     avatarScale: Float,
-    innerHaloScale: Float,
-    outerHaloScale: Float,
-    haloAlpha: Float,
 ) {
     val avatarDiameter = 140.dp
+    // Reserve layout headroom for peak audio-reactive scale without shifting surrounding text
     Box(
-        modifier = Modifier.size(248.dp),
+        modifier = Modifier.size(184.dp),
         contentAlignment = Alignment.Center,
     ) {
-        // Outer concentric translucent halo ring
-        Box(
-            modifier = Modifier
-                .size(avatarDiameter)
-                .graphicsLayer {
-                    scaleX = outerHaloScale
-                    scaleY = outerHaloScale
-                }
-                .clip(AppShapes.ButtonPill)
-                .background(accentColor.copy(alpha = (haloAlpha * 0.45f).coerceIn(0.03f, 0.24f))),
-        )
-
-        // Inner concentric translucent halo ring
-        Box(
-            modifier = Modifier
-                .size(avatarDiameter)
-                .graphicsLayer {
-                    scaleX = innerHaloScale
-                    scaleY = innerHaloScale
-                }
-                .clip(AppShapes.ButtonPill)
-                .background(accentColor.copy(alpha = (haloAlpha * 0.78f).coerceIn(0.06f, 0.34f))),
-        )
-
-        // Audio-reactive Assistant Avatar reusing FLIT's UIAvatar
-        Surface(
+        UIAvatar(
+            name = assistantName,
+            value = assistant.avatar,
             modifier = Modifier
                 .size(avatarDiameter)
                 .graphicsLayer {
                     scaleX = avatarScale
                     scaleY = avatarScale
                 }
-                .border(
-                    width = 2.dp,
-                    color = accentColor.copy(alpha = (0.30f + haloAlpha).coerceIn(0.25f, 0.85f)),
-                    shape = AppShapes.ButtonPill,
-                ),
-            shape = AppShapes.ButtonPill,
-            shadowElevation = 10.dp,
-            tonalElevation = 4.dp,
-            color = MaterialTheme.colorScheme.secondaryContainer,
-        ) {
-            UIAvatar(
-                name = assistantName,
-                value = assistant.avatar,
-                modifier = Modifier.fillMaxSize(),
-                loading = false,
-            )
-        }
+                .clip(AppShapes.Avatar),
+            loading = false,
+        )
     }
 }
 
@@ -877,9 +768,8 @@ private fun LiveFullScreenErrorCard(
             .widthIn(max = 360.dp),
         shape = AppShapes.CardLarge,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        shadowElevation = 8.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.38f)),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Column(
             modifier = Modifier
@@ -1100,27 +990,38 @@ private fun LiveLabeledControlButton(
 @Composable
 private fun LiveCallCompactBar(
     state: LiveSessionState,
-    assistant: Assistant,
-    assistantName: String,
     enableHaptics: Boolean,
     onReturnToVoice: () -> Unit,
     onToggleMute: () -> Unit,
     onHangUp: () -> Unit,
 ) {
     val haptics = rememberPremiumHaptics(enabled = enableHaptics)
+    val isEnding = state.status == LiveCallStatus.Ending
     val returnInteractionSource = remember { MutableInteractionSource() }
     val isReturnPressed by returnInteractionSource.collectIsPressedAsState()
     val returnScale by animateFloatAsState(
-        targetValue = if (isReturnPressed) 0.96f else 1f,
+        targetValue = if (isReturnPressed) 0.97f else 1f,
         animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
         label = "live_compact_bar_scale",
+    )
+
+    val statusTint by animateColorAsState(
+        targetValue = when (state.status) {
+            LiveCallStatus.Active -> MaterialTheme.colorScheme.primary
+            LiveCallStatus.Error -> MaterialTheme.colorScheme.error
+            LiveCallStatus.Connecting,
+            LiveCallStatus.Reconnecting -> MaterialTheme.colorScheme.tertiary
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+        label = "live_compact_status_tint",
     )
 
     val muteBg by animateColorAsState(
         targetValue = if (state.isMuted) {
             MaterialTheme.colorScheme.errorContainer
         } else {
-            MaterialTheme.colorScheme.surfaceContainerHighest
+            Color.Transparent
         },
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
         label = "live_compact_mute_bg",
@@ -1129,7 +1030,7 @@ private fun LiveCallCompactBar(
         targetValue = if (state.isMuted) {
             MaterialTheme.colorScheme.onErrorContainer
         } else {
-            MaterialTheme.colorScheme.onSurface
+            MaterialTheme.colorScheme.onSurfaceVariant
         },
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
         label = "live_compact_mute_fg",
@@ -1139,6 +1040,7 @@ private fun LiveCallCompactBar(
 
     Surface(
         modifier = Modifier
+            .fillMaxWidth()
             .widthIn(max = 420.dp)
             .graphicsLayer {
                 scaleX = returnScale
@@ -1146,18 +1048,20 @@ private fun LiveCallCompactBar(
             },
         shape = AppShapes.ButtonPill,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        shadowElevation = 8.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f)),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 modifier = Modifier
-                    .weight(1f, fill = false)
+                    .weight(1f)
+                    .heightIn(min = 36.dp)
                     .clip(AppShapes.ButtonPill)
                     .semantics {
                         role = Role.Button
@@ -1170,38 +1074,24 @@ private fun LiveCallCompactBar(
                             haptics.perform(HapticPattern.Pop)
                             onReturnToVoice()
                         },
-                    )
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                LiveStatusPulseDot(status = state.status)
-                UIAvatar(
-                    name = assistantName,
-                    value = assistant.avatar,
-                    modifier = Modifier.size(26.dp),
-                    loading = false,
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    tint = statusTint,
+                    modifier = Modifier.size(18.dp),
                 )
                 LiveStatusText(
                     status = state.status,
                     connectedAtMillis = state.connectedAtMillis,
                     color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
                 )
             }
-
-            LiveFidgetCompactPillButton(
-                text = returnDescription,
-                icon = Icons.Rounded.GraphicEq,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                height = 34.dp,
-                horizontalPadding = 10.dp,
-                iconSize = 16.dp,
-                onClick = {
-                    haptics.perform(HapticPattern.Pop)
-                    onReturnToVoice()
-                },
-            )
 
             LiveFidgetIconButton(
                 icon = if (state.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
@@ -1210,8 +1100,9 @@ private fun LiveCallCompactBar(
                 ),
                 containerColor = muteBg,
                 contentColor = muteFg,
-                size = 34.dp,
-                iconSize = 18.dp,
+                size = 36.dp,
+                iconSize = 20.dp,
+                enabled = !isEnding,
                 onClick = {
                     haptics.perform(HapticPattern.Pop)
                     onToggleMute()
@@ -1221,10 +1112,11 @@ private fun LiveCallCompactBar(
             LiveFidgetIconButton(
                 icon = Icons.Rounded.CallEnd,
                 contentDescription = stringResource(R.string.live_call_action_hang_up),
-                containerColor = MaterialTheme.colorScheme.error,
-                contentColor = MaterialTheme.colorScheme.onError,
-                size = 34.dp,
-                iconSize = 18.dp,
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                size = 36.dp,
+                iconSize = 20.dp,
+                enabled = !isEnding,
                 onClick = {
                     haptics.perform(HapticPattern.Thud)
                     onHangUp()
@@ -1235,50 +1127,7 @@ private fun LiveCallCompactBar(
 }
 
 @Composable
-private fun LiveStatusBadge(
-    status: LiveCallStatus,
-    connectedAtMillis: Long?,
-) {
-    val badgeContainerColor by animateColorAsState(
-        targetValue = when (status) {
-            LiveCallStatus.Active -> MaterialTheme.colorScheme.primaryContainer
-            LiveCallStatus.Error -> MaterialTheme.colorScheme.errorContainer
-            else -> MaterialTheme.colorScheme.secondaryContainer
-        },
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-        label = "live_status_badge_bg",
-    )
-    val badgeContentColor by animateColorAsState(
-        targetValue = when (status) {
-            LiveCallStatus.Active -> MaterialTheme.colorScheme.onPrimaryContainer
-            LiveCallStatus.Error -> MaterialTheme.colorScheme.onErrorContainer
-            else -> MaterialTheme.colorScheme.onSecondaryContainer
-        },
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-        label = "live_status_badge_fg",
-    )
-
-    Surface(
-        shape = AppShapes.ButtonPill,
-        color = badgeContainerColor,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            LiveStatusPulseDot(status = status)
-            LiveStatusText(
-                status = status,
-                connectedAtMillis = connectedAtMillis,
-                color = badgeContentColor,
-            )
-        }
-    }
-}
-
-@Composable
-private fun LiveStatusPulseDot(
+private fun LiveStatusDot(
     status: LiveCallStatus,
     modifier: Modifier = Modifier,
 ) {
@@ -1294,41 +1143,9 @@ private fun LiveStatusPulseDot(
         label = "live_dot_color",
     )
 
-    val pulseScale = remember { Animatable(1f) }
-    val shouldPulse = status == LiveCallStatus.Active ||
-        status == LiveCallStatus.Connecting ||
-        status == LiveCallStatus.Reconnecting
-
-    LaunchedEffect(shouldPulse) {
-        if (!shouldPulse) {
-            pulseScale.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-            )
-            return@LaunchedEffect
-        }
-        while (true) {
-            pulseScale.animateTo(
-                targetValue = 1.32f,
-                animationSpec = spring(dampingRatio = 0.55f, stiffness = 220f),
-            )
-            delay(450L)
-            pulseScale.animateTo(
-                targetValue = 0.88f,
-                animationSpec = spring(dampingRatio = 0.55f, stiffness = 220f),
-            )
-            delay(450L)
-        }
-    }
-
     Box(
         modifier = modifier
-            .size(9.dp)
-            .graphicsLayer {
-                val s = pulseScale.value
-                scaleX = s
-                scaleY = s
-            }
+            .size(8.dp)
             .clip(AppShapes.ButtonPill)
             .background(dotColor),
     )
@@ -1339,19 +1156,23 @@ private fun LiveStatusText(
     status: LiveCallStatus,
     connectedAtMillis: Long?,
     color: Color,
+    style: TextStyle = MaterialTheme.typography.labelLarge,
+    fontWeight: FontWeight = FontWeight.Medium,
 ) {
     when (status) {
         LiveCallStatus.Active -> {
             LiveCallDurationText(
                 connectedAtMillis = connectedAtMillis,
                 color = color,
+                style = style,
+                fontWeight = fontWeight,
             )
         }
         LiveCallStatus.Connecting -> {
             Text(
                 text = stringResource(R.string.live_call_status_connecting),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = style,
+                fontWeight = fontWeight,
                 color = color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1360,8 +1181,8 @@ private fun LiveStatusText(
         LiveCallStatus.Reconnecting -> {
             Text(
                 text = stringResource(R.string.live_call_status_reconnecting),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = style,
+                fontWeight = fontWeight,
                 color = color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1370,8 +1191,8 @@ private fun LiveStatusText(
         LiveCallStatus.Ending -> {
             Text(
                 text = stringResource(R.string.live_call_status_ending),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = style,
+                fontWeight = fontWeight,
                 color = color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1380,8 +1201,8 @@ private fun LiveStatusText(
         LiveCallStatus.Error -> {
             Text(
                 text = stringResource(R.string.live_call_status_error),
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = style,
+                fontWeight = fontWeight,
                 color = color,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1395,6 +1216,8 @@ private fun LiveStatusText(
 private fun LiveCallDurationText(
     connectedAtMillis: Long?,
     color: Color,
+    style: TextStyle = MaterialTheme.typography.labelLarge,
+    fontWeight: FontWeight = FontWeight.Medium,
 ) {
     var elapsedMillis by remember(connectedAtMillis) {
         mutableLongStateOf(
@@ -1417,8 +1240,8 @@ private fun LiveCallDurationText(
     val livePrefix = stringResource(R.string.live_call_status_live)
     Text(
         text = "$livePrefix · ${formatLiveCallDuration(elapsedMillis)}",
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.SemiBold,
+        style = style,
+        fontWeight = fontWeight,
         color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -1484,10 +1307,9 @@ private fun LiveFidgetCompactPillButton(
     containerColor: Color,
     contentColor: Color,
     modifier: Modifier = Modifier,
-    height: Dp = 38.dp,
+    height: Dp = 36.dp,
     horizontalPadding: Dp = 14.dp,
     iconSize: Dp = 18.dp,
-    border: BorderStroke? = null,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
@@ -1520,7 +1342,8 @@ private fun LiveFidgetCompactPillButton(
             ),
         shape = AppShapes.ButtonPill,
         color = containerColor,
-        border = border,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = horizontalPadding),
@@ -1535,8 +1358,8 @@ private fun LiveFidgetCompactPillButton(
             )
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
                 color = contentColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

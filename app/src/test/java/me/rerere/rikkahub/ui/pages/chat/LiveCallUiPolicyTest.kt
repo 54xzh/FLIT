@@ -108,10 +108,14 @@ class LiveCallUiPolicyTest {
 
     @Test
     fun `resolveLiveAvatarScaleMetrics maps audio levels, mute, connecting pulse, and invalid values safely`() {
-        // Idle / Ending stay calm at 1.0f
+        // Idle / Ending / Error stay calm at 1.0f
         val idle = resolveLiveAvatarScaleMetrics(LiveSessionState(status = LiveCallStatus.Idle))
+        assertEquals(0f, idle.activeEnergy, 0.0001f)
         assertEquals(1.0f, idle.avatarScale, 0.0001f)
-        assertEquals(1.0f, idle.outerHaloScale, 0.0001f)
+
+        val error = resolveLiveAvatarScaleMetrics(LiveSessionState(status = LiveCallStatus.Error))
+        assertEquals(0f, error.activeEnergy, 0.0001f)
+        assertEquals(1.0f, error.avatarScale, 0.0001f)
 
         // Active below noise floor remains at 1.0f
         val quiet = resolveLiveAvatarScaleMetrics(
@@ -123,9 +127,8 @@ class LiveCallUiPolicyTest {
         )
         assertEquals(0f, quiet.activeEnergy, 0.0001f)
         assertEquals(1.0f, quiet.avatarScale, 0.0001f)
-        assertEquals(1.0f, quiet.outerHaloScale, 0.0001f)
 
-        // Peak AI speech expands avatar to ~1.22f and outer halo to ~1.42f
+        // Peak AI speech expands avatar to ~1.22f
         val peakAi = resolveLiveAvatarScaleMetrics(
             LiveSessionState(
                 status = LiveCallStatus.Active,
@@ -133,9 +136,8 @@ class LiveCallUiPolicyTest {
                 inputLevel = 0f,
             )
         )
+        assertEquals(1.0f, peakAi.activeEnergy, 0.001f)
         assertEquals(1.22f, peakAi.avatarScale, 0.001f)
-        assertEquals(1.30f, peakAi.innerHaloScale, 0.001f)
-        assertEquals(1.42f, peakAi.outerHaloScale, 0.001f)
 
         // Mid-level user speech expands avatar smoothly between 1.0f and 1.22f
         val userSpeaking = resolveLiveAvatarScaleMetrics(
@@ -146,9 +148,8 @@ class LiveCallUiPolicyTest {
                 outputLevel = 0f,
             )
         )
+        assertTrue(userSpeaking.activeEnergy > 0f && userSpeaking.activeEnergy < 1f)
         assertTrue(userSpeaking.avatarScale > 1.05f && userSpeaking.avatarScale < 1.22f)
-        assertTrue(userSpeaking.outerHaloScale > userSpeaking.innerHaloScale)
-        assertTrue(userSpeaking.innerHaloScale > userSpeaking.avatarScale)
 
         // Muted suppresses mic input when assistant is silent
         val mutedSilent = resolveLiveAvatarScaleMetrics(
@@ -159,8 +160,8 @@ class LiveCallUiPolicyTest {
                 outputLevel = 0f,
             )
         )
+        assertEquals(0f, mutedSilent.activeEnergy, 0.0001f)
         assertEquals(1.0f, mutedSilent.avatarScale, 0.0001f)
-        assertEquals(1.0f, mutedSilent.outerHaloScale, 0.0001f)
 
         // Muted still allows AI output audio to animate the assistant avatar
         val mutedAiSpeaking = resolveLiveAvatarScaleMetrics(
@@ -179,7 +180,6 @@ class LiveCallUiPolicyTest {
             connectingPulse = 1.0f,
         )
         assertTrue(connecting.avatarScale > 1.0f && connecting.avatarScale < 1.08f)
-        assertTrue(connecting.outerHaloScale > connecting.avatarScale)
 
         // Non-finite or out-of-range values never produce NaN or exceed bounds
         val sanitized = resolveLiveAvatarScaleMetrics(
@@ -189,8 +189,8 @@ class LiveCallUiPolicyTest {
                 outputLevel = 5.0f,
             )
         )
+        assertEquals(1.0f, sanitized.activeEnergy, 0.001f)
         assertEquals(1.22f, sanitized.avatarScale, 0.001f)
-        assertEquals(1.42f, sanitized.outerHaloScale, 0.001f)
     }
 
     @Test
