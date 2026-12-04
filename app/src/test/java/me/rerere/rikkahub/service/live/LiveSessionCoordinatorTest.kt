@@ -744,6 +744,7 @@ class LiveSessionCoordinatorTest {
                 conn.simulateMessage("""{"serverContent":{"turnComplete":true}}""")
             }
 
+            awaitCondition { (fixture.store.current(conversationId)?.messageNodes?.size ?: 0) == totalRounds * 2 }
             fixture.coordinator.stopSession()
 
             val persisted = fixture.store.current(conversationId)!!
