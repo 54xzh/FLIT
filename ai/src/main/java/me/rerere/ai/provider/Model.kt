@@ -89,6 +89,10 @@ fun Model.effectiveImageGenCapabilities(): ImageGenCapabilities? {
 fun Model.isGeminiImageModel(): Boolean =
     me.rerere.ai.registry.ModelRegistry.IS_GEMINI_IMAGE_MODEL.getData(modelId)
 
+// 判断该模型是否为 Gemini Live API 实时多模态模型 (BidiGenerateContent)
+fun Model.isGeminiLiveModel(): Boolean =
+    me.rerere.ai.registry.ModelRegistry.IS_GEMINI_LIVE_MODEL.getData(modelId)
+
 // 是否支持 Pro 模式 (reasoning.mode=pro): 仅 GPT-5.6 系列
 // 端点限制是 OpenAI 官方平台行为, 第三方 provider (OpenRouter 等) Chat Completions 也支持, 故只看模型
 fun Model.supportsProMode(): Boolean =
@@ -105,6 +109,7 @@ enum class ModelType {
     IMAGE,
     EMBEDDING,
     DECISION,
+    LIVE,
 }
 
 fun Model.withDetectedDecisionType(): Model =
@@ -118,6 +123,7 @@ fun Model.withDetectedDecisionType(): Model =
 enum class Modality {
     TEXT,
     IMAGE,
+    AUDIO,
 }
 
 @Serializable

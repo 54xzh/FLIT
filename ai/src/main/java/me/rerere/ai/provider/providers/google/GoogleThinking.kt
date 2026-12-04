@@ -42,6 +42,7 @@ internal fun googleThinkingLevel(modelId: String, level: ReasoningLevel): String
     }
     val supported = when {
         gemini4WithXhigh.match(modelId) -> levelsWithXhigh
+        ModelRegistry.IS_GEMINI_LIVE_MODEL.getData(modelId) -> levelsWithMinimal
         ModelRegistry.GEMINI_4_SERIES.match(modelId) -> standardLevels
         ModelRegistry.GEMINI_3_PRO_IMAGE.match(modelId) -> listOf(ThinkingLevel.HIGH)
         ModelRegistry.GEMINI_3_1_FLASH_IMAGE.match(modelId) ->

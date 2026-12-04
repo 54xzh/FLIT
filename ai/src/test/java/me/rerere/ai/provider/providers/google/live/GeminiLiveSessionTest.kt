@@ -1,0 +1,249 @@
+package me.rerere.ai.provider.providers.google.live
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import me.rerere.ai.provider.ProviderProxy
+import me.rerere.ai.ui.UIMessage
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+
+class GeminiLiveSessionTest {
+    private val jsonParser = Json { ignoreUnknownKeys = true }
+
+    private class FakeWebSocketConnection(
+        val url: String,
+        val headers: Map<String, String>,
+        val listener: LiveWebSocketListener,
+    ) : LiveWebSocketConnection {
+        val sentFrames = CopyOnWriteArrayList<String>()
+        @Volatile var closed = false
+        @Volatile var cancelled = false
+
+        override fun send(text: String): Boolean {
+            if (closed || cancelled) return false
+            sentFrames += text
+            return true
+        }
+
+        override fun close(code: Int, reason: String?): Boolean {
+            closed = true
+            return true
+        }
+
+        override fun cancel() {
+            cancelled = true
+        }
+
+        fun simulateOpen() = listener.onOpen(this)
+        fun simulateMessage(text: String) = listener.onTextMessage(this, text)
+        fun simulateFailure(t: Throwable) = listener.onFailure(this, t)
+        fun simulateClosed(code: Int = 1006, reason: String = "abnormal") = listener.onClosed(this, code, reason)
+    }
+
+    private class FakeTransport(
+        private val autoOpen: Boolean = true,
+    ) : LiveWebSocketTransport {
+        val connections = CopyOnWriteArrayList<FakeWebSocketConnection>()
+
+        override fun connect(
+            url: String,
+            headers: Map<String, String>,
+            listener: LiveWebSocketListener,
+        ): LiveWebSocketConnection {
+            val connection = FakeWebSocketConnection(url, headers, listener)
+            connections += connection
+            if (autoOpen) {
+                connection.simulateOpen()
+            }
+            return connection
+        }
+    }
+
+    private fun testEndpoint() = GeminiLiveEndpoint(
+        url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=test",
+        headers = emptyMap(),
+        modelResourceName = "models/gemini-4-live",
+    )
+
+    @Test
+    fun `handshake sends setup waits for setupComplete and streams audio and interruption`() = runBlocking {
+        val transport = FakeTransport(autoOpen = true)
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(modelId = "gemini-4-live", voiceName = "Puck"),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            handshakeTimeoutMillis = 5_000L,
+            reconnectDelayMillis = { 0L },
+        )
+
+        // Sending before Ready must be rejected cleanly
+        assertFalse(session.sendAudio(byteArrayOf(1, 2, 3, 4)))
+
+        val receivedEvents = CopyOnWriteArrayList<GeminiLiveEvent>()
+        val collector = launch(Dispatchers.Unconfined) {
+            session.events.collect { receivedEvents += it }
+        }
+
+        val connectJob = async(Dispatchers.Unconfined) { session.connect() }
+
+        assertEquals(1, transport.connections.size)
+        val conn = transport.connections[0]
+        assertEquals(GeminiLiveConnectionState.SetupPending, session.state.value)
+        assertEquals(1, conn.sentFrames.size)
+        val setupObj = (jsonParser.parseToJsonElement(conn.sentFrames[0]) as JsonObject)["setup"] as JsonObject
+        assertEquals("models/gemini-4-live", (setupObj["model"] as JsonPrimitive).contentOrNull)
+
+        // Complete handshake
+        conn.simulateMessage("""{"setupComplete": {}}""")
+        connectJob.await()
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+
+        // Send audio, history, text, audioStreamEnd
+        assertTrue(session.sendAudio(byteArrayOf(5, 6, 7, 8)))
+        assertTrue(session.sendHistoryTurns(listOf(UIMessage.user("Context turn"))))
+        assertTrue(session.sendText("Follow up"))
+        assertTrue(session.sendAudioStreamEnd())
+        assertEquals(5, conn.sentFrames.size)
+
+        // Receive audio chunk + interrupted
+        val outPcm = byteArrayOf(11, 22, 33, 44)
+        val outB64 = Base64.getEncoder().encodeToString(outPcm)
+        conn.simulateMessage(
+            """{"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "$outB64"}}]}, "interrupted": true}}"""
+        )
+
+        val audioEvent = receivedEvents.filterIsInstance<GeminiLiveEvent.AudioChunk>().single()
+        assertArrayEquals(outPcm, audioEvent.pcmData)
+        assertTrue(receivedEvents.any { it is GeminiLiveEvent.Interrupted })
+
+        session.close()
+        assertTrue(conn.closed)
+        assertTrue(session.state.value is GeminiLiveConnectionState.Closed)
+        collector.cancel()
+    }
+
+    @Test
+    fun `GoAway automatically reconnects using latest sessionResumption handle`() = runBlocking {
+        val transport = FakeTransport(autoOpen = true)
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(
+                modelId = "gemini-4-live",
+                enableSessionResumption = true,
+            ),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            handshakeTimeoutMillis = 5_000L,
+            reconnectDelayMillis = { 0L },
+        )
+
+        val connectJob = async(Dispatchers.Unconfined) { session.connect() }
+        val conn1 = transport.connections[0]
+        conn1.simulateMessage("""{"setupComplete": {}}""")
+        connectJob.await()
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+
+        // Server issues resumption handle
+        conn1.simulateMessage("""{"sessionResumptionUpdate": {"newHandle": "handle-v2", "resumable": true}}""")
+        assertEquals("handle-v2", session.currentResumptionHandle)
+
+        // Server sends GoAway -> session must close conn1 and open conn2 with handle-v2
+        conn1.simulateMessage("""{"goAway": {"timeLeft": "15s"}}""")
+
+        withTimeout(2_000L) {
+            while (transport.connections.size < 2) {
+                kotlinx.coroutines.yield()
+            }
+        }
+        assertTrue(conn1.closed)
+        val conn2 = transport.connections[1]
+        assertEquals(1, conn2.sentFrames.size)
+        val setup2 = (jsonParser.parseToJsonElement(conn2.sentFrames[0]) as JsonObject)["setup"] as JsonObject
+        val resumption = setup2["sessionResumption"] as JsonObject
+        assertEquals("handle-v2", (resumption["handle"] as JsonPrimitive).contentOrNull)
+
+        // Stale close callback from conn1 must not disrupt conn2
+        conn1.simulateClosed(1000, "old socket")
+        conn2.simulateMessage("""{"setupComplete": {}}""")
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+
+        session.close()
+    }
+
+    @Test
+    fun `unexpected failure retries up to maxReconnectAttempts then transitions to Error`() = runBlocking {
+        val transport = FakeTransport(autoOpen = true)
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(
+                modelId = "gemini-4-live",
+                enableSessionResumption = true,
+                resumptionHandle = "initial-handle",
+            ),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            handshakeTimeoutMillis = 5_000L,
+            maxReconnectAttempts = 2,
+            reconnectDelayMillis = { 0L },
+        )
+
+        val connectJob = async(Dispatchers.Unconfined) { session.connect() }
+        transport.connections[0].simulateMessage("""{"setupComplete": {}}""")
+        connectJob.await()
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+
+        // Drop active connection -> triggers attempt 1
+        transport.connections[0].simulateFailure(IOException("network reset 1"))
+        withTimeout(2_000L) {
+            while (transport.connections.size < 2) kotlinx.coroutines.yield()
+        }
+        // Attempt 1 fails -> triggers attempt 2
+        transport.connections[1].simulateFailure(IOException("network reset 2"))
+        withTimeout(2_000L) {
+            while (transport.connections.size < 3) kotlinx.coroutines.yield()
+        }
+        // Attempt 2 fails -> exhausted
+        transport.connections[2].simulateFailure(IOException("network reset 3"))
+
+        val finalState = withTimeout(2_000L) {
+            session.state.first { it is GeminiLiveConnectionState.Error }
+        } as GeminiLiveConnectionState.Error
+        assertEquals(GeminiLiveErrorCode.RECONNECT_EXHAUSTED, finalState.code)
+
+        session.close()
+    }
+
+    @Test
+    fun `GeminiLiveClient configures WebSocket timeouts and pingInterval`() {
+        val baseClient = OkHttpClient.Builder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
+        val liveClient = GeminiLiveClient(
+            baseHttpClient = baseClient,
+            pingIntervalMillis = 15_000L,
+        )
+
+        val wsClient = liveClient.buildWebSocketClient(ProviderProxy.None)
+        assertEquals(0, wsClient.readTimeoutMillis)
+        assertEquals(0, wsClient.callTimeoutMillis)
+        assertEquals(15_000, wsClient.pingIntervalMillis)
+    }
+}

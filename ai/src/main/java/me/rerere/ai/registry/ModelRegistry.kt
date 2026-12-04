@@ -91,6 +91,8 @@ object ModelRegistry {
 
     private val GEMINI_20_FLASH = defineModel {
         tokens("gemini", "2", "0", "flash")
+        notTokens("live")
+        notTokens("native", "audio")
         visionInput()
         toolAbility()
     }
@@ -98,6 +100,8 @@ object ModelRegistry {
     val GEMINI_2_5_FLASH = defineModel {
         tokens("gemini", "2", "5", "flash")
         notTokens("image")
+        notTokens("live")
+        notTokens("native", "audio")
         visionInput()
         toolReasoningAbility()
     }
@@ -128,12 +132,16 @@ object ModelRegistry {
 
     val GEMINI_3_PRO = defineModel {
         tokens("gemini", "3", "pro")
+        notTokens("live")
+        notTokens("native", "audio")
         visionInput()
         toolReasoningAbility()
     }
 
     val GEMINI_3_FLASH = defineModel {
         tokens("gemini", "3", "flash")
+        notTokens("live")
+        notTokens("native", "audio")
         visionInput()
         toolReasoningAbility()
     }
@@ -180,6 +188,34 @@ object ModelRegistry {
     val GEMINI_4_ARGON = defineModel {
         tokens("gemini", "4", "argon")
         visionInput()
+        toolReasoningAbility()
+    }
+
+    val GEMINI_4_LIVE = defineModel {
+        tokens("gemini", "4", "live")
+        audioVisionInput()
+        audioOutput()
+        toolReasoningAbility()
+    }
+
+    val GEMINI_4_LIVE_TRANSLATE = defineModel {
+        tokens("gemini", "4", "live", "translate")
+        audioVisionInput()
+        audioOutput()
+        reasoningAbility()
+    }
+
+    private val GEMINI_GENERIC_LIVE = defineModel {
+        tokens("gemini", "live")
+        audioVisionInput()
+        audioOutput()
+        toolReasoningAbility()
+    }
+
+    private val GEMINI_NATIVE_AUDIO_LIVE = defineModel {
+        tokens("gemini", "native", "audio")
+        audioVisionInput()
+        audioOutput()
         toolReasoningAbility()
     }
 
@@ -418,6 +454,10 @@ object ModelRegistry {
         GEMINI_3_1_PRO_PREVIEW,
         GEMINI_3_1_PRO_PREVIEW_CUSTOMTOOLS,
         GEMINI_3_1_FLASH_IMAGE,
+        GEMINI_4_LIVE,
+        GEMINI_4_LIVE_TRANSLATE,
+        GEMINI_GENERIC_LIVE,
+        GEMINI_NATIVE_AUDIO_LIVE,
         GEMINI_4_SERIES,
         GEMINI_FLASH_LATEST,
         GEMINI_PRO_LATEST,
@@ -488,6 +528,15 @@ object ModelRegistry {
         }
     }
 
+    // 判断是否为 Gemini Live API 实时语音/多模态模型 (BidiGenerateContent)
+    // 覆盖 gemini-4-live* / gemini-4-live-translate / gemini-*-live* / gemini-*-native-audio*
+    val IS_GEMINI_LIVE_MODEL = ModelData { modelId ->
+        GEMINI_4_LIVE.match(modelId) ||
+            GEMINI_4_LIVE_TRANSLATE.match(modelId) ||
+            GEMINI_GENERIC_LIVE.match(modelId) ||
+            GEMINI_NATIVE_AUDIO_LIVE.match(modelId)
+    }
+
     // Pro 模式 (reasoning.mode=pro) 适用的模型: 仅 GPT-5.6 系列
     // (官方文档: 仅 GPT-5.6 支持 standard/pro 两种 reasoning mode)
     val IS_PRO_MODE_MODEL = ModelData { modelId ->
@@ -551,7 +600,7 @@ object ModelRegistry {
         return if (modalities.isEmpty()) {
             listOf(Modality.TEXT)
         } else {
-            listOf(Modality.TEXT, Modality.IMAGE).filter { it in modalities }
+            listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO).filter { it in modalities }
         }
     }
 
@@ -559,8 +608,16 @@ object ModelRegistry {
         input(Modality.TEXT, Modality.IMAGE)
     }
 
+    private fun ModelDefinitionBuilder.audioVisionInput() {
+        input(Modality.TEXT, Modality.IMAGE, Modality.AUDIO)
+    }
+
     private fun ModelDefinitionBuilder.imageOutput() {
         output(Modality.TEXT, Modality.IMAGE)
+    }
+
+    private fun ModelDefinitionBuilder.audioOutput() {
+        output(Modality.TEXT, Modality.AUDIO)
     }
 
     private fun ModelDefinitionBuilder.toolAbility() {

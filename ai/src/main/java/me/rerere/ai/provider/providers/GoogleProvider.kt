@@ -161,30 +161,55 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
             if (response.isSuccessful) {
                 val body = response.body?.string() ?: error("empty body")
                 if (BuildConfig.DEBUG) Log.d(TAG, "listModels: $body")
-                val bodyObject = json.parseToJsonElement(body).jsonObject
-                val models = bodyObject["models"]?.jsonArray ?: return@withContext emptyList()
-
-                models.mapNotNull {
-                    val modelObject = it.jsonObject
-
-                    // 忽略非chat/embedding模型
-                    val supportedGenerationMethods =
-                        modelObject["supportedGenerationMethods"]!!.jsonArray
-                            .map { method -> method.jsonPrimitive.content }
-                    if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
-                        return@mapNotNull null
-                    }
-
-                    Model(
-                        modelId = modelObject["name"]!!.jsonPrimitive.content.substringAfter("/"),
-                        displayName = modelObject["displayName"]!!.jsonPrimitive.content,
-                        type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
-                    )
-                }
+                parseListModelsResponse(body)
             } else {
                 emptyList()
             }
         }
+
+    internal fun parseListModelsResponse(body: String): List<Model> {
+        val bodyObject = runCatching { json.parseToJsonElement(body) as? JsonObject }
+            .getOrNull()
+            ?: return emptyList()
+        val models = bodyObject["models"] as? JsonArray ?: return emptyList()
+
+        return models.mapNotNull { element ->
+            val modelObject = element as? JsonObject ?: return@mapNotNull null
+
+            val supportedGenerationMethods = (modelObject["supportedGenerationMethods"] as? JsonArray)
+                ?.mapNotNull { method -> (method as? JsonPrimitive)?.contentOrNull }
+                .orEmpty()
+            val hasGenerateContent = "generateContent" in supportedGenerationMethods
+            val hasEmbedContent = "embedContent" in supportedGenerationMethods
+            val hasBidiGenerateContent = "bidiGenerateContent" in supportedGenerationMethods
+            if (!hasGenerateContent && !hasEmbedContent && !hasBidiGenerateContent) {
+                return@mapNotNull null
+            }
+
+            val rawName = (modelObject["name"] as? JsonPrimitive)?.contentOrNull
+                ?: return@mapNotNull null
+            val modelId = rawName.substringAfter("/")
+            if (modelId.isBlank()) return@mapNotNull null
+
+            val displayName = (modelObject["displayName"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+                ?: modelId
+
+            val isLiveModel = (hasBidiGenerateContent && !hasGenerateContent) ||
+                ModelRegistry.IS_GEMINI_LIVE_MODEL.getData(modelId)
+            val modelType = when {
+                isLiveModel -> ModelType.LIVE
+                hasGenerateContent -> ModelType.CHAT
+                else -> ModelType.EMBEDDING
+            }
+
+            Model(
+                modelId = modelId,
+                displayName = displayName,
+                type = modelType,
+            )
+        }
+    }
 
     private fun canUseInteractions(providerSetting: ProviderSetting.Google): Boolean {
         return providerSetting.useInteractionsApi &&

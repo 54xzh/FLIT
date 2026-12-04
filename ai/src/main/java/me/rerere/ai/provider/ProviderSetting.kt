@@ -215,6 +215,7 @@ sealed class ProviderSetting {
         var location: String = "global",
         var projectId: String = "",
         var useInteractionsApi: Boolean = false,
+        var liveLocation: String = "",
     ) : ProviderSetting() {
         override fun addModel(model: Model): ProviderSetting {
             return copy(models = models + model)
