@@ -12,9 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -155,7 +153,6 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Terminal
@@ -425,8 +422,6 @@ fun ChatInput(
     onRefreshContext: suspend () -> ChatService.ContextRefreshResult = { ChatService.ContextRefreshResult(false, errorMessage = "Not configured") },
     autoHideSuggestions: Boolean = false,
     onSuggestionsTopYChanged: (Float) -> Unit = {},
-    isLiveCallActive: Boolean = false,
-    onLiveCallClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -924,96 +919,6 @@ fun ChatInput(
                                     )
                                 }
                             }
-                        }
-                    }
-
-                    // Gemini Live voice call entry button
-                    AnimatedVisibility(
-                        visible = onLiveCallClick != null &&
-                            uiMode == ChatInputUiMode.Normal &&
-                            (!isExpanded || isLiveCallActive),
-                        enter = fadeIn(spring(dampingRatio = 0.6f, stiffness = 300f)) +
-                            expandHorizontally(spring(dampingRatio = 0.6f, stiffness = 300f)),
-                        exit = fadeOut(spring(dampingRatio = 0.6f, stiffness = 300f)) +
-                            shrinkHorizontally(spring(dampingRatio = 0.6f, stiffness = 300f)),
-                        label = "chat_input_live_call_btn",
-                    ) {
-                        val liveInteractionSource = remember { MutableInteractionSource() }
-                        val isLivePressed by liveInteractionSource.collectIsPressedAsState()
-                        val livePressScale by animateFloatAsState(
-                            targetValue = if (isLivePressed) 0.85f else 1f,
-                            animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-                            label = "chat_input_live_press_scale",
-                        )
-                        val livePulseScale = remember { Animatable(1f) }
-                        LaunchedEffect(isLiveCallActive) {
-                            if (!isLiveCallActive) {
-                                livePulseScale.animateTo(
-                                    targetValue = 1f,
-                                    animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                                )
-                                return@LaunchedEffect
-                            }
-                            while (true) {
-                                livePulseScale.animateTo(
-                                    targetValue = 1.08f,
-                                    animationSpec = spring(dampingRatio = 0.55f, stiffness = 220f),
-                                )
-                                kotlinx.coroutines.delay(500L)
-                                livePulseScale.animateTo(
-                                    targetValue = 0.96f,
-                                    animationSpec = spring(dampingRatio = 0.55f, stiffness = 220f),
-                                )
-                                kotlinx.coroutines.delay(500L)
-                            }
-                        }
-                        val liveContainerColor by animateColorAsState(
-                            targetValue = if (isLiveCallActive) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                Color.Transparent
-                            },
-                            animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                            label = "chat_input_live_bg",
-                        )
-                        val liveContentColor by animateColorAsState(
-                            targetValue = if (isLiveCallActive) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                            animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                            label = "chat_input_live_fg",
-                        )
-
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .padding(start = 4.dp, end = 4.dp)
-                                .size(36.dp)
-                                .graphicsLayer {
-                                    val combined = livePressScale * livePulseScale.value
-                                    scaleX = combined
-                                    scaleY = combined
-                                }
-                                .clip(me.rerere.rikkahub.ui.theme.AppShapes.ButtonPill)
-                                .background(liveContainerColor)
-                                .clickable(
-                                    interactionSource = liveInteractionSource,
-                                    indication = LocalIndication.current,
-                                ) {
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-                                    dismissExpand()
-                                    onLiveCallClick?.invoke()
-                                },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = stringResource(R.string.live_call_start),
-                                tint = liveContentColor,
-                                modifier = Modifier.size(21.dp),
-                            )
                         }
                     }
 

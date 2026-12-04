@@ -740,6 +740,8 @@
     <string name="live_call_action_hang_up">Hang up</string>
     <string name="live_call_action_collapse">Collapse call panel</string>
     <string name="live_call_action_expand">Expand call panel</string>
+    <string name="live_call_action_switch_to_chat">Chat</string>
+    <string name="live_call_action_return_to_voice">Voice</string>
     <string name="live_call_action_retry">Retry</string>
     <string name="live_call_action_close">Close</string>
     <string name="live_call_no_model_configured">Please select a Gemini Live model in Global Model Settings first</string>

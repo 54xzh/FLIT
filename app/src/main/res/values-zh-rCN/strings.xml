@@ -1162,6 +1162,8 @@
     <string name="live_call_action_hang_up">挂断</string>
     <string name="live_call_action_collapse">收起通话面板</string>
     <string name="live_call_action_expand">展开通话面板</string>
+    <string name="live_call_action_switch_to_chat">会话</string>
+    <string name="live_call_action_return_to_voice">语音</string>
     <string name="live_call_action_retry">重试</string>
     <string name="live_call_action_close">关闭</string>
     <string name="live_call_no_model_configured">请先在全局模型设置中选择一个 Gemini Live 模型</string>

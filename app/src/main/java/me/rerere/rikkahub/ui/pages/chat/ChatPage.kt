@@ -672,8 +672,10 @@ private fun ChatPageContent(
     val quotaUsage by vm.quotaUsageFlow.collectAsStateWithLifecycle()
     val selectedProjectId by vm.selectedProjectId.collectAsStateWithLifecycle()
     val projects by vm.projects.collectAsStateWithLifecycle()
-    val isLiveCallActiveForCurrentConversation by vm.isLiveCallActiveForCurrentConversation.collectAsStateWithLifecycle()
     val liveCallOverlayStatus by vm.liveCallOverlayStatus.collectAsStateWithLifecycle()
+    val isLiveCallRunning = liveCallOverlayStatus.first == LiveCallStatus.Connecting ||
+        liveCallOverlayStatus.first == LiveCallStatus.Active ||
+        liveCallOverlayStatus.first == LiveCallStatus.Reconnecting
     var livePanelPreference by rememberSaveable(conversation.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(liveCallOverlayStatus.first) {
         if (liveCallOverlayStatus.first == LiveCallStatus.Idle) {
@@ -688,7 +690,7 @@ private fun ChatPageContent(
             panelPreference = livePanelPreference,
         )
     }
-    BackHandler(enabled = liveOverlayMode == LiveCallOverlayMode.Expanded) {
+    BackHandler(enabled = liveOverlayMode == LiveCallOverlayMode.FullScreen) {
         if (liveCallOverlayStatus.first == LiveCallStatus.Error) {
             vm.dismissLiveError()
         } else {
@@ -732,7 +734,7 @@ private fun ChatPageContent(
         }
         softwareKeyboardController?.hide()
         val liveState = vm.liveSessionState.value
-        if (!fromRetry && liveState.isSessionRunning && liveState.conversationId == conversation.id) {
+        if (!fromRetry && liveState.isSessionRunning) {
             livePanelPreference = true
             return
         }
@@ -833,16 +835,10 @@ private fun ChatPageContent(
 
     val density = LocalDensity.current
     var chatInputHeightPx by remember { mutableStateOf(0) }
-    var liveOverlayHeightPx by remember { mutableStateOf(0) }
-    val activeBottomChromeHeightPx = if (liveOverlayMode == LiveCallOverlayMode.Expanded && liveOverlayHeightPx > 0) {
-        liveOverlayHeightPx
-    } else {
-        chatInputHeightPx
-    }
     val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val chatInputChromeHeightDp = remember(activeBottomChromeHeightPx, imeBottomPx, density) {
+    val chatInputChromeHeightDp = remember(chatInputHeightPx, imeBottomPx, density) {
         with(density) {
-            (activeBottomChromeHeightPx - imeBottomPx).coerceAtLeast(0).toDp()
+            (chatInputHeightPx - imeBottomPx).coerceAtLeast(0).toDp()
         }
     }
     val chatListBottomPadding = remember(chatInputChromeHeightDp) {
@@ -1103,64 +1099,75 @@ private fun ChatPageContent(
         // references don't get recreated (which caused flicker). `blurEnabled` is driven
         // from the setting via the lambda so the effect itself respects the toggle.
         val hazeState = rememberHazeState()
-        AssistantBackground(setting = setting, hazeState = hazeState)
-        Scaffold(
-            topBar = {
-                TopBar(
-                    settings = setting,
-                    conversation = conversation,
-                    conversationInitialized = conversationInitialized,
-                    bigScreen = bigScreen,
-                    drawerState = drawerState,
-                    previewMode = previewMode,
-                    isTemporaryChat = isTemporaryChat,
-                    quotaUsage = quotaUsage,
-                    onNewChat = {
-                        // Temporary chats are not persisted, so just navigate to new chat
-                        // 已保存项目会话是当前上下文，新对话优先继承它的项目；避免
-                        // 初始化状态回流前短暂使用上一次项目选择。
-                        navigateToChatPage(
-                            navController = navController,
-                            projectId = resolveNewChatNavigationProjectId(
-                                projectFeatureEnabled = setting.projectFeatureEnabled,
-                                currentConversationProjectId = conversation.projectId,
-                                selectedProjectId = selectedProjectId,
-                            ),
-                        )
-                    },
-                    onClickMenu = {
-                        previewMode = !previewMode
-                    },
-                    onUpdateTitle = {
-                        vm.updateTitle(it)
-                    },
-                    onSelectChatTarget = { target ->
-                        vm.selectChatTarget(target)
-                    },
-                    onToggleTemporaryChat = {
-                        isTemporaryChat = !isTemporaryChat
-                    },
-                    onSetConversationAssistant = { assistantId ->
-                        vm.setConversationAssistant(assistantId)
-                    },
-                )
-            },
-            // Removed bottomBar to allow floating input
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets(0.dp)
-        ) { innerPadding ->
-            val topBarHeight = innerPadding.calculateTopPadding()
-            val contentTopPadding = if (topBarBlurEnabled) 0.dp else topBarHeight
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = contentTopPadding)
-                    .padding(bottom = innerPadding.calculateBottomPadding())
-            ) {
-                val groupChatTemplate = remember(setting.groupChatTemplates, conversation.assistantId) {
-                    setting.groupChatTemplates.firstOrNull { it.id == conversation.assistantId }
+        val groupChatTemplate = remember(setting.groupChatTemplates, conversation.assistantId) {
+            setting.groupChatTemplates.firstOrNull { it.id == conversation.assistantId }
+        }
+        val isGroupChatTemplate = groupChatTemplate != null
+        val fallbackTopBarHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 64.dp
+        var scaffoldTopBarHeight by remember { mutableStateOf(fallbackTopBarHeight) }
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            AssistantBackground(setting = setting, hazeState = hazeState)
+            Scaffold(
+                topBar = {
+                    TopBar(
+                        settings = setting,
+                        conversation = conversation,
+                        conversationInitialized = conversationInitialized,
+                        bigScreen = bigScreen,
+                        drawerState = drawerState,
+                        previewMode = previewMode,
+                        isTemporaryChat = isTemporaryChat,
+                        quotaUsage = quotaUsage,
+                        isLiveCallActive = isLiveCallRunning,
+                        onLiveCallClick = if (isGroupChatTemplate) null else ({ requestLiveCallStart() }),
+                        onNewChat = {
+                            // Temporary chats are not persisted, so just navigate to new chat
+                            // 已保存项目会话是当前上下文，新对话优先继承它的项目；避免
+                            // 初始化状态回流前短暂使用上一次项目选择。
+                            navigateToChatPage(
+                                navController = navController,
+                                projectId = resolveNewChatNavigationProjectId(
+                                    projectFeatureEnabled = setting.projectFeatureEnabled,
+                                    currentConversationProjectId = conversation.projectId,
+                                    selectedProjectId = selectedProjectId,
+                                ),
+                            )
+                        },
+                        onClickMenu = {
+                            previewMode = !previewMode
+                        },
+                        onUpdateTitle = {
+                            vm.updateTitle(it)
+                        },
+                        onSelectChatTarget = { target ->
+                            vm.selectChatTarget(target)
+                        },
+                        onToggleTemporaryChat = {
+                            isTemporaryChat = !isTemporaryChat
+                        },
+                        onSetConversationAssistant = { assistantId ->
+                            vm.setConversationAssistant(assistantId)
+                        },
+                    )
+                },
+                // Removed bottomBar to allow floating input
+                containerColor = Color.Transparent,
+                contentWindowInsets = WindowInsets(0.dp)
+            ) { innerPadding ->
+                val topBarHeight = innerPadding.calculateTopPadding()
+                LaunchedEffect(topBarHeight) {
+                    if (topBarHeight > 0.dp) {
+                        scaffoldTopBarHeight = topBarHeight
+                    }
                 }
-                val isGroupChatTemplate = groupChatTemplate != null
+                val contentTopPadding = if (topBarBlurEnabled) 0.dp else topBarHeight
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = contentTopPadding)
+                        .padding(bottom = innerPadding.calculateBottomPadding())
+                ) {
                 var autoSendHandled by rememberSaveable(conversation.id, autoSend) {
                     mutableStateOf(!autoSend)
                 }
@@ -1775,15 +1782,8 @@ private fun ChatPageContent(
 
                 val messageInputStyle = setting.displaySetting.messageInputStyle
                 val useMinimalInput = messageInputStyle == MessageInputStyle.MINIMAL
-                val showChatInput = liveOverlayMode != LiveCallOverlayMode.Expanded
 
-                AnimatedVisibility(
-                    visible = showChatInput,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                    enter = fadeIn(spring(dampingRatio = 0.6f, stiffness = 300f)),
-                    exit = fadeOut(spring(dampingRatio = 0.6f, stiffness = 300f)),
-                    label = "chat_input_live_overlay_swap",
-                ) {
+                Box(modifier = Modifier.align(Alignment.BottomCenter)) {
                     if (useMinimalInput) {
                         MinimalChatInput(
                             modifier = Modifier
@@ -1878,8 +1878,6 @@ private fun ChatPageContent(
                             },
                             autoHideSuggestions = autoHideSuggestions,
                             onSuggestionsTopYChanged = { suggestionsTopInWindow = it },
-                            isLiveCallActive = isLiveCallActiveForCurrentConversation,
-                            onLiveCallClick = if (isGroupChatTemplate) null else ({ requestLiveCallStart() }),
                         )
                     } else {
                         ChatInput(
@@ -1972,24 +1970,9 @@ private fun ChatPageContent(
                             onRefreshContext = { vm.refreshContext() },
                             autoHideSuggestions = autoHideSuggestions,
                             onSuggestionsTopYChanged = { suggestionsTopInWindow = it },
-                            isLiveCallActive = isLiveCallActiveForCurrentConversation,
-                            onLiveCallClick = if (isGroupChatTemplate) null else ({ requestLiveCallStart() }),
                         )
                     }
                 }
-
-                // Gemini Live voice call floating overlay (state collection isolated from ChatList)
-                ChatLiveCallOverlayHost(
-                    vm = vm,
-                    settings = setting,
-                    currentConversationId = conversation.id,
-                    overlayMode = liveOverlayMode,
-                    miniPillTopOffset = if (topBarBlurEnabled) topBarHeight else 0.dp,
-                    onCollapse = { livePanelPreference = false },
-                    onExpand = { livePanelPreference = true },
-                    onRetry = { requestLiveCallStart(fromRetry = true) },
-                    onExpandedHeightChanged = { liveOverlayHeightPx = it },
-                )
 
                 val disambiguationState = mentionDisambiguationState
                 if (disambiguationState != null) {
@@ -2068,7 +2051,7 @@ private fun ChatPageContent(
                 InteractiveChartTooltipLayer(
                     Modifier.matchParentSize()
                         .padding(top = if (topBarBlurEnabled) topBarHeight else 0.dp,
-                            bottom = with(density) { activeBottomChromeHeightPx.toDp() }),
+                            bottom = with(density) { chatInputHeightPx.toDp() }),
                 )
 
                 if (showLargeContextWarningDialog) {
@@ -2079,6 +2062,20 @@ private fun ChatPageContent(
                     )
                 }
             }
+        }
+
+            // Gemini Live full-screen voice view & compact active-call bar (isolated from ChatList & TopBar)
+            ChatLiveCallOverlayHost(
+                vm = vm,
+                settings = setting,
+                currentConversationId = conversation.id,
+                currentConversationAssistantId = conversation.assistantId,
+                overlayMode = liveOverlayMode,
+                compactBarTopOffset = scaffoldTopBarHeight,
+                onSwitchToChat = { livePanelPreference = false },
+                onReturnToVoice = { livePanelPreference = true },
+                onRetry = { requestLiveCallStart(fromRetry = true) },
+            )
         }
     }
 }
@@ -2600,6 +2597,8 @@ private fun TopBar(
     onToggleTemporaryChat: () -> Unit,
     onSetConversationAssistant: (Uuid) -> Unit,
     quotaUsage: QuotaUsageResult? = null,
+    isLiveCallActive: Boolean = false,
+    onLiveCallClick: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -2686,6 +2685,20 @@ private fun TopBar(
                 quotaUsage?.let { usage ->
                     TopBarQuotaIndicator(usage = usage)
                 }
+            }
+
+            AnimatedVisibility(
+                visible = onLiveCallClick != null,
+                enter = fadeIn(spring(dampingRatio = 0.6f, stiffness = 400f)) +
+                        scaleIn(initialScale = 0.85f, animationSpec = spring(dampingRatio = 0.6f, stiffness = 400f)),
+                exit = fadeOut(spring(dampingRatio = 0.6f, stiffness = 400f)) +
+                        scaleOut(targetScale = 0.85f, animationSpec = spring(dampingRatio = 0.6f, stiffness = 400f)),
+                label = "topbar_live_call_visibility",
+            ) {
+                TopBarLiveCallButton(
+                    isLiveCallActive = isLiveCallActive,
+                    onClick = { onLiveCallClick?.invoke() },
+                )
             }
 
             // Fluid transition between assistant icon and search/new icons

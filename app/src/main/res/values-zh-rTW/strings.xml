@@ -557,6 +557,8 @@
   <string name="live_call_action_hang_up">掛斷</string>
   <string name="live_call_action_collapse">收合通話面板</string>
   <string name="live_call_action_expand">展開通話面板</string>
+  <string name="live_call_action_switch_to_chat">會話</string>
+  <string name="live_call_action_return_to_voice">語音</string>
   <string name="live_call_action_retry">重試</string>
   <string name="live_call_action_close">關閉</string>
   <string name="live_call_no_model_configured">請先在全域模型設定中選擇一個 Gemini Live 模型</string>

@@ -10,13 +10,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -78,7 +74,6 @@ import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -223,8 +218,6 @@ fun MinimalChatInput(
     },
     autoHideSuggestions: Boolean = false,
     onSuggestionsTopYChanged: (Float) -> Unit = {},
-    isLiveCallActive: Boolean = false,
-    onLiveCallClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -737,97 +730,6 @@ fun MinimalChatInput(
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-
-                // Gemini Live voice call button - 48dp pill matching the left + button
-                AnimatedVisibility(
-                    visible = onLiveCallClick != null &&
-                        uiMode == ChatInputUiMode.Normal &&
-                        (!isInputRaised || isLiveCallActive),
-                    enter = fadeIn(spring(dampingRatio = 0.6f, stiffness = 300f)) +
-                        expandHorizontally(spring(dampingRatio = 0.6f, stiffness = 300f)),
-                    exit = fadeOut(spring(dampingRatio = 0.6f, stiffness = 300f)) +
-                        shrinkHorizontally(spring(dampingRatio = 0.6f, stiffness = 300f)),
-                    label = "minimal_chat_input_live_call_btn",
-                ) {
-                    val liveInteractionSource = remember { MutableInteractionSource() }
-                    val isLivePressed by liveInteractionSource.collectIsPressedAsState()
-                    val livePressScale by animateFloatAsState(
-                        targetValue = if (isLivePressed) 0.85f else 1f,
-                        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-                        label = "minimal_live_press_scale",
-                    )
-                    val livePulseScale = remember { Animatable(1f) }
-                    LaunchedEffect(isLiveCallActive) {
-                        if (!isLiveCallActive) {
-                            livePulseScale.animateTo(
-                                targetValue = 1f,
-                                animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                            )
-                            return@LaunchedEffect
-                        }
-                        while (true) {
-                            livePulseScale.animateTo(
-                                targetValue = 1.07f,
-                                animationSpec = spring(dampingRatio = 0.55f, stiffness = 220f),
-                            )
-                            kotlinx.coroutines.delay(500L)
-                            livePulseScale.animateTo(
-                                targetValue = 0.96f,
-                                animationSpec = spring(dampingRatio = 0.55f, stiffness = 220f),
-                            )
-                            kotlinx.coroutines.delay(500L)
-                        }
-                    }
-                    val liveContainerColor by animateColorAsState(
-                        targetValue = if (isLiveCallActive) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        },
-                        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                        label = "minimal_live_bg",
-                    )
-                    val liveContentColor by animateColorAsState(
-                        targetValue = if (isLiveCallActive) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                        label = "minimal_live_fg",
-                    )
-
-                    Surface(
-                        shape = me.rerere.rikkahub.ui.theme.AppShapes.ButtonPill,
-                        color = liveContainerColor,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .graphicsLayer {
-                                val combined = livePressScale * livePulseScale.value
-                                scaleX = combined
-                                scaleY = combined
-                            }
-                            .clip(me.rerere.rikkahub.ui.theme.AppShapes.ButtonPill)
-                            .clickable(
-                                interactionSource = liveInteractionSource,
-                                indication = LocalIndication.current,
-                            ) {
-                                showPicker = false
-                                focusManager.clearFocus()
-                                keyboardController?.hide()
-                                onLiveCallClick?.invoke()
-                            },
-                    ) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                            Icon(
-                                imageVector = Icons.Rounded.GraphicEq,
-                                contentDescription = stringResource(R.string.live_call_start),
-                                modifier = Modifier.size(22.dp),
-                                tint = liveContentColor,
-                            )
                         }
                     }
                 }
