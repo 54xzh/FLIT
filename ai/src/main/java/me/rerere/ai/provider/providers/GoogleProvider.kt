@@ -892,6 +892,34 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
     }
 
+    @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+    override suspend fun editImage(
+        providerSetting: ProviderSetting,
+        params: me.rerere.ai.provider.ImageEditParams,
+    ): ImageGenerationResult = withContext(Dispatchers.IO) {
+        require(providerSetting is ProviderSetting.Google) {
+            "Expected Google provider setting"
+        }
+        require(params.model.isGeminiImageModel()) {
+            "Google Imagen models do not support reference image editing; use a Gemini image model instead"
+        }
+        require(params.images.isNotEmpty()) {
+            "At least one reference image is required"
+        }
+        generateImageViaGenerateContent(
+            providerSetting = providerSetting,
+            params = ImageGenerationParams(
+                model = params.model,
+                prompt = params.prompt,
+                numOfImages = params.numOfImages,
+                sizeOptions = params.sizeOptions,
+                customHeaders = params.customHeaders,
+                customBody = params.customBody,
+            ),
+            referenceImagePaths = params.images,
+        )
+    }
+
     // Imagen 系: 走 :predict, 用 parameters.aspectRatio (比例字符串), 不支持分辨率档位
     private suspend fun generateImageViaPredict(
         providerSetting: ProviderSetting.Google,
@@ -958,15 +986,32 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
     // nano-banana 系 (Gemini 3 image): 走 :generateContent
     // 关键字段: generationConfig.responseModalities=[IMAGE], imageConfig.aspectRatio + imageConfig.imageSize(1K/2K/4K)
     // 响应: candidates[].content.parts[].inlineData.{mimeType,data}
+    @OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
     private suspend fun generateImageViaGenerateContent(
         providerSetting: ProviderSetting.Google,
-        params: ImageGenerationParams
+        params: ImageGenerationParams,
+        referenceImagePaths: List<String> = emptyList(),
     ): ImageGenerationResult {
         val requestBody = buildJsonObject {
             putJsonArray("contents") {
                 add(buildJsonObject {
                     put("role", "user")
                     putJsonArray("parts") {
+                        referenceImagePaths.forEach { path ->
+                            val file = java.io.File(path.removePrefix("file://"))
+                            require(file.exists()) { "Reference image file does not exist: $path" }
+                            val mime = when (file.extension.lowercase()) {
+                                "jpg", "jpeg" -> "image/jpeg"
+                                "webp" -> "image/webp"
+                                else -> "image/png"
+                            }
+                            add(buildJsonObject {
+                                putJsonObject("inlineData") {
+                                    put("mimeType", mime)
+                                    put("data", kotlin.io.encoding.Base64.encode(file.readBytes()))
+                                }
+                            })
+                        }
                         add(buildJsonObject {
                             put("text", params.prompt)
                         })

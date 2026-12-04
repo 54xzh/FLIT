@@ -58,4 +58,6 @@ data class ImageSizeOptions(
     val aspectRatio: String = "1:1",
     val resolutionTier: ResolutionTier = ResolutionTier.T1K,
     val quality: ImageQuality = ImageQuality.MEDIUM,
+    // 自定义像素尺寸（如 "1536x1024"、"auto"），非空时优先于比例×档位映射
+    val customSize: String = "",
 )
