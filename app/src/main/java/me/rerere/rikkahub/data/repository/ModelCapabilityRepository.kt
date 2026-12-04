@@ -197,6 +197,11 @@ fun Model.withSafeChatDefaults(): Model {
             outputModalities = outputModalities.ifEmpty { listOf(Modality.TEXT) },
         )
 
+        ModelType.LIVE -> copy(
+            inputModalities = inputModalities.ifEmpty { listOf(Modality.AUDIO) },
+            outputModalities = outputModalities.ifEmpty { listOf(Modality.AUDIO) },
+        )
+
         ModelType.EMBEDDING -> this
     }
 }

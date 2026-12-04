@@ -1,0 +1,150 @@
+package me.rerere.rikkahub.service.live
+
+import me.rerere.ai.core.MessageRole
+
+/**
+ * A completed conversational turn extracted from streaming Gemini Live transcriptions,
+ * ready to be persisted into a [me.rerere.rikkahub.data.model.Conversation].
+ */
+data class FinalizedLiveTurn(
+    val role: MessageRole,
+    val text: String,
+    val interrupted: Boolean = false,
+)
+
+/**
+ * Live subtitle snapshot of currently accumulating (not yet finalized) user and assistant text.
+ */
+data class LiveTranscriptSnapshot(
+    val liveUserTranscript: String = "",
+    val liveAssistantTranscript: String = "",
+)
+
+/**
+ * Pure, thread-safe state machine accumulating streaming `InputTranscription` and
+ * `OutputTranscription` deltas into live subtitles and ordered [FinalizedLiveTurn] items.
+ *
+ * Guarantees:
+ * - User utterance is finalized before assistant utterance on [onTurnComplete], [onInterrupted], and [flushAll].
+ * - On [onInterrupted], partial spoken assistant text is preserved cleanly (`interrupted = true`).
+ * - Blank or whitespace-only turns are never emitted.
+ * - Buffers are cleared upon finalization so duplicate turns are never emitted on repeated
+ *   completion/flush calls.
+ */
+class LiveTranscriptAggregator {
+    private val lock = Any()
+    private val userBuffer = StringBuilder()
+    private val assistantBuffer = StringBuilder()
+    private val assistantTextFallbackBuffer = StringBuilder()
+    private var hasOutputTranscriptionInTurn: Boolean = false
+
+    fun onInputTranscription(text: String, finished: Boolean = false): LiveTranscriptSnapshot = synchronized(lock) {
+        if (text.isNotEmpty()) {
+            userBuffer.append(text)
+        }
+        snapshotLocked()
+    }
+
+    fun onOutputTranscription(text: String, finished: Boolean = false): LiveTranscriptSnapshot = synchronized(lock) {
+        if (text.isNotEmpty()) {
+            hasOutputTranscriptionInTurn = true
+            assistantBuffer.append(text)
+        }
+        snapshotLocked()
+    }
+
+    /**
+     * Optional fallback for non-thought `TextDelta` frames if a Live configuration returns text
+     * without `outputTranscription`. Ignored once any `outputTranscription` delta is seen for the turn.
+     */
+    fun onTextDeltaFallback(text: String): LiveTranscriptSnapshot = synchronized(lock) {
+        if (text.isNotEmpty() && !hasOutputTranscriptionInTurn) {
+            assistantTextFallbackBuffer.append(text)
+        }
+        snapshotLocked()
+    }
+
+    /**
+     * Finalizes the current turn on `GeminiLiveEvent.TurnComplete` (user first, then assistant).
+     */
+    fun onTurnComplete(): List<FinalizedLiveTurn> = synchronized(lock) {
+        finalizeLocked(assistantInterrupted = false)
+    }
+
+    /**
+     * Finalizes the current turn on barge-in (`GeminiLiveEvent.Interrupted`).
+     * Any spoken assistant text accumulated so far is preserved with `interrupted = true`.
+     */
+    fun onInterrupted(): List<FinalizedLiveTurn> = synchronized(lock) {
+        finalizeLocked(assistantInterrupted = true)
+    }
+
+    /**
+     * Flushes any trailing un-finalized user/assistant utterances on session teardown so no
+     * spoken content is lost.
+     */
+    fun flushAll(): List<FinalizedLiveTurn> = synchronized(lock) {
+        finalizeLocked(assistantInterrupted = false)
+    }
+
+    fun snapshot(): LiveTranscriptSnapshot = synchronized(lock) {
+        snapshotLocked()
+    }
+
+    fun reset() = synchronized(lock) {
+        clearBuffersLocked()
+    }
+
+    private fun finalizeLocked(assistantInterrupted: Boolean): List<FinalizedLiveTurn> {
+        val finalized = ArrayList<FinalizedLiveTurn>(2)
+
+        val userText = userBuffer.toString().trim()
+        if (userText.isNotEmpty()) {
+            finalized.add(
+                FinalizedLiveTurn(
+                    role = MessageRole.USER,
+                    text = userText,
+                    interrupted = false,
+                )
+            )
+        }
+
+        val effectiveAssistantRaw = if (hasOutputTranscriptionInTurn) {
+            assistantBuffer.toString()
+        } else {
+            assistantTextFallbackBuffer.toString()
+        }
+        val assistantText = effectiveAssistantRaw.trim()
+        if (assistantText.isNotEmpty()) {
+            finalized.add(
+                FinalizedLiveTurn(
+                    role = MessageRole.ASSISTANT,
+                    text = assistantText,
+                    interrupted = assistantInterrupted,
+                )
+            )
+        }
+
+        clearBuffersLocked()
+        return finalized
+    }
+
+    private fun clearBuffersLocked() {
+        userBuffer.setLength(0)
+        assistantBuffer.setLength(0)
+        assistantTextFallbackBuffer.setLength(0)
+        hasOutputTranscriptionInTurn = false
+    }
+
+    private fun snapshotLocked(): LiveTranscriptSnapshot {
+        val assistantLive = if (hasOutputTranscriptionInTurn) {
+            assistantBuffer.toString().trim()
+        } else {
+            assistantTextFallbackBuffer.toString().trim()
+        }
+        return LiveTranscriptSnapshot(
+            liveUserTranscript = userBuffer.toString().trim(),
+            liveAssistantTranscript = assistantLive,
+        )
+    }
+}

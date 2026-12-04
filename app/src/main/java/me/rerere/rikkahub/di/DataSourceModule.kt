@@ -5,6 +5,7 @@ import io.ktor.http.HttpHeaders
 import io.pebbletemplates.pebble.PebbleEngine
 import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderManager
+import me.rerere.ai.provider.providers.google.live.GeminiLiveClient
 import me.rerere.ai.provider.providers.openai.OpenRouterModelCapabilityProvider
 import me.rerere.ai.provider.providers.codex.CodexProtocolClient
 import me.rerere.rikkahub.data.ai.codex.AndroidCodexCredentialStore
@@ -321,6 +322,10 @@ val dataSourceModule = module {
             credentialTransactionGate = get(),
             protocolClient = get(),
         )
+    }
+
+    single {
+        GeminiLiveClient(baseHttpClient = get())
     }
 
     single {

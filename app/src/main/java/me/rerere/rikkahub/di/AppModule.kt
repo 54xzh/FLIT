@@ -24,6 +24,9 @@ import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.service.ModelNameGenerationService
 import me.rerere.rikkahub.service.MemorySummaryRequirementChangeService
 import me.rerere.rikkahub.service.WelcomePhrasesService
+import me.rerere.rikkahub.service.live.AndroidLiveAudioEngine
+import me.rerere.rikkahub.service.live.LiveAudioEngine
+import me.rerere.rikkahub.service.live.LiveSessionCoordinator
 import me.rerere.rikkahub.service.scheduledtask.ScheduledTaskScheduler
 import me.rerere.rikkahub.utils.EmojiData
 import me.rerere.rikkahub.web.WebServerManager
@@ -242,6 +245,22 @@ val appModule = module {
             repository = get(),
             manager = get(),
             okHttpClient = get(),
+        )
+    }
+
+    single<LiveAudioEngine> {
+        AndroidLiveAudioEngine(context = get())
+    }
+
+    single {
+        LiveSessionCoordinator(
+            context = get(),
+            appScope = get(),
+            liveClient = get(),
+            audioEngine = get(),
+            settingsStore = get(),
+            chatService = get(),
+            conversationRepo = get(),
         )
     }
 }

@@ -1131,8 +1131,17 @@
   <string name="none">无</string>
     <string name="notification_channel_chat_completed">聊天完成</string>
     <string name="notification_channel_chat_live_update">聊天 Live Update</string>
+    <string name="notification_channel_live_call">实时语音通话</string>
     <string name="notification_channel_web_server">网络服务器</string>
     <string name="notification_chat_done_title">聊天消息已生成</string>
+    <string name="notification_live_call_title">实时语音通话</string>
+    <string name="notification_live_call_connecting">正在连接…</string>
+    <string name="notification_live_call_connected">通话中</string>
+    <string name="notification_live_call_reconnecting">正在重新连接…</string>
+    <string name="notification_live_call_muted">已静音</string>
+    <string name="notification_live_call_mute">静音</string>
+    <string name="notification_live_call_unmute">取消静音</string>
+    <string name="notification_live_call_hang_up">挂断</string>
   <string name="notification_keep_alive_content_cancelled">已取消生成</string>
   <string name="notification_keep_alive_content_error">生成失败</string>
   <string name="notification_keep_alive_content_generating">正在生成消息…</string>
@@ -1782,6 +1791,8 @@
   <string name="setting_provider_page_basic_settings">基本设置</string>
   <string name="setting_provider_page_chat_model">聊天</string>
   <string name="setting_provider_page_decision_model">决策</string>
+  <string name="setting_provider_page_live_model">实时</string>
+  <string name="setting_provider_page_audio">音频</string>
     <string name="setting_provider_page_choose_provider">添加模型提供商</string>
   <string name="setting_provider_page_configuration">配置</string>
   <string name="setting_provider_page_configure_provider_override">配置提供商重写</string>
@@ -1814,6 +1825,9 @@
   <string name="setting_provider_page_service_account_import_failed">无法导入服务账户 JSON</string>
   <string name="setting_provider_page_input_modality">输入模态</string>
   <string name="setting_provider_page_location">位置（例如 global）</string>
+  <string name="setting_provider_page_live_location">实时 API 区域</string>
+  <string name="setting_provider_page_live_location_placeholder">例如 us-central1（可选）</string>
+  <string name="setting_provider_page_live_location_hint">留空则沿用上方默认位置；若默认位置为 global，请在此指定区域（如 us-central1）。</string>
     <string name="setting_provider_page_manage_multi_keys_with_count">管理 Key（已启用 %1$d/%2$d）</string>
   <string name="setting_provider_page_model_count">%d个模型</string>
   <string name="setting_provider_page_model_display_name">模型显示名称</string>

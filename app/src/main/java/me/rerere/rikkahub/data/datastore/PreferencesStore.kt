@@ -283,6 +283,8 @@ class SettingsStore(
         val OCR_MODEL = stringPreferencesKey("ocr_model")
         val OCR_PROMPT = stringPreferencesKey("ocr_prompt")
         val EMBEDDING_MODEL = stringPreferencesKey("embedding_model")
+        val LIVE_MODEL = stringPreferencesKey("live_model")
+        val LIVE_VOICE_NAME = stringPreferencesKey("live_voice_name")
 
         // 提供商
         val PROVIDERS = stringPreferencesKey("providers")
@@ -562,6 +564,8 @@ class SettingsStore(
                 ocrModelId = preferences[OCR_MODEL]?.let { Uuid.parse(it) } ?: Uuid.random(),
                 ocrPrompt = preferences[OCR_PROMPT] ?: DEFAULT_OCR_PROMPT,
                 embeddingModelId = preferences[EMBEDDING_MODEL]?.let { Uuid.parse(it) } ?: Uuid.random(),
+                liveModelId = preferences[LIVE_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                liveVoiceName = preferences[LIVE_VOICE_NAME]?.takeIf { it.isNotBlank() },
                 assistantId = assistantId,
                 writeGeneration = preferences[SETTINGS_WRITE_GENERATION] ?: 0L,
                 chatTarget = preferences[CHAT_TARGET]?.let { raw ->
@@ -1040,6 +1044,12 @@ class SettingsStore(
                 preferences[OCR_MODEL] = finalSettingsToSave.ocrModelId.toString()
                 preferences[OCR_PROMPT] = finalSettingsToSave.ocrPrompt
                 preferences[EMBEDDING_MODEL] = finalSettingsToSave.embeddingModelId.toString()
+                finalSettingsToSave.liveModelId?.let {
+                    preferences[LIVE_MODEL] = it.toString()
+                } ?: preferences.remove(LIVE_MODEL)
+                finalSettingsToSave.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }?.let {
+                    preferences[LIVE_VOICE_NAME] = it
+                } ?: preferences.remove(LIVE_VOICE_NAME)
 
                 preferences[PROVIDERS] = JsonInstant.encodeToString(finalSettingsToSave.providers)
 
@@ -1328,6 +1338,8 @@ data class Settings(
     val ocrModelId: Uuid = Uuid.random(),
     val ocrPrompt: String = DEFAULT_OCR_PROMPT,
     val embeddingModelId: Uuid = Uuid.random(),
+    val liveModelId: Uuid? = null,
+    val liveVoiceName: String? = null,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,
     val chatTarget: ChatTarget = ChatTarget.Assistant(DEFAULT_ASSISTANT_ID),
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
@@ -1795,6 +1807,17 @@ fun List<ProviderSetting>.findModelById(uuid: Uuid): Model? {
 
 fun Settings.getCurrentChatModel(): Model? {
     return findModelById(this.getCurrentAssistant().chatModelId ?: this.chatModelId)
+}
+
+fun Settings.getEffectiveLiveModel(assistant: Assistant = this.getCurrentAssistant()): Model? {
+    val assistantLiveModel = assistant.liveModelId?.let { findModelById(it) }
+    if (assistantLiveModel != null) return assistantLiveModel
+    return this.liveModelId?.let { findModelById(it) }
+}
+
+fun Settings.getEffectiveLiveVoiceName(assistant: Assistant = this.getCurrentAssistant()): String? {
+    return assistant.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }
+        ?: this.liveVoiceName?.trim()?.takeIf { it.isNotBlank() }
 }
 
 fun Model.findQuotaOwner(allModels: List<Model>): Model? {
@@ -2291,10 +2314,23 @@ fun Settings.sanitize(context: Context? = null): Pair<Settings, me.rerere.rikkah
             )
         }
 
-    // 3. Remove orphaned favorite model references
+    // 3. Remove orphaned favorite / live model references
     val allModelIds = providers.flatMap { it.models.map { m -> m.id } }.toSet()
     val cleanedFavorites = favoriteModels.filter { it in allModelIds }
     orphanedModelReferences = favoriteModels.size - cleanedFavorites.size
+    val cleanedLiveModelId = liveModelId?.takeIf { it in allModelIds }
+    if (liveModelId != null && cleanedLiveModelId == null) {
+        orphanedModelReferences += 1
+    }
+    val cleanedAssistantsFinal = cleanedAssistantsWithSkills.map { assistant ->
+        val validLiveModelId = assistant.liveModelId?.takeIf { it in allModelIds }
+        if (assistant.liveModelId != null && validLiveModelId == null) {
+            orphanedModelReferences += 1
+            assistant.copy(liveModelId = null)
+        } else {
+            assistant
+        }
+    }
 
     // 4. Clamp searchServiceSelected to valid range
     val clampedSearchSelected = if (searchServices.isNotEmpty()) {
@@ -2343,7 +2379,9 @@ fun Settings.sanitize(context: Context? = null): Pair<Settings, me.rerere.rikkah
     val cleanedSettings = copy(
         assistantId = sanitizedAssistantId,
         chatTarget = sanitizedChatTarget,
-        assistants = cleanedAssistantsWithSkills,
+        assistants = cleanedAssistantsFinal,
+        liveModelId = cleanedLiveModelId,
+        liveVoiceName = liveVoiceName?.trim()?.takeIf { it.isNotBlank() },
         skillFolders = dedupedSkillFolders,
         skills = cleanedSkills,
         workspaceRootTreeUri = workspaceRootTreeUri?.trim().takeIf { !it.isNullOrBlank() },

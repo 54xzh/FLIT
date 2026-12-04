@@ -783,6 +783,15 @@ private fun ColumnScope.ProviderConfigureAgentPlatform(
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
+            value = provider.liveLocation,
+            onValueChange = { onEdit(provider.copy(liveLocation = it.trim())) },
+            label = { Text(stringResource(id = R.string.setting_provider_page_live_location)) },
+            placeholder = { Text(stringResource(id = R.string.setting_provider_page_live_location_placeholder)) },
+            supportingText = { Text(stringResource(id = R.string.setting_provider_page_live_location_hint)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
             value = provider.projectId,
             onValueChange = { onEdit(provider.copy(projectId = it.trim())) },
             label = { Text(stringResource(id = R.string.setting_provider_page_project_id)) },

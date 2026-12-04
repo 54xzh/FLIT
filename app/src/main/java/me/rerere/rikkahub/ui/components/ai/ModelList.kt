@@ -82,6 +82,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material.icons.rounded.ViewModule
@@ -1091,6 +1092,7 @@ fun ModelTypeTag(model: Model) {
                     ModelType.EMBEDDING -> R.string.setting_provider_page_embedding_model
                     ModelType.IMAGE -> R.string.setting_provider_page_image_model
                     ModelType.DECISION -> R.string.setting_provider_page_decision_model
+                    ModelType.LIVE -> R.string.setting_provider_page_live_model
                 }
             )
         )
@@ -1107,6 +1109,7 @@ fun ModelModalityTag(model: Model) {
                 imageVector = when (modality) {
                     Modality.TEXT -> Icons.Rounded.Title
                     Modality.IMAGE -> Icons.Rounded.Image
+                    Modality.AUDIO -> Icons.Rounded.Mic
                 },
                 contentDescription = null,
                 modifier = Modifier
@@ -1124,6 +1127,7 @@ fun ModelModalityTag(model: Model) {
                 imageVector = when (modality) {
                     Modality.TEXT -> Icons.Rounded.Title
                     Modality.IMAGE -> Icons.Rounded.Image
+                    Modality.AUDIO -> Icons.Rounded.Mic
                 },
                 contentDescription = null,
                 modifier = Modifier

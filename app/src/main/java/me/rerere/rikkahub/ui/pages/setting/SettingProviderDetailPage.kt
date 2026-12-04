@@ -3326,7 +3326,7 @@ private fun ModelSettingsForm(
                             }
                         )
 
-                        if (model.type == ModelType.CHAT) {
+                        if (model.type == ModelType.CHAT || model.type == ModelType.LIVE) {
                             ModalAbilitySelector(
                                 abilities = model.abilities,
                                 onUpdateAbilities = {
@@ -4160,8 +4160,12 @@ private fun ModelTypeSelector(
                                 ModelType.EMBEDDING -> R.string.setting_provider_page_embedding_model
                                 ModelType.IMAGE -> R.string.setting_provider_page_image_model
                                 ModelType.DECISION -> R.string.setting_provider_page_decision_model
+                                ModelType.LIVE -> R.string.setting_provider_page_live_model
                             }
-                        )
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 selected = selectedType == type,
@@ -4230,7 +4234,7 @@ private fun ModelModalitySelector(
     outputModalities: List<Modality>,
     onUpdateOutputModalities: (List<Modality>) -> Unit
 ) {
-    if (model.type == ModelType.CHAT) {
+    if (model.type == ModelType.CHAT || model.type == ModelType.LIVE) {
         Text(
             stringResource(R.string.setting_provider_page_input_modality),
             style = MaterialTheme.typography.titleSmall
@@ -4255,8 +4259,12 @@ private fun ModelModalitySelector(
                             when (modality) {
                                 Modality.TEXT -> R.string.setting_provider_page_text
                                 Modality.IMAGE -> R.string.setting_provider_page_image
+                                Modality.AUDIO -> R.string.setting_provider_page_audio
                             }
-                        )
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -4286,8 +4294,12 @@ private fun ModelModalitySelector(
                             when (modality) {
                                 Modality.TEXT -> R.string.setting_provider_page_text
                                 Modality.IMAGE -> R.string.setting_provider_page_image
+                                Modality.AUDIO -> R.string.setting_provider_page_audio
                             }
-                        )
+                        ),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
