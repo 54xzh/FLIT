@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -29,7 +30,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.CallEnd
@@ -99,7 +99,9 @@ import me.rerere.rikkahub.service.live.LiveSessionState
 import me.rerere.rikkahub.ui.components.ui.KeepScreenOn
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.hooks.HapticPattern
+import me.rerere.rikkahub.ui.hooks.rememberAmoledDarkMode
 import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.ui.theme.AppShapes
 import java.util.Locale
 import kotlin.math.pow
@@ -406,6 +408,8 @@ internal fun BoxScope.ChatLiveCallOverlayHost(
     ) {
         LiveCallCompactBar(
             state = liveState,
+            assistant = assistant,
+            assistantName = assistantName,
             enableHaptics = enableHaptics,
             onReturnToVoice = onReturnToVoice,
             onToggleMute = { vm.toggleLiveMute() },
@@ -539,18 +543,6 @@ private fun LiveCallFullScreenView(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                actions = {
-                    if (!isError) {
-                        LiveTopBarIconButton(
-                            icon = Icons.AutoMirrored.Rounded.Chat,
-                            contentDescription = stringResource(R.string.live_call_action_switch_to_chat),
-                            onClick = {
-                                haptics.perform(HapticPattern.Pop)
-                                onSwitchToChat()
-                            },
                         )
                     }
                 },
@@ -708,7 +700,8 @@ private fun LiveFullScreenStatusLine(
 
     Text(
         text = text,
-        style = MaterialTheme.typography.bodyMedium,
+        // Tabular digits keep the centered timer from jittering sideways every second
+        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
         maxLines = 1,
@@ -1027,9 +1020,16 @@ private fun LiveLabeledControlButton(
     }
 }
 
+/**
+ * Short floating call capsule shown on top of the conversation while a Live call runs:
+ * assistant avatar (gently reacting to voice energy) + call status, followed by mute and hang-up.
+ * Tapping the avatar/status area returns to the full-screen voice view.
+ */
 @Composable
 private fun LiveCallCompactBar(
     state: LiveSessionState,
+    assistant: Assistant,
+    assistantName: String,
     enableHaptics: Boolean,
     onReturnToVoice: () -> Unit,
     onToggleMute: () -> Unit,
@@ -1037,40 +1037,46 @@ private fun LiveCallCompactBar(
 ) {
     val haptics = rememberPremiumHaptics(enabled = enableHaptics)
     val isEnding = state.status == LiveCallStatus.Ending
+    val amoledMode by rememberAmoledDarkMode()
+    val isAmoled = amoledMode && LocalDarkMode.current
 
     val elapsedMillis = rememberLiveElapsedMillis(
         isActive = state.status == LiveCallStatus.Active,
         connectedAtMillis = state.connectedAtMillis,
     )
+    // 静音状态已由麦克风按钮的红色底表达，这里始终保留通话时长
     val statusText = when (state.status) {
-        LiveCallStatus.Active -> if (state.isMuted) {
-            stringResource(R.string.notification_live_call_muted)
-        } else {
-            formatLiveCallDuration(elapsedMillis)
-        }
+        LiveCallStatus.Active -> formatLiveCallDuration(elapsedMillis)
         LiveCallStatus.Connecting -> stringResource(R.string.live_call_status_connecting)
         LiveCallStatus.Reconnecting -> stringResource(R.string.live_call_status_reconnecting)
         LiveCallStatus.Ending -> stringResource(R.string.live_call_status_ending)
         LiveCallStatus.Error -> stringResource(R.string.live_call_status_error)
         LiveCallStatus.Idle -> ""
     }
-
-    val statusTint by animateColorAsState(
+    val statusColor by animateColorAsState(
         targetValue = when (state.status) {
-            LiveCallStatus.Active -> MaterialTheme.colorScheme.primary
+            LiveCallStatus.Active -> MaterialTheme.colorScheme.onSurface
             LiveCallStatus.Error -> MaterialTheme.colorScheme.error
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         },
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-        label = "live_compact_status_tint",
+        label = "live_capsule_status_color",
+    )
+
+    // 头像随说话能量轻微起伏，幅度比全屏小，保证不撑出胶囊
+    val avatarMetrics = resolveLiveAvatarScaleMetrics(state)
+    val avatarScale by animateFloatAsState(
+        targetValue = 1f + avatarMetrics.activeEnergy * 0.12f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+        label = "live_capsule_avatar_scale",
     )
 
     val returnInteractionSource = remember { MutableInteractionSource() }
     val returnPressed by returnInteractionSource.collectIsPressedAsState()
     val returnScale by animateFloatAsState(
-        targetValue = if (returnPressed) 0.96f else 1f,
+        targetValue = if (returnPressed) 0.94f else 1f,
         animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-        label = "live_compact_bar_scale",
+        label = "live_capsule_scale",
     )
 
     val muteInteractionSource = remember { MutableInteractionSource() }
@@ -1078,7 +1084,25 @@ private fun LiveCallCompactBar(
     val muteScale by animateFloatAsState(
         targetValue = if (mutePressed && !isEnding) 0.85f else 1f,
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-        label = "live_compact_mute_scale",
+        label = "live_capsule_mute_scale",
+    )
+    val muteContainer by animateColorAsState(
+        targetValue = if (state.isMuted) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            Color.Transparent
+        },
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+        label = "live_capsule_mute_bg",
+    )
+    val muteContent by animateColorAsState(
+        targetValue = if (state.isMuted) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+        label = "live_capsule_mute_fg",
     )
 
     val hangUpInteractionSource = remember { MutableInteractionSource() }
@@ -1086,7 +1110,7 @@ private fun LiveCallCompactBar(
     val hangUpScale by animateFloatAsState(
         targetValue = if (hangUpPressed && !isEnding) 0.85f else 1f,
         animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-        label = "live_compact_hangup_scale",
+        label = "live_capsule_hangup_scale",
     )
 
     val returnDescription = stringResource(R.string.live_call_action_return_to_voice)
@@ -1095,32 +1119,28 @@ private fun LiveCallCompactBar(
     )
     val hangUpDescription = stringResource(R.string.live_call_action_hang_up)
 
+    // 与悬浮输入框同一套材质：surfaceContainerHigh + 色调抬升，AMOLED 下纯黑
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .widthIn(max = 420.dp)
-            .graphicsLayer {
-                scaleX = returnScale
-                scaleY = returnScale
-            },
+        modifier = Modifier.graphicsLayer {
+            scaleX = returnScale
+            scaleY = returnScale
+        },
         shape = AppShapes.ButtonPill,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 0.dp,
+        color = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = if (isAmoled) 0.dp else 6.dp,
         shadowElevation = 0.dp,
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                .animateContentSize(spring(dampingRatio = 0.6f, stiffness = 300f))
+                .padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 36.dp)
                     .clip(AppShapes.ButtonPill)
-                    .semantics {
+                    .semantics(mergeDescendants = true) {
                         role = Role.Button
                         contentDescription = returnDescription
                     }
@@ -1131,94 +1151,84 @@ private fun LiveCallCompactBar(
                             haptics.perform(HapticPattern.Pop)
                             onReturnToVoice()
                         },
-                    ),
+                    )
+                    .padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
-                    contentDescription = null,
-                    tint = statusTint,
-                    modifier = Modifier.size(16.dp),
+                UIAvatar(
+                    name = assistantName,
+                    value = assistant.avatar,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .graphicsLayer {
+                            scaleX = avatarScale
+                            scaleY = avatarScale
+                        }
+                        .clip(AppShapes.Avatar),
+                    loading = false,
                 )
                 Text(
                     text = statusText,
                     style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = FontWeight.Normal,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
                     ),
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = statusColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 160.dp),
                 )
             }
 
-            if (state.isMuted) {
-                FilledTonalIconButton(
-                    onClick = {
-                        haptics.perform(HapticPattern.Pop)
-                        onToggleMute()
+            FilledTonalIconButton(
+                onClick = {
+                    haptics.perform(HapticPattern.Pop)
+                    onToggleMute()
+                },
+                enabled = !isEnding,
+                modifier = Modifier
+                    .size(32.dp)
+                    .graphicsLayer {
+                        scaleX = muteScale
+                        scaleY = muteScale
                     },
-                    enabled = !isEnding,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .graphicsLayer {
-                            scaleX = muteScale
-                            scaleY = muteScale
-                        },
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                    interactionSource = muteInteractionSource,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MicOff,
-                        contentDescription = muteDescription,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            } else {
-                IconButton(
-                    onClick = {
-                        haptics.perform(HapticPattern.Pop)
-                        onToggleMute()
-                    },
-                    enabled = !isEnding,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .graphicsLayer {
-                            scaleX = muteScale
-                            scaleY = muteScale
-                        },
-                    interactionSource = muteInteractionSource,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = muteDescription,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                shape = AppShapes.ButtonPill,
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = muteContainer,
+                    contentColor = muteContent,
+                ),
+                interactionSource = muteInteractionSource,
+            ) {
+                Icon(
+                    imageVector = if (state.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = muteDescription,
+                    modifier = Modifier.size(18.dp),
+                )
             }
 
-            IconButton(
+            FilledIconButton(
                 onClick = {
                     haptics.perform(HapticPattern.Thud)
                     onHangUp()
                 },
                 enabled = !isEnding,
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(32.dp)
                     .graphicsLayer {
                         scaleX = hangUpScale
                         scaleY = hangUpScale
                     },
+                shape = AppShapes.ButtonPill,
+                colors = IconButtonDefaults.filledIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
                 interactionSource = hangUpInteractionSource,
             ) {
                 Icon(
                     imageVector = Icons.Rounded.CallEnd,
                     contentDescription = hangUpDescription,
-                    tint = MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(18.dp),
                 )
             }

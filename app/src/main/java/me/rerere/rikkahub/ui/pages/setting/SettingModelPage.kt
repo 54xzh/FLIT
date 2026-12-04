@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.setting
 
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -9,10 +10,10 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -26,7 +27,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,8 +64,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Psychology
@@ -90,16 +94,55 @@ import me.rerere.rikkahub.ui.theme.AppShapes
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 
-private val GEMINI_LIVE_PRESET_VOICES = listOf(
-    "Puck",
-    "Charon",
-    "Kore",
-    "Fenrir",
-    "Aoede",
-    "Zephyr",
-    "Leda",
-    "Orus",
+private enum class LiveVoiceGender(@StringRes val labelRes: Int) {
+    Female(R.string.setting_model_page_live_voice_gender_female),
+    Male(R.string.setting_model_page_live_voice_gender_male),
+}
+
+private data class LiveVoicePreset(
+    val name: String,
+    val gender: LiveVoiceGender,
+    @StringRes val traitRes: Int,
 )
+
+// Gemini 全部 30 个内置音色（女声在前、男声在后，组内按字母排序），附性别与官方风格描述
+private val GEMINI_LIVE_PRESET_VOICES = listOf(
+    LiveVoicePreset("Achernar", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_soft),
+    LiveVoicePreset("Aoede", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_breezy),
+    LiveVoicePreset("Autonoe", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_bright),
+    LiveVoicePreset("Callirrhoe", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_easy_going),
+    LiveVoicePreset("Despina", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_smooth),
+    LiveVoicePreset("Erinome", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_clear),
+    LiveVoicePreset("Gacrux", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_mature),
+    LiveVoicePreset("Kore", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_firm),
+    LiveVoicePreset("Laomedeia", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_upbeat),
+    LiveVoicePreset("Leda", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_youthful),
+    LiveVoicePreset("Pulcherrima", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_forward),
+    LiveVoicePreset("Sulafat", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_warm),
+    LiveVoicePreset("Vindemiatrix", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_gentle),
+    LiveVoicePreset("Zephyr", LiveVoiceGender.Female, R.string.setting_model_page_live_voice_trait_bright),
+    LiveVoicePreset("Achird", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_friendly),
+    LiveVoicePreset("Algenib", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_gravelly),
+    LiveVoicePreset("Algieba", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_smooth),
+    LiveVoicePreset("Alnilam", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_firm),
+    LiveVoicePreset("Charon", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_informative),
+    LiveVoicePreset("Enceladus", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_breathy),
+    LiveVoicePreset("Fenrir", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_excitable),
+    LiveVoicePreset("Iapetus", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_clear),
+    LiveVoicePreset("Orus", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_firm),
+    LiveVoicePreset("Puck", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_upbeat),
+    LiveVoicePreset("Rasalgethi", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_informative),
+    LiveVoicePreset("Sadachbia", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_lively),
+    LiveVoicePreset("Sadaltager", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_knowledgeable),
+    LiveVoicePreset("Schedar", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_even),
+    LiveVoicePreset("Umbriel", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_easy_going),
+    LiveVoicePreset("Zubenelgenubi", LiveVoiceGender.Male, R.string.setting_model_page_live_voice_trait_casual),
+)
+
+private fun findLiveVoicePreset(name: String?): LiveVoicePreset? {
+    if (name.isNullOrBlank()) return null
+    return GEMINI_LIVE_PRESET_VOICES.firstOrNull { it.name.equals(name.trim(), ignoreCase = true) }
+}
 
 @Composable
 fun SettingModelPage(vm: SettingVM = koinViewModel()) {
@@ -916,112 +959,104 @@ private fun DefaultLiveModelSetting(
                         Text(stringResource(R.string.setting_model_page_live_voice_desc))
                     }
                 ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    // 点文字区域可直接输入任意音色名；右侧箭头是独立按钮，会拦下点击，
+                    // 不会让输入框获得焦点，所以展开列表时不弹键盘
+                    var voiceMenuExpanded by remember { mutableStateOf(false) }
+                    val selectedPreset = findLiveVoicePreset(effectiveVoice)
+                    val arrowInteractionSource = remember { MutableInteractionSource() }
+                    val isArrowPressed by arrowInteractionSource.collectIsPressedAsState()
+                    val arrowScale by animateFloatAsState(
+                        targetValue = if (isArrowPressed) 0.85f else 1f,
+                        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+                        label = "liveVoiceArrowScale"
+                    )
+                    val arrowRotation by animateFloatAsState(
+                        targetValue = if (voiceMenuExpanded) 180f else 0f,
+                        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+                        label = "liveVoiceArrowRotation"
+                    )
+                    // 下拉框负责把列表贴在输入框正下方并与其等宽；输入框本身不响应展开
+                    ExposedDropdownMenuBox(
+                        expanded = voiceMenuExpanded,
+                        onExpandedChange = { voiceMenuExpanded = it },
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 8.dp)
                     ) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            LiveVoiceChip(
-                                label = stringResource(R.string.setting_model_page_live_voice_default),
-                                selected = effectiveVoice == null,
-                                onClick = {
-                                    haptics.perform(HapticPattern.Pop)
-                                    focusManager.clearFocus()
-                                    updateLiveVoice(rawInput = "", normalized = null)
-                                }
-                            )
-                            GEMINI_LIVE_PRESET_VOICES.forEach { preset ->
-                                LiveVoiceChip(
-                                    label = preset,
-                                    selected = effectiveVoice != null && effectiveVoice.equals(preset, ignoreCase = true),
-                                    onClick = {
-                                        haptics.perform(HapticPattern.Pop)
-                                        focusManager.clearFocus()
-                                        updateLiveVoice(rawInput = preset, normalized = preset)
-                                    }
-                                )
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = voiceInput,
-                            onValueChange = { raw ->
-                                val normalized = raw.trim().takeIf { it.isNotBlank() }
-                                updateLiveVoice(rawInput = raw, normalized = normalized)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            shape = AppShapes.InputField,
-                            label = {
-                                Text(stringResource(R.string.setting_model_page_live_voice_custom_label))
-                            },
-                            placeholder = {
-                                Text(stringResource(R.string.setting_model_page_live_voice_custom_placeholder))
-                            },
-                            trailingIcon = if (voiceInput.isNotEmpty()) {
-                                {
-                                    val clearInteractionSource = remember { MutableInteractionSource() }
-                                    val isClearPressed by clearInteractionSource.collectIsPressedAsState()
-                                    val clearScale by animateFloatAsState(
-                                        targetValue = if (isClearPressed) 0.85f else 1f,
-                                        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-                                        label = "liveVoiceClearScale"
-                                    )
+                        // 下拉框展开时会把焦点交给锚点控件；锚点改用与输入框等大的透明占位层，
+                        // 它不可聚焦也不拦截触摸，列表位置不变且不会弹出键盘
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = voiceInput,
+                                onValueChange = { raw ->
+                                    val normalized = raw.trim().takeIf { it.isNotBlank() }
+                                    updateLiveVoice(rawInput = raw, normalized = normalized)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth(),
+                                singleLine = true,
+                                shape = AppShapes.InputField,
+                                placeholder = {
+                                    Text(stringResource(R.string.setting_model_page_live_voice_default))
+                                },
+                                trailingIcon = {
                                     IconButton(
                                         onClick = {
                                             haptics.perform(HapticPattern.Pop)
                                             focusManager.clearFocus()
-                                            updateLiveVoice(rawInput = "", normalized = null)
+                                            voiceMenuExpanded = !voiceMenuExpanded
                                         },
-                                        interactionSource = clearInteractionSource,
+                                        interactionSource = arrowInteractionSource,
                                         modifier = Modifier.graphicsLayer {
-                                            scaleX = clearScale
-                                            scaleY = clearScale
+                                            scaleX = arrowScale
+                                            scaleY = arrowScale
                                         }
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Close,
-                                            contentDescription = stringResource(R.string.a11y_clear)
+                                            imageVector = Icons.Rounded.ArrowDropDown,
+                                            contentDescription = stringResource(R.string.setting_model_page_live_voice),
+                                            modifier = Modifier.graphicsLayer {
+                                                rotationZ = arrowRotation
+                                            }
                                         )
                                     }
-                                }
-                            } else {
-                                null
-                            },
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(
-                                onDone = { focusManager.clearFocus() }
+                                },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(
+                                    onDone = { focusManager.clearFocus() }
+                                )
                             )
-                        )
-
-                        if (effectiveVoice != null) {
-                            val resetInteractionSource = remember { MutableInteractionSource() }
-                            val isResetPressed by resetInteractionSource.collectIsPressedAsState()
-                            val resetScale by animateFloatAsState(
-                                targetValue = if (isResetPressed) 0.85f else 1f,
-                                animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-                                label = "liveVoiceResetScale"
+                            Spacer(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = false)
                             )
-                            TextButton(
+                        }
+                        ExposedDropdownMenu(
+                            expanded = voiceMenuExpanded,
+                            onDismissRequest = { voiceMenuExpanded = false }
+                        ) {
+                            LiveVoiceMenuItem(
+                                name = stringResource(R.string.setting_model_page_live_voice_default),
+                                detail = null,
+                                selected = effectiveVoice == null,
                                 onClick = {
                                     haptics.perform(HapticPattern.Pop)
-                                    focusManager.clearFocus()
+                                    voiceMenuExpanded = false
                                     updateLiveVoice(rawInput = "", normalized = null)
-                                },
-                                shape = AppShapes.ButtonPill,
-                                interactionSource = resetInteractionSource,
-                                modifier = Modifier.graphicsLayer {
-                                    scaleX = resetScale
-                                    scaleY = resetScale
                                 }
-                            ) {
-                                Text(stringResource(R.string.setting_model_page_reset_to_default))
+                            )
+                            GEMINI_LIVE_PRESET_VOICES.forEach { preset ->
+                                LiveVoiceMenuItem(
+                                    name = preset.name,
+                                    detail = "${stringResource(preset.gender.labelRes)} · ${stringResource(preset.traitRes)}",
+                                    selected = selectedPreset == preset,
+                                    onClick = {
+                                        haptics.perform(HapticPattern.Pop)
+                                        voiceMenuExpanded = false
+                                        updateLiveVoice(rawInput = preset.name, normalized = preset.name)
+                                    }
+                                )
                             }
                         }
                     }
@@ -1055,29 +1090,30 @@ private fun DefaultLiveModelSetting(
                             },
                         )
 
-                        if (promptInput != DEFAULT_LIVE_VOICE_PROMPT) {
-                            val resetPromptInteractionSource = remember { MutableInteractionSource() }
-                            val isResetPromptPressed by resetPromptInteractionSource.collectIsPressedAsState()
-                            val resetPromptScale by animateFloatAsState(
-                                targetValue = if (isResetPromptPressed) 0.85f else 1f,
-                                animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-                                label = "liveVoicePromptResetScale"
-                            )
-                            TextButton(
-                                onClick = {
-                                    haptics.perform(HapticPattern.Pop)
-                                    focusManager.clearFocus()
-                                    updateLiveVoicePrompt(DEFAULT_LIVE_VOICE_PROMPT)
-                                },
-                                shape = AppShapes.ButtonPill,
-                                interactionSource = resetPromptInteractionSource,
-                                modifier = Modifier.graphicsLayer {
-                                    scaleX = resetPromptScale
-                                    scaleY = resetPromptScale
-                                }
-                            ) {
-                                Text(stringResource(R.string.setting_model_page_reset_to_default))
+                        // 始终保留重置按钮（与其他提示词面板一致），避免输入时按钮忽隐忽现导致面板跳动
+                        val canResetPrompt = promptInput != DEFAULT_LIVE_VOICE_PROMPT
+                        val resetPromptInteractionSource = remember { MutableInteractionSource() }
+                        val isResetPromptPressed by resetPromptInteractionSource.collectIsPressedAsState()
+                        val resetPromptScale by animateFloatAsState(
+                            targetValue = if (isResetPromptPressed && canResetPrompt) 0.85f else 1f,
+                            animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
+                            label = "liveVoicePromptResetScale"
+                        )
+                        TextButton(
+                            onClick = {
+                                haptics.perform(HapticPattern.Pop)
+                                focusManager.clearFocus()
+                                updateLiveVoicePrompt(DEFAULT_LIVE_VOICE_PROMPT)
+                            },
+                            enabled = canResetPrompt,
+                            shape = AppShapes.ButtonPill,
+                            interactionSource = resetPromptInteractionSource,
+                            modifier = Modifier.graphicsLayer {
+                                scaleX = resetPromptScale
+                                scaleY = resetPromptScale
                             }
+                        ) {
+                            Text(stringResource(R.string.setting_model_page_reset_to_default))
                         }
                     }
                 }
@@ -1087,34 +1123,44 @@ private fun DefaultLiveModelSetting(
 }
 
 @Composable
-private fun LiveVoiceChip(
-    label: String,
+private fun LiveVoiceMenuItem(
+    name: String,
+    detail: String?,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.92f else 1f,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 400f),
-        label = "liveVoiceChipScale"
-    )
-
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = {
-            Text(
-                text = label,
-                maxLines = 1
-            )
+    DropdownMenuItem(
+        text = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = name,
+                    maxLines = 1
+                )
+                if (detail != null) {
+                    Text(
+                        text = detail,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
         },
-        shape = AppShapes.ButtonPill,
-        interactionSource = interactionSource,
-        modifier = Modifier.graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        }
+        trailingIcon = if (selected) {
+            {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = androidx.compose.material3.MaterialTheme.colorScheme.primary
+                )
+            }
+        } else {
+            null
+        },
+        onClick = onClick
     )
 }
 
