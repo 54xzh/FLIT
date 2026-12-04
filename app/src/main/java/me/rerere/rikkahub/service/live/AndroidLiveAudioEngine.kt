@@ -36,6 +36,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 private const val TAG = "AndroidLiveAudioEngine"
 
@@ -60,6 +62,7 @@ class AndroidLiveAudioEngine(
 
     private val lifecycleMutex = Mutex()
     private val sessionLock = Any()
+    private val startEpoch = AtomicLong(0L)
     private val isMutedRef = AtomicBoolean(false)
     private val desiredSpeakerphoneRef = AtomicBoolean(false)
 
@@ -83,17 +86,25 @@ class AndroidLiveAudioEngine(
     override suspend fun start(onAudioCaptured: suspend (ByteArray) -> Unit) {
         verifyRecordAudioPermission()
 
+        val expectedEpoch = startEpoch.incrementAndGet()
         lifecycleMutex.withLock {
-            // Ensure any previous session is fully torn down before opening hardware again.
+            if (startEpoch.get() != expectedEpoch) {
+                throw CancellationException("Live audio start cancelled or superseded before lock")
+            }
+            // Ensure any previous session is fully torn down before opening hardware again,
+            // without advancing startEpoch (which would invalidate expectedEpoch).
             if (activeSession != null) {
-                stopInternal()
+                stopInternal(advanceEpoch = false)
             }
             pendingTeardownJob?.let { job ->
                 runCatching { job.join() }
             }
+            if (startEpoch.get() != expectedEpoch) {
+                throw CancellationException("Live audio start cancelled or superseded during teardown")
+            }
 
             withContext(ioDispatcher) {
-                startLocked(onAudioCaptured)
+                startLocked(expectedEpoch, onAudioCaptured)
             }
         }
     }
@@ -161,8 +172,14 @@ class AndroidLiveAudioEngine(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startLocked(onAudioCaptured: suspend (ByteArray) -> Unit) {
+    private suspend fun startLocked(
+        expectedEpoch: Long,
+        onAudioCaptured: suspend (ByteArray) -> Unit,
+    ) {
         verifyRecordAudioPermission()
+        if (startEpoch.get() != expectedEpoch || !coroutineContext.isActive) {
+            throw CancellationException("Live audio start cancelled before hardware init")
+        }
 
         var focusRequest: AudioFocusRequest? = null
         var audioFocusGranted = false
@@ -269,28 +286,29 @@ class AndroidLiveAudioEngine(
             val initialSpeaker = initialRoute == LiveAudioRoute.SPEAKER
 
             synchronized(sessionLock) {
+                if (startEpoch.get() != expectedEpoch || !coroutineContext.isActive) {
+                    throw CancellationException("Live audio start cancelled or superseded by stop()")
+                }
                 activeSession = session
-            }
-
-            _state.update {
-                LiveAudioEngineState(
-                    isRunning = true,
-                    isMuted = isMutedRef.get(),
-                    isSpeakerphoneOn = initialSpeaker,
-                    inputLevel = 0f,
-                    outputLevel = 0f,
-                    audioRoute = initialRoute,
-                    hasAudioFocus = audioFocusGranted,
-                    echoCancelerActive = echoCanceler?.enabled == true,
-                    noiseSuppressorActive = noiseSuppressor?.enabled == true,
-                )
-            }
-
-            session.captureJob = sessionScope.launch {
-                runCaptureLoop(session, onAudioCaptured)
-            }
-            session.playbackJob = sessionScope.launch {
-                runPlaybackLoop(session)
+                _state.update {
+                    LiveAudioEngineState(
+                        isRunning = true,
+                        isMuted = isMutedRef.get(),
+                        isSpeakerphoneOn = initialSpeaker,
+                        inputLevel = 0f,
+                        outputLevel = 0f,
+                        audioRoute = initialRoute,
+                        hasAudioFocus = audioFocusGranted,
+                        echoCancelerActive = echoCanceler?.enabled == true,
+                        noiseSuppressorActive = noiseSuppressor?.enabled == true,
+                    )
+                }
+                session.captureJob = sessionScope.launch {
+                    runCaptureLoop(session, onAudioCaptured)
+                }
+                session.playbackJob = sessionScope.launch {
+                    runPlaybackLoop(session)
+                }
             }
         } catch (t: Throwable) {
             // Roll back any partially acquired resources cleanly.
@@ -431,8 +449,11 @@ class AndroidLiveAudioEngine(
         }
     }
 
-    private fun stopInternal() {
+    private fun stopInternal(advanceEpoch: Boolean = true) {
         val session = synchronized(sessionLock) {
+            if (advanceEpoch) {
+                startEpoch.incrementAndGet()
+            }
             val current = activeSession
             activeSession = null
             current

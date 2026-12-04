@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.service.live
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
@@ -89,7 +90,7 @@ class LiveCallForegroundService : Service() {
                     return START_NOT_STICKY
                 }
                 applyExtras(intent, resetMissingToDefaults = false)
-                if (!startForegroundCompat(buildNotification())) {
+                if (!updateOrStartForegroundNotification()) {
                     stopAll()
                 }
             }
@@ -101,7 +102,7 @@ class LiveCallForegroundService : Service() {
                     return START_NOT_STICKY
                 }
                 currentIsMuted = !currentIsMuted
-                if (!startForegroundCompat(buildNotification())) {
+                if (!updateOrStartForegroundNotification()) {
                     stopAll()
                 }
             }
@@ -195,6 +196,21 @@ class LiveCallForegroundService : Service() {
             .setShowBadge(false)
             .build()
         notificationManager.createNotificationChannel(channel)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun updateOrStartForegroundNotification(): Boolean {
+        val notification = buildNotification()
+        if (isForeground) {
+            runCatching {
+                ensureNotificationChannel()
+                NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification)
+            }.onFailure {
+                Log.w(TAG, "Failed to refresh live call notification while in foreground", it)
+            }
+            return true
+        }
+        return startForegroundCompat(notification)
     }
 
     private fun startForegroundCompat(notification: Notification): Boolean {
