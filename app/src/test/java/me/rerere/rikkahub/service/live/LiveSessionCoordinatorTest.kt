@@ -42,6 +42,9 @@ import me.rerere.rikkahub.data.datastore.getEffectiveLiveModel
 import me.rerere.rikkahub.data.datastore.sanitize
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.Project
+import me.rerere.rikkahub.data.model.SessionMemory
+import me.rerere.rikkahub.data.model.SessionMemoryPlacement
 import me.rerere.rikkahub.data.model.toMessageNode
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertArrayEquals
@@ -173,6 +176,7 @@ class LiveSessionCoordinatorTest {
     private class FakeConversationStore(
         initialConversation: Conversation? = null,
         var textGenerationActive: Boolean = false,
+        var temporaryConversation: Boolean = false,
     ) : LiveConversationStore {
         private val storeLock = Any()
         private val conversations = LinkedHashMap<Uuid, Conversation>()
@@ -208,6 +212,10 @@ class LiveSessionCoordinatorTest {
 
         override suspend fun isTextGenerationActive(conversationId: Uuid): Boolean {
             return textGenerationActive
+        }
+
+        override fun isTemporaryConversation(conversationId: Uuid): Boolean {
+            return temporaryConversation
         }
 
         override suspend fun recordDailyActivity() {
@@ -276,6 +284,8 @@ class LiveSessionCoordinatorTest {
         extraProviders: List<ProviderSetting> = emptyList(),
         permissionGranted: Boolean = true,
         textGenerationActive: Boolean = false,
+        temporaryConversation: Boolean = false,
+        promptContextProvider: LivePromptContextProvider = LivePromptContextProvider.NoOp,
     ): Fixture {
         val transport = FakeTransport()
         val liveClient = GeminiLiveClient(
@@ -289,6 +299,7 @@ class LiveSessionCoordinatorTest {
         val store = FakeConversationStore(
             initialConversation = conversation,
             textGenerationActive = textGenerationActive,
+            temporaryConversation = temporaryConversation,
         )
         val platform = FakePlatformController(permissionGranted = permissionGranted)
         val settings = Settings(
@@ -306,6 +317,7 @@ class LiveSessionCoordinatorTest {
             conversationStore = store,
             platformController = platform,
             settingsProvider = { settings },
+            promptContextProvider = promptContextProvider,
             ioDispatcher = Dispatchers.Default,
             clockMillis = { 1_700_000_000_000L },
         )
@@ -416,12 +428,17 @@ class LiveSessionCoordinatorTest {
             awaitCondition { fixture.audioEngine.enqueuedPlayback.isNotEmpty() }
             assertArrayEquals(playbackChunk, fixture.audioEngine.enqueuedPlayback.first())
 
-            // Live transcriptions update subtitles, then TurnComplete persists both messages
+            // Live transcriptions: user turn persists immediately when AI reply starts, then TurnComplete persists assistant turn only
             conn.simulateMessage("""{"serverContent":{"inputTranscription":{"text":"What's the weather?","finished":true}}}""")
+            awaitCondition {
+                fixture.coordinator.state.value.liveUserTranscript == "What's the weather?"
+            }
+
             conn.simulateMessage("""{"serverContent":{"outputTranscription":{"text":"It is sunny today.","finished":false}}}""")
             awaitCondition {
-                fixture.coordinator.state.value.liveUserTranscript == "What's the weather?" &&
-                    fixture.coordinator.state.value.liveAssistantTranscript == "It is sunny today."
+                fixture.coordinator.state.value.liveUserTranscript == "" &&
+                    fixture.coordinator.state.value.liveAssistantTranscript == "It is sunny today." &&
+                    (fixture.store.current(conversationId)?.messageNodes?.size ?: 0) == 3
             }
 
             conn.simulateMessage("""{"serverContent":{"turnComplete":true}}""")
@@ -792,5 +809,244 @@ class LiveSessionCoordinatorTest {
         assertNull(sanitized.assistants.first { it.id == assistantWithOrphan.id }.liveModelId)
         assertEquals(assistantModel.id, sanitized.assistants.first { it.id == assistantWithOverride.id }.liveModelId)
         assertEquals(2, cleanup.orphanedModelReferences)
+    }
+
+    @Test
+    fun `startSession injects project prompt memory summary session memories and context summary into setup systemInstruction`() = runBlocking {
+        val liveModel = Model(
+            id = Uuid.random(),
+            modelId = "gemini-4-live",
+            displayName = "Gemini 4 Live",
+            type = ModelType.LIVE,
+            inputModalities = listOf(Modality.AUDIO),
+            outputModalities = listOf(Modality.AUDIO),
+        )
+        val googleProvider = ProviderSetting.Google(
+            id = Uuid.random(),
+            name = "Google",
+            apiKey = "test-api-key",
+            models = listOf(liveModel),
+        )
+        val assistant = Assistant(
+            id = Uuid.random(),
+            name = "FLIT Voice",
+            systemPrompt = "Raw {{char}} prompt",
+            enableMemory = true,
+            enableMemorySummary = true,
+            enableSessionMemory = true,
+        )
+        val project = Project(
+            assistantId = assistant.id,
+            name = "Project Dawn",
+            systemPrompt = "Focus on Android architecture.",
+            enableMemorySummary = true,
+            readExternalMemory = true,
+        )
+        val conversationId = Uuid.random()
+        val conversation = Conversation(
+            id = conversationId,
+            assistantId = assistant.id,
+            projectId = project.id,
+            messageNodes = listOf(
+                UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("Summarized turn"))).toMessageNode(),
+                UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("Fresh turn"))).toMessageNode(),
+            ),
+            contextSummary = "Earlier discussion about Gradle caching.",
+            contextSummaryUpToIndex = 0,
+            sessionMemories = listOf(
+                SessionMemory(id = 1, content = "Always speak in Chinese", placement = SessionMemoryPlacement.SYSTEM_PROMPT_AFTER),
+                SessionMemory(id = 2, content = "Current branch is feature", placement = SessionMemoryPlacement.BEFORE_LATEST_MESSAGE),
+            ),
+        )
+
+        val promptProvider = object : LivePromptContextProvider {
+            override suspend fun loadPromptContext(
+                assistant: Assistant,
+                model: Model,
+                conversation: Conversation?,
+                isTemporaryConversation: Boolean,
+            ): LivePromptContext = LivePromptContext(
+                project = project,
+                renderedAssistantSystemPrompt = "Rendered FLIT Voice prompt",
+                projectMemorySummary = "Project Dawn targets SDK 36.",
+                globalMemorySummary = "User likes concise explanations.",
+                isTemporaryConversation = isTemporaryConversation,
+            )
+        }
+
+        val fixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+            promptContextProvider = promptProvider,
+        )
+
+        try {
+            val startDeferred = async { fixture.coordinator.startSession(conversationId) }
+            awaitCondition { fixture.transport.connections.isNotEmpty() }
+            val conn = fixture.transport.connections.first()
+            awaitCondition { conn.sentFrames.isNotEmpty() }
+
+            val setupRoot = jsonParser.parseToJsonElement(conn.sentFrames[0]) as JsonObject
+            val setupObj = setupRoot["setup"] as JsonObject
+            val sysInstructionText = (((setupObj["systemInstruction"] as JsonObject)["parts"] as JsonArray)[0] as JsonObject)
+                .let { (it["text"] as JsonPrimitive).contentOrNull }
+
+            assertNotNull(sysInstructionText)
+            val instruction = sysInstructionText!!
+            assertTrue(instruction.contains("Rendered FLIT Voice prompt"))
+            assertTrue(instruction.contains("## 当前项目上下文\n<project_context>\nFocus on Android architecture.\n</project_context>"))
+            assertTrue(instruction.contains("## Stable Session Memories"))
+            assertTrue(instruction.contains("Always speak in Chinese"))
+            assertTrue(instruction.contains("## Memory Summary"))
+            assertTrue(instruction.contains("[Project memory summary: Project Dawn]\nProject Dawn targets SDK 36."))
+            assertTrue(instruction.contains("[Assistant global memory summary]\nUser likes concise explanations."))
+            assertTrue(instruction.contains("## Earlier Conversation Summary"))
+            assertTrue(instruction.contains("Earlier discussion about Gradle caching."))
+            assertTrue(instruction.contains("## Session Memories"))
+            assertTrue(instruction.contains("Current branch is feature"))
+
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+
+            // History injection skips turn 0 (covered by contextSummaryUpToIndex = 0) and sends only turn 1
+            awaitCondition { conn.sentFrames.any { it.contains("clientContent") } }
+            val historyFrame = conn.sentFrames.first { it.contains("clientContent") }
+            val historyObj = (jsonParser.parseToJsonElement(historyFrame) as JsonObject)["clientContent"] as JsonObject
+            val turns = historyObj["turns"] as JsonArray
+            assertEquals(1, turns.size)
+            assertTrue(historyFrame.contains("Fresh turn"))
+            assertFalse(historyFrame.contains("Summarized turn"))
+
+            fixture.coordinator.stopSession()
+        } finally {
+            fixture.scope.cancel()
+        }
+
+        // Verify graceful fallback when promptContextProvider throws, and temporary chat omits memory summary
+        val failingProvider = object : LivePromptContextProvider {
+            override suspend fun loadPromptContext(
+                assistant: Assistant,
+                model: Model,
+                conversation: Conversation?,
+                isTemporaryConversation: Boolean,
+            ): LivePromptContext = error("simulated DB failure")
+        }
+        val fallbackFixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+            temporaryConversation = true,
+            promptContextProvider = failingProvider,
+        )
+        try {
+            val startDeferred = async { fallbackFixture.coordinator.startSession(conversationId) }
+            awaitCondition { fallbackFixture.transport.connections.isNotEmpty() }
+            val conn = fallbackFixture.transport.connections.first()
+            awaitCondition { conn.sentFrames.isNotEmpty() }
+
+            val setupRoot = jsonParser.parseToJsonElement(conn.sentFrames[0]) as JsonObject
+            val setupObj = setupRoot["setup"] as JsonObject
+            val sysInstructionText = (((setupObj["systemInstruction"] as JsonObject)["parts"] as JsonArray)[0] as JsonObject)
+                .let { (it["text"] as JsonPrimitive).contentOrNull }
+
+            assertNotNull(sysInstructionText)
+            assertTrue(sysInstructionText!!.contains("Raw {{char}} prompt"))
+            assertFalse(sysInstructionText.contains("## Memory Summary"))
+
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            fallbackFixture.coordinator.stopSession()
+        } finally {
+            fallbackFixture.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `first AudioChunk commits pending user turn immediately without duplicating on TurnComplete or Interrupted`() = runBlocking {
+        val liveModel = Model(
+            id = Uuid.random(),
+            modelId = "gemini-4-live",
+            displayName = "Gemini 4 Live",
+            type = ModelType.LIVE,
+            inputModalities = listOf(Modality.AUDIO),
+            outputModalities = listOf(Modality.AUDIO),
+        )
+        val googleProvider = ProviderSetting.Google(
+            id = Uuid.random(),
+            name = "Google",
+            apiKey = "test-api-key",
+            models = listOf(liveModel),
+        )
+        val assistant = Assistant(id = Uuid.random(), name = "Voice Assistant")
+        val conversationId = Uuid.random()
+        val conversation = Conversation.ofId(id = conversationId, assistantId = assistant.id)
+
+        val fixture = createTestFixture(
+            conversation = conversation,
+            assistant = assistant,
+            liveModel = liveModel,
+            googleProvider = googleProvider,
+        )
+
+        try {
+            val startDeferred = async { fixture.coordinator.startSession(conversationId) }
+            awaitCondition { fixture.transport.connections.isNotEmpty() }
+            val conn = fixture.transport.connections.first()
+            conn.simulateMessage("""{"setupComplete": {}}""")
+            assertTrue(startDeferred.await())
+            withTimeout(3_000L) { fixture.audioEngine.startedDeferred.await() }
+
+            // User speaks
+            conn.simulateMessage("""{"serverContent":{"inputTranscription":{"text":"Hi there","finished":true}}}""")
+            awaitCondition { fixture.coordinator.state.value.liveUserTranscript == "Hi there" }
+            assertEquals(0, fixture.store.current(conversationId)?.messageNodes?.size ?: 0)
+
+            // First AudioChunk arrives BEFORE any OutputTranscription -> user turn immediately persisted
+            val base64Audio = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3, 4))
+            conn.simulateMessage(
+                """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$base64Audio"}}]}}}"""
+            )
+            awaitCondition { (fixture.store.current(conversationId)?.messageNodes?.size ?: 0) == 1 }
+            assertEquals("", fixture.coordinator.state.value.liveUserTranscript)
+            assertEquals(
+                "Hi there",
+                (fixture.store.current(conversationId)!!.currentMessages[0].parts[0] as UIMessagePart.Text).text,
+            )
+
+            // OutputTranscription + TurnComplete -> only assistant reply is appended (total 2, zero duplicate user turn)
+            conn.simulateMessage("""{"serverContent":{"outputTranscription":{"text":"Hello! How can I help?","finished":true}}}""")
+            conn.simulateMessage("""{"serverContent":{"turnComplete":true}}""")
+            awaitCondition { (fixture.store.current(conversationId)?.messageNodes?.size ?: 0) == 2 }
+
+            // Second turn interrupted mid-reply -> user turn committed on AudioChunk, partial assistant on Interrupted (total 4)
+            conn.simulateMessage("""{"serverContent":{"inputTranscription":{"text":"Read a poem","finished":true}}}""")
+            awaitCondition { fixture.coordinator.state.value.liveUserTranscript == "Read a poem" }
+            conn.simulateMessage(
+                """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$base64Audio"}}]}}}"""
+            )
+            awaitCondition { (fixture.store.current(conversationId)?.messageNodes?.size ?: 0) == 3 }
+            conn.simulateMessage("""{"serverContent":{"outputTranscription":{"text":"Roses are red","finished":false}}}""")
+            conn.simulateMessage("""{"serverContent":{"interrupted":true}}""")
+            awaitCondition { (fixture.store.current(conversationId)?.messageNodes?.size ?: 0) == 4 }
+
+            fixture.coordinator.stopSession()
+
+            val messages = fixture.store.current(conversationId)!!.currentMessages
+            assertEquals(4, messages.size)
+            assertEquals(
+                listOf(
+                    MessageRole.USER to "Hi there",
+                    MessageRole.ASSISTANT to "Hello! How can I help?",
+                    MessageRole.USER to "Read a poem",
+                    MessageRole.ASSISTANT to "Roses are red",
+                ),
+                messages.map { it.role to (it.parts.first() as UIMessagePart.Text).text },
+            )
+        } finally {
+            fixture.scope.cancel()
+        }
     }
 }

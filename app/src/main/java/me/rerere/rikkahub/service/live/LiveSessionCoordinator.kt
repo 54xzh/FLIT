@@ -39,6 +39,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
+import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
+import me.rerere.rikkahub.data.ai.transformers.TransformerContext
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -52,6 +55,9 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.repository.MemorySummaryRepository
+import me.rerere.rikkahub.data.repository.MemorySummaryTarget
+import me.rerere.rikkahub.data.repository.ProjectRepository
 import me.rerere.rikkahub.service.ChatService
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
@@ -74,6 +80,8 @@ interface LiveConversationStore {
     fun releaseReference(conversationId: Uuid) {}
 
     suspend fun isTextGenerationActive(conversationId: Uuid): Boolean = false
+
+    fun isTemporaryConversation(conversationId: Uuid): Boolean = false
 
     suspend fun recordDailyActivity() {}
 }
@@ -110,6 +118,10 @@ class ChatServiceLiveConversationStore(
 
     override suspend fun isTextGenerationActive(conversationId: Uuid): Boolean {
         return chatService.getGenerationJobStateFlow(conversationId).first()?.isActive == true
+    }
+
+    override fun isTemporaryConversation(conversationId: Uuid): Boolean {
+        return chatService.isTemporaryConversation(conversationId)
     }
 
     override suspend fun recordDailyActivity() {
@@ -214,12 +226,194 @@ class AndroidLiveCallPlatformController(
 }
 
 /**
+ * Seam for loading auxiliary prompt context (project instructions, long-term memory summaries,
+ * and placeholder/template rendering) on `Dispatchers.IO`, keeping [LiveSessionCoordinator]
+ * 100% pure-JVM unit-testable.
+ */
+interface LivePromptContextProvider {
+    suspend fun loadPromptContext(
+        assistant: Assistant,
+        model: Model,
+        conversation: Conversation?,
+        isTemporaryConversation: Boolean,
+    ): LivePromptContext = LivePromptContext(isTemporaryConversation = isTemporaryConversation)
+
+    companion object {
+        val NoOp: LivePromptContextProvider = object : LivePromptContextProvider {}
+    }
+}
+
+/**
+ * Production [LivePromptContextProvider] backed by [ProjectRepository], [MemorySummaryRepository],
+ * [PlaceholderTransformer], and [TemplateTransformer]. All repository lookups and template/placeholder
+ * evaluations run explicitly on [ioDispatcher] (`Dispatchers.IO`), gracefully falling back to raw text
+ * if rendering fails.
+ */
+class DefaultLivePromptContextProvider(
+    context: Context,
+    private val projectRepository: ProjectRepository,
+    private val memorySummaryRepository: MemorySummaryRepository,
+    private val templateTransformer: TemplateTransformer,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) : LivePromptContextProvider {
+    private val appContext = context.applicationContext
+
+    override suspend fun loadPromptContext(
+        assistant: Assistant,
+        model: Model,
+        conversation: Conversation?,
+        isTemporaryConversation: Boolean,
+    ): LivePromptContext = withContext(ioDispatcher) {
+        val project = conversation?.projectId?.let { projectId ->
+            try {
+                projectRepository.getProjectById(projectId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load project $projectId for Live prompt: ${t.message}")
+                null
+            }
+        }
+
+        val canUseMemorySummary = !isTemporaryConversation && assistant.enableMemory
+        val projectMemorySummary = if (
+            canUseMemorySummary &&
+            project != null &&
+            project.enableMemorySummary
+        ) {
+            try {
+                memorySummaryRepository.getActiveVersion(
+                    MemorySummaryTarget.Project(
+                        assistantId = assistant.id.toString(),
+                        projectId = project.id.toString(),
+                    )
+                )?.content?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load project memory summary for Live prompt: ${t.message}")
+                null
+            }
+        } else {
+            null
+        }
+
+        val globalMemorySummary = if (
+            canUseMemorySummary &&
+            assistant.enableMemorySummary &&
+            (project == null || project.readExternalMemory)
+        ) {
+            try {
+                memorySummaryRepository.getActiveVersion(
+                    MemorySummaryTarget.Global(assistant.id.toString())
+                )?.content?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load global memory summary for Live prompt: ${t.message}")
+                null
+            }
+        } else {
+            null
+        }
+
+        val renderedAssistantSystemPrompt = renderPromptText(
+            rawPrompt = assistant.systemPrompt,
+            assistant = assistant,
+            model = model,
+            applyMessageTemplate = true,
+        )
+        val renderedProjectSystemPrompt = project?.systemPrompt?.let { rawProjectPrompt ->
+            renderPromptText(
+                rawPrompt = rawProjectPrompt,
+                assistant = assistant,
+                model = model,
+                applyMessageTemplate = false,
+            )
+        }
+
+        LivePromptContext(
+            project = project,
+            renderedAssistantSystemPrompt = renderedAssistantSystemPrompt,
+            renderedProjectSystemPrompt = renderedProjectSystemPrompt,
+            globalMemorySummary = globalMemorySummary,
+            projectMemorySummary = projectMemorySummary,
+            isTemporaryConversation = isTemporaryConversation,
+        )
+    }
+
+    private suspend fun renderPromptText(
+        rawPrompt: String,
+        assistant: Assistant,
+        model: Model,
+        applyMessageTemplate: Boolean,
+    ): String {
+        if (rawPrompt.isBlank()) return rawPrompt
+
+        val transformerCtx = TransformerContext(
+            context = appContext,
+            model = model,
+            assistant = assistant,
+        )
+
+        var rendered = rawPrompt
+        if (rendered.contains('{')) {
+            rendered = try {
+                val transformed = PlaceholderTransformer.transform(
+                    ctx = transformerCtx,
+                    messages = listOf(UIMessage.system(rendered)),
+                )
+                transformed.firstOrNull()?.parts
+                    ?.filterIsInstance<UIMessagePart.Text>()
+                    ?.firstOrNull()
+                    ?.text
+                    ?: rendered
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Placeholder rendering failed for Live prompt, using raw prompt: ${t.message}")
+                rendered
+            }
+        }
+
+        if (applyMessageTemplate && hasCustomMessageTemplate(assistant.messageTemplate)) {
+            rendered = try {
+                val transformed = templateTransformer.transform(
+                    ctx = transformerCtx,
+                    messages = listOf(UIMessage.system(rendered)),
+                )
+                transformed.firstOrNull()?.parts
+                    ?.filterIsInstance<UIMessagePart.Text>()
+                    ?.firstOrNull()
+                    ?.text
+                    ?: rendered
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Template rendering failed for Live prompt, using fallback prompt: ${t.message}")
+                rendered
+            }
+        }
+
+        return rendered
+    }
+
+    private fun hasCustomMessageTemplate(template: String): Boolean {
+        val trimmed = template.trim()
+        return trimmed.isNotEmpty() &&
+            trimmed != "{{ message }}" &&
+            trimmed != "{{message}}"
+    }
+}
+
+/**
  * Orchestrates the end-to-end lifecycle of a Gemini Live real-time voice session:
- * - Resolves effective Google Live model, assistant system prompt, and recent chat history.
+ * - Resolves effective Google Live model, assistant system prompt, project prompt, memory summaries,
+ *   session memories, context summary, and recent chat history.
  * - Coordinates [GeminiLiveClient] / [GeminiLiveSession], [LiveAudioEngine],
  *   [LiveCallForegroundService], and [ChatService] conversation persistence.
- * - Handles instant barge-in playback flush, live subtitles, finalized turn persistence,
- *   and optional Phase-2 [LiveVideoFrameSource] / [LiveToolBridge] hooks.
+ * - Handles instant barge-in playback flush, live subtitles, immediate user-turn + finalized
+ *   assistant-turn persistence, and optional Phase-2 [LiveVideoFrameSource] / [LiveToolBridge] hooks.
  */
 class LiveSessionCoordinator(
     private val coordinatorScope: CoroutineScope,
@@ -228,11 +422,13 @@ class LiveSessionCoordinator(
     private val conversationStore: LiveConversationStore,
     private val platformController: LiveCallPlatformController,
     private val settingsProvider: () -> Settings,
+    private val promptContextProvider: LivePromptContextProvider = LivePromptContextProvider.NoOp,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMillis: () -> Long = { System.currentTimeMillis() },
 ) {
     /**
-     * Production Koin constructor wiring Android foreground service, [SettingsStore], and [ChatService].
+     * Production Koin constructor wiring Android foreground service, [SettingsStore], [ChatService],
+     * [ProjectRepository], [MemorySummaryRepository], and [TemplateTransformer].
      */
     constructor(
         context: Context,
@@ -242,6 +438,9 @@ class LiveSessionCoordinator(
         settingsStore: SettingsStore,
         chatService: ChatService,
         conversationRepo: ConversationRepository,
+        projectRepository: ProjectRepository,
+        memorySummaryRepository: MemorySummaryRepository,
+        templateTransformer: TemplateTransformer,
     ) : this(
         coordinatorScope = appScope,
         liveClient = liveClient,
@@ -252,6 +451,13 @@ class LiveSessionCoordinator(
         ),
         platformController = AndroidLiveCallPlatformController(context),
         settingsProvider = { settingsStore.settingsFlow.value },
+        promptContextProvider = DefaultLivePromptContextProvider(
+            context = context,
+            projectRepository = projectRepository,
+            memorySummaryRepository = memorySummaryRepository,
+            templateTransformer = templateTransformer,
+            ioDispatcher = Dispatchers.IO,
+        ),
         ioDispatcher = Dispatchers.IO,
     )
 
@@ -413,9 +619,30 @@ class LiveSessionCoordinator(
 
             val customHeaders = (model.customHeaders + assistant.customHeaders)
                 .distinctBy { it.name }
+            val isTemporaryConversation = conversationStore.isTemporaryConversation(conversationId)
+            val promptContext = try {
+                withContext(ioDispatcher) {
+                    promptContextProvider.loadPromptContext(
+                        assistant = assistant,
+                        model = model,
+                        conversation = conversation,
+                        isTemporaryConversation = isTemporaryConversation,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                conversationStore.releaseReference(conversationId)
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load Live prompt context, falling back to basic prompt: ${t.message}")
+                LivePromptContext(isTemporaryConversation = isTemporaryConversation)
+            }
             val config = GeminiLiveConfig(
                 modelId = model.modelId,
-                systemInstruction = LiveContextBridge.buildSystemInstruction(assistant),
+                systemInstruction = LiveContextBridge.buildSystemInstruction(
+                    assistant = assistant,
+                    conversation = conversation,
+                    promptContext = promptContext,
+                ),
                 responseModalities = listOf("AUDIO"),
                 voiceName = settings.getEffectiveLiveVoiceName(assistant),
                 enableInputTranscription = true,
@@ -780,6 +1007,7 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveEvent.AudioChunk -> {
+                commitPendingUserTurnIfNeeded(active)
                 val gen = active.playbackGeneration.get()
                 active.playbackChannel.trySend(
                     PlaybackEnvelope(generation = gen, pcm24k = event.pcmData)
@@ -803,12 +1031,16 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveEvent.OutputTranscription -> {
+                commitPendingUserTurnIfNeeded(active, refreshSubtitles = false)
                 active.transcriptAggregator.onOutputTranscription(event.text, event.finished)
                 updateLiveSubtitles(active)
             }
 
             is GeminiLiveEvent.TextDelta -> {
                 if (!event.isThought) {
+                    if (event.text.isNotBlank()) {
+                        commitPendingUserTurnIfNeeded(active, refreshSubtitles = false)
+                    }
                     active.transcriptAggregator.onTextDeltaFallback(event.text)
                     updateLiveSubtitles(active)
                 }
@@ -952,6 +1184,17 @@ class LiveSessionCoordinator(
         }
         jobsToCancel.forEach { it.cancel() }
         runCatching { active.toolBridge?.onToolCallsCancelled(ids) }
+    }
+
+    private fun commitPendingUserTurnIfNeeded(
+        active: ActiveLiveSession,
+        refreshSubtitles: Boolean = true,
+    ) {
+        val pendingUserTurn = active.transcriptAggregator.finalizePendingUserTurn() ?: return
+        if (refreshSubtitles) {
+            updateLiveSubtitles(active)
+        }
+        enqueueTurnPersistence(active, listOf(pendingUserTurn))
     }
 
     private fun updateLiveSubtitles(active: ActiveLiveSession) {

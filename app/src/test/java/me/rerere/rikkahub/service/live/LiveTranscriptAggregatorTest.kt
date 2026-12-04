@@ -3,6 +3,7 @@ package me.rerere.rikkahub.service.live
 import me.rerere.ai.core.MessageRole
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,5 +100,46 @@ class LiveTranscriptAggregatorTest {
             listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Authoritative spoken transcript", interrupted = false)),
             spokenTurns,
         )
+    }
+
+    @Test
+    fun `finalizePendingUserTurn commits user turn immediately and prevents duplicates on turnComplete or interrupted`() {
+        val aggregator = LiveTranscriptAggregator()
+
+        // Blank or empty buffer returns null
+        assertNull(aggregator.finalizePendingUserTurn())
+        aggregator.onInputTranscription("   \n\t ")
+        assertNull(aggregator.finalizePendingUserTurn())
+
+        // Non-blank user buffer is finalized atomically and cleared
+        aggregator.onInputTranscription("Hey Gemini")
+        aggregator.onInputTranscription(", summarize this.")
+        val committedUser = aggregator.finalizePendingUserTurn()
+        assertEquals(
+            FinalizedLiveTurn(MessageRole.USER, "Hey Gemini, summarize this.", interrupted = false),
+            committedUser,
+        )
+        assertEquals("", aggregator.snapshot().liveUserTranscript)
+        assertNull(aggregator.finalizePendingUserTurn())
+
+        // Assistant response arrives and completes -> only assistant turn is emitted
+        aggregator.onOutputTranscription("Sure thing!")
+        val onComplete = aggregator.onTurnComplete()
+        assertEquals(
+            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Sure thing!", interrupted = false)),
+            onComplete,
+        )
+
+        // Same guarantee on barge-in (onInterrupted)
+        aggregator.onInputTranscription("Tell me more")
+        val committedUser2 = aggregator.finalizePendingUserTurn()
+        assertEquals(FinalizedLiveTurn(MessageRole.USER, "Tell me more", interrupted = false), committedUser2)
+        aggregator.onOutputTranscription("Here is part one")
+        val onBargeIn = aggregator.onInterrupted()
+        assertEquals(
+            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Here is part one", interrupted = true)),
+            onBargeIn,
+        )
+        assertTrue(aggregator.flushAll().isEmpty())
     }
 }

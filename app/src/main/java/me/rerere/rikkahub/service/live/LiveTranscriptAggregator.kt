@@ -65,6 +65,29 @@ class LiveTranscriptAggregator {
     }
 
     /**
+     * Finalizes and clears any uncommitted non-blank user utterance so it can be persisted into
+     * the conversation immediately as soon as the model begins replying (e.g. on first `AudioChunk`
+     * or `OutputTranscription`).
+     *
+     * Clears `userBuffer` atomically so subsequent [onTurnComplete], [onInterrupted], or [flushAll]
+     * calls never emit a duplicate user turn.
+     */
+    fun finalizePendingUserTurn(): FinalizedLiveTurn? = synchronized(lock) {
+        if (userBuffer.isEmpty()) return@synchronized null
+        val userText = userBuffer.toString().trim()
+        userBuffer.setLength(0)
+        if (userText.isEmpty()) {
+            null
+        } else {
+            FinalizedLiveTurn(
+                role = MessageRole.USER,
+                text = userText,
+                interrupted = false,
+            )
+        }
+    }
+
+    /**
      * Finalizes the current turn on `GeminiLiveEvent.TurnComplete` (user first, then assistant).
      */
     fun onTurnComplete(): List<FinalizedLiveTurn> = synchronized(lock) {

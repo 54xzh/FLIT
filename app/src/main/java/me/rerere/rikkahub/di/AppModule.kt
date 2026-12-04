@@ -261,6 +261,9 @@ val appModule = module {
             settingsStore = get(),
             chatService = get(),
             conversationRepo = get(),
+            projectRepository = get(),
+            memorySummaryRepository = get(),
+            templateTransformer = get(),
         )
     }
 }
