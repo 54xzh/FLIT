@@ -29,6 +29,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.entity.SandboxRootfsStatus
 import me.rerere.rikkahub.data.db.entity.WorkspaceType
 import me.rerere.rikkahub.data.db.entity.toolDefaultNeedsApproval
+import me.rerere.rikkahub.data.repository.SandboxMountHealthSummary
 import me.rerere.rikkahub.data.repository.Workspace
 import me.rerere.rikkahub.ui.pages.setting.components.SettingGroupInputItem
 import me.rerere.rikkahub.ui.pages.setting.components.SettingGroupItem
@@ -42,8 +43,10 @@ fun WorkspaceBasicPage(
     toolApprovals: Map<String, Boolean>,
     toolNames: List<String>,
     friendlyRootPath: String?,
+    mountHealth: SandboxMountHealthSummary,
     installProgress: SandboxRootfsInstallProgress?,
     installingRootfs: Boolean,
+    onRepairMounts: () -> Unit,
     onRequestInstallRootfs: () -> Unit,
     onSetToolApproval: (String, Boolean) -> Unit,
     onSetAll: (Boolean) -> Unit,
@@ -55,6 +58,15 @@ fun WorkspaceBasicPage(
         contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (ws.type == WorkspaceType.SANDBOX && mountHealth.hasIssues) {
+            item(key = "mount_reauth_warning") {
+                SandboxMountReauthWarningCard(
+                    summary = mountHealth,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    onClick = onRepairMounts,
+                )
+            }
+        }
         item {
             SettingsGroup(title = stringResource(R.string.workspace_page_root_label)) {
                 SettingGroupItem(

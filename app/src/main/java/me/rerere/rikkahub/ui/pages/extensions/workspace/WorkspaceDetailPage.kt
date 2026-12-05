@@ -73,6 +73,7 @@ fun WorkspaceDetailPage(
     val toolApprovals by vm.toolApprovals.collectAsStateWithLifecycle()
     val friendlyRootPath by vm.friendlyRootPath.collectAsStateWithLifecycle()
     val filesState by vm.filesState.collectAsStateWithLifecycle()
+    val mountHealth by vm.mountHealth.collectAsStateWithLifecycle()
     val installState by vm.installState.collectAsStateWithLifecycle()
     val transferState by vm.transferState.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
@@ -88,8 +89,16 @@ fun WorkspaceDetailPage(
     var exportFileTarget by remember { mutableStateOf<WorkspaceFileEntry?>(null) }
     var showInstallDialog by remember { mutableStateOf(false) }
     var showMountPermissionDialog by remember { mutableStateOf(false) }
+    var mountPermissionForRepair by remember { mutableStateOf(false) }
+    var showReauthMountsDialog by remember { mutableStateOf(false) }
+    var pendingReauthMountId by remember { mutableStateOf<String?>(null) }
     var mountDraft by remember { mutableStateOf<SandboxMountDraft?>(null) }
     var mountSubmitting by remember { mutableStateOf(false) }
+
+    ObserveOnResume {
+        vm.refreshMountHealth()
+        if (pagerState.currentPage == 1) vm.refreshFiles()
+    }
 
     // 工作区文件查看器：文本类与 .skill 文件在应用内打开，其他类型回退到原逻辑。
     val fileViewerState = remember { WorkspaceFileViewerState() }
@@ -109,11 +118,44 @@ fun WorkspaceDetailPage(
         }
     }
 
+    val reauthFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        val mountId = pendingReauthMountId
+        pendingReauthMountId = null
+        if (uri == null || mountId == null) return@rememberLauncherForActivityResult
+        vm.reauthorizeMount(mountId, uri.toString()) { result ->
+            result.onSuccess {
+                haptics.perform(HapticPattern.Success)
+                toaster.show(context.getString(R.string.workspace_mount_reauth_success))
+            }.onFailure { error ->
+                haptics.perform(HapticPattern.Error)
+                toaster.show(context.getString(R.string.workspace_mount_reauth_failed, error.message.orEmpty()))
+            }
+        }
+    }
+
     val allFilesPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) {
+        val isRepair = mountPermissionForRepair
+        mountPermissionForRepair = false
         if (vm.hasAllFilesAccess()) {
-            mountFolderPicker.launch(null)
+            vm.refreshMountHealth()
+            vm.refreshFiles()
+            if (isRepair) {
+                scope.launch {
+                    val refreshed = vm.checkMountHealthNow()
+                    if (refreshed.hasIssues) {
+                        showReauthMountsDialog = true
+                    } else {
+                        haptics.perform(HapticPattern.Success)
+                        toaster.show(context.getString(R.string.workspace_mount_reauth_success))
+                    }
+                }
+            } else {
+                mountFolderPicker.launch(null)
+            }
         } else {
             toaster.show(context.getString(R.string.workspace_mount_permission_not_granted))
         }
@@ -124,7 +166,27 @@ fun WorkspaceDetailPage(
         if (vm.hasAllFilesAccess()) {
             mountFolderPicker.launch(null)
         } else {
+            mountPermissionForRepair = false
             showMountPermissionDialog = true
+        }
+    }
+
+    val launchSingleMountReauth: (mountId: String, initialTreeUri: String?) -> Unit = { mountId, initialTreeUri ->
+        if (!vm.hasAllFilesAccess()) {
+            mountPermissionForRepair = true
+            showMountPermissionDialog = true
+        } else {
+            pendingReauthMountId = mountId
+            reauthFolderPicker.launch(initialTreeUri?.let { runCatching { Uri.parse(it) }.getOrNull() })
+        }
+    }
+
+    val repairMounts: () -> Unit = {
+        if (!vm.hasAllFilesAccess()) {
+            mountPermissionForRepair = true
+            showMountPermissionDialog = true
+        } else {
+            showReauthMountsDialog = true
         }
     }
 
@@ -332,8 +394,10 @@ fun WorkspaceDetailPage(
                         toolApprovals = toolApprovals,
                         toolNames = vm.toolNames(),
                         friendlyRootPath = friendlyRootPath,
+                        mountHealth = mountHealth,
                         installProgress = installState.progress,
                         installingRootfs = installState.installing,
+                        onRepairMounts = repairMounts,
                         onRequestInstallRootfs = {
                             haptics.perform(HapticPattern.Pop)
                             showInstallDialog = true
@@ -353,12 +417,23 @@ fun WorkspaceDetailPage(
                 ) {
                     WorkspaceFilesPage(
                         state = filesState,
+                        mountHealth = mountHealth,
                         showAreaSelector = ws?.type == WorkspaceType.SANDBOX,
                         onSelectArea = vm::selectArea,
                         onGoUp = vm::goUp,
                         onOpen = vm::open,
                         onDelete = { deleteFileTarget = it },
                         onUnmount = vm::unmount,
+                        onRepairMounts = repairMounts,
+                        onReauthorizeMount = { entry ->
+                            val mountId = entry.mountId
+                            val status = mountHealth.invalidMounts.firstOrNull { it.mount.id == mountId }
+                            if (mountId != null) {
+                                launchSingleMountReauth(mountId, status?.mount?.treeUri)
+                            } else {
+                                repairMounts()
+                            }
+                        },
                         onOpenFile = openFile,
                         onExport = { entry -> exportFileTarget = entry; exportFilePicker.launch(entry.name) },
                     )
@@ -426,7 +501,10 @@ fun WorkspaceDetailPage(
 
     if (showMountPermissionDialog) {
         AlertDialog(
-            onDismissRequest = { showMountPermissionDialog = false },
+            onDismissRequest = {
+                showMountPermissionDialog = false
+                mountPermissionForRepair = false
+            },
             title = { Text(stringResource(R.string.workspace_mount_permission_title)) },
             text = { Text(stringResource(R.string.workspace_mount_permission_message)) },
             confirmButton = {
@@ -442,11 +520,33 @@ fun WorkspaceDetailPage(
                 ) { Text(stringResource(R.string.workspace_mount_go_authorize)) }
             },
             dismissButton = {
-                TextButton(onClick = { showMountPermissionDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showMountPermissionDialog = false
+                        mountPermissionForRepair = false
+                    },
+                ) {
                     Text(stringResource(R.string.cancel))
                 }
             },
         )
+    }
+
+    if (showReauthMountsDialog) {
+        if (!mountHealth.hasIssues) {
+            showReauthMountsDialog = false
+        } else {
+            SandboxMountReauthDialog(
+                invalidMounts = mountHealth.invalidMounts,
+                onDismiss = { showReauthMountsDialog = false },
+                onReauthorize = { status ->
+                    launchSingleMountReauth(status.mount.id, status.mount.treeUri)
+                },
+                onUnmount = { status ->
+                    vm.unmountById(status.mount.id)
+                },
+            )
+        }
     }
 
     mountDraft?.let { draft ->

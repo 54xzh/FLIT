@@ -72,14 +72,23 @@ interface WorkspaceDao {
     @Query("SELECT * FROM workspace_sandbox_mounts WHERE workspace_id = :workspaceId ORDER BY target_path")
     suspend fun getSandboxMounts(workspaceId: String): List<SandboxWorkspaceMountEntity>
 
+    @Query("SELECT * FROM workspace_sandbox_mounts WHERE workspace_id = :workspaceId ORDER BY target_path")
+    fun observeSandboxMounts(workspaceId: String): Flow<List<SandboxWorkspaceMountEntity>>
+
     @Query("SELECT * FROM workspace_sandbox_mounts")
     suspend fun getAllSandboxMounts(): List<SandboxWorkspaceMountEntity>
+
+    @Query("SELECT * FROM workspace_sandbox_mounts ORDER BY workspace_id, target_path")
+    fun observeAllSandboxMounts(): Flow<List<SandboxWorkspaceMountEntity>>
 
     @Query("SELECT * FROM workspace_sandbox_mounts WHERE id = :id LIMIT 1")
     suspend fun getSandboxMount(id: String): SandboxWorkspaceMountEntity?
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertSandboxMount(mount: SandboxWorkspaceMountEntity)
+
+    @Query("UPDATE workspace_sandbox_mounts SET tree_uri = :treeUri, source_path = :sourcePath WHERE id = :id")
+    suspend fun updateSandboxMountSource(id: String, treeUri: String, sourcePath: String): Int
 
     @Query("DELETE FROM workspace_sandbox_mounts WHERE id = :id")
     suspend fun deleteSandboxMount(id: String): Int

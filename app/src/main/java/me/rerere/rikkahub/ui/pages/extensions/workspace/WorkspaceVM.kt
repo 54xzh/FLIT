@@ -4,10 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.data.repository.SandboxMountHealthSummary
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.repository.Workspace
 
@@ -23,6 +27,21 @@ class WorkspaceVM(
             started = SharingStarted.WhileSubscribed(5000),
             initialValue = emptyList(),
         )
+
+    private val mountRefreshTick = MutableStateFlow(0)
+
+    val mountHealth: StateFlow<SandboxMountHealthSummary> =
+        combine(repository.observeAllSandboxMounts(), mountRefreshTick) { _, _ ->
+            repository.getAllSandboxMountHealth()
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = SandboxMountHealthSummary(),
+        )
+
+    fun refreshMountHealth() {
+        mountRefreshTick.update { it + 1 }
+    }
 
     fun createLightweight(name: String, treeUri: String, onResult: (Result<Workspace>) -> Unit) {
         viewModelScope.launch {

@@ -132,6 +132,34 @@ internal fun uniqueSandboxMountName(sourceName: String, existingNames: Collectio
     error("Cannot create a unique folder name")
 }
 
+enum class SandboxMountIssueReason {
+    MISSING_ALL_FILES_ACCESS,
+    MISSING_FOLDER_PERMISSION,
+    SOURCE_UNAVAILABLE,
+}
+
+data class SandboxMountStatus(
+    val mount: SandboxWorkspaceMountEntity,
+    val workspaceName: String = "",
+    val issue: SandboxMountIssueReason?,
+) {
+    val isAvailable: Boolean get() = issue == null
+}
+
+data class SandboxMountHealthSummary(
+    val workspaceIds: Set<String> = emptySet(),
+    val totalMounts: Int = 0,
+    val invalidMounts: List<SandboxMountStatus> = emptyList(),
+    val missingAllFilesAccess: Boolean = false,
+) {
+    val hasIssues: Boolean get() = invalidMounts.isNotEmpty()
+}
+
+internal data class ResolvedSandboxBindMounts(
+    val bindMounts: List<SandboxBindMount>,
+    val skippedMounts: List<SandboxMountStatus>,
+)
+
 data class SandboxMountDraft(
     val source: SandboxMountSource,
     val parentPath: String = "/workspace",
@@ -600,6 +628,67 @@ class WorkspaceRepository(
 
     fun hasAllFilesAccess(): Boolean = mountPathResolver.hasAllFilesAccess()
 
+    fun observeSandboxMounts(workspaceId: String): Flow<List<SandboxWorkspaceMountEntity>> =
+        dao.observeSandboxMounts(workspaceId)
+
+    fun observeAllSandboxMounts(): Flow<List<SandboxWorkspaceMountEntity>> =
+        dao.observeAllSandboxMounts()
+
+    suspend fun getSandboxMountHealth(workspaceId: String): SandboxMountHealthSummary =
+        withContext(Dispatchers.IO) {
+            val mounts = dao.getSandboxMounts(workspaceId)
+            if (mounts.isEmpty()) return@withContext SandboxMountHealthSummary()
+            val workspaceName = dao.getById(workspaceId)?.name.orEmpty()
+            buildMountHealthSummary(mounts) { workspaceName }
+        }
+
+    suspend fun getAllSandboxMountHealth(): SandboxMountHealthSummary =
+        withContext(Dispatchers.IO) {
+            val mounts = dao.getAllSandboxMounts()
+            if (mounts.isEmpty()) return@withContext SandboxMountHealthSummary()
+            val namesById = dao.getAll().associate { it.id to it.name }
+            buildMountHealthSummary(mounts) { mount -> namesById[mount.workspaceId].orEmpty() }
+        }
+
+    suspend fun reauthorizeSandboxMount(
+        workspaceId: String,
+        mountId: String,
+        treeUri: String,
+    ): SandboxWorkspaceMountEntity = sandboxLock(workspaceId).withLock {
+        withContext(Dispatchers.IO) {
+            requireSandbox(workspaceId)
+            val existing = dao.getSandboxMount(mountId) ?: error("Mounted folder not found")
+            require(existing.workspaceId == workspaceId) { "Mounted folder belongs to another workspace" }
+            registerMountPermission(treeUri)
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    Uri.parse(treeUri),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+                require(mountPathResolver.hasPersistedReadWritePermission(treeUri)) { "Folder permission was not saved" }
+                val source = mountPathResolver.resolve(Uri.parse(treeUri))
+                val canonicalSource = File(source.sourcePath).canonicalFile
+                val otherMounts = dao.getSandboxMounts(workspaceId).filter { it.id != mountId }
+                require(otherMounts.none { File(it.sourcePath).canonicalFile == canonicalSource }) {
+                    "This folder is already mounted"
+                }
+                dao.updateSandboxMountSource(mountId, source.treeUri, canonicalSource.absolutePath)
+                if (existing.treeUri != source.treeUri) {
+                    releaseTreePermissionIfUnused(existing.treeUri)
+                }
+                existing.copy(
+                    treeUri = source.treeUri,
+                    sourcePath = canonicalSource.absolutePath,
+                )
+            } catch (error: Throwable) {
+                if (treeUri != existing.treeUri) {
+                    releaseTreePermissionIfUnused(treeUri)
+                }
+                throw error
+            }
+        }
+    }
+
     suspend fun prepareSandboxMount(id: String, treeUri: String): SandboxMountDraft = withContext(Dispatchers.IO) {
         requireSandbox(id)
         registerMountPermission(treeUri)
@@ -671,15 +760,17 @@ class WorkspaceRepository(
         mounts.filter { mountParentRelative(it) == normalizedPath }.forEach { mount ->
             val targetRelative = sandboxMountRelativePath(mount.targetPath)
             localEntries.removeAll { it.path == targetRelative }
+            val issue = inspectSandboxMount(mount)
             val source = File(mount.sourcePath)
             localEntries += WorkspaceFileEntry(
                 path = targetRelative,
                 name = mount.targetPath.substringAfterLast('/'),
                 isDirectory = true,
                 sizeBytes = 0,
-                updatedAt = source.lastModified(),
+                updatedAt = if (issue == null) source.lastModified() else 0L,
                 mountId = mount.id,
                 isMountRoot = true,
+                mountIssue = issue,
             )
         }
         localEntries.sortedWith(compareBy<WorkspaceFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
@@ -877,16 +968,26 @@ class WorkspaceRepository(
     ): SandboxCommandResult = sandboxLock(id).withLock {
         val workspace = requireSandbox(id)
         check(workspace.sandboxStatus == SandboxRootfsStatus.READY) { "Rootfs is not ready" }
-        val bindMounts = loadSandboxBindMounts(id, conversationId)
-        runInterruptible(Dispatchers.IO) {
-            sandboxManager.executeCommand(id, command, cwd, timeoutMillis, stdin, bindMounts)
+        val resolved = resolveSandboxBindMounts(id, conversationId)
+        val skippedLabels = resolved.skippedMounts.map(::formatSkippedMountLabel)
+        val touchedSkipped = findTouchedSkippedMount(cwd, command, resolved.skippedMounts)
+        if (touchedSkipped != null) {
+            return@withLock SandboxCommandResult(
+                exitCode = 1,
+                stdout = "",
+                stderr = formatSkippedMountError(touchedSkipped),
+                skippedMounts = skippedLabels,
+            )
         }
+        runInterruptible(Dispatchers.IO) {
+            sandboxManager.executeCommand(id, command, cwd, timeoutMillis, stdin, resolved.bindMounts)
+        }.copy(skippedMounts = skippedLabels)
     }
 
     suspend fun getSandboxBindMounts(id: String, conversationId: String? = null): List<SandboxBindMount> =
         withContext(Dispatchers.IO) {
             requireSandbox(id)
-            loadSandboxBindMounts(id, conversationId)
+            resolveSandboxBindMounts(id, conversationId).bindMounts
         }
 
     /**
@@ -1512,24 +1613,84 @@ class WorkspaceRepository(
             .toSet()
     }
 
+    private fun inspectSandboxMount(
+        mount: SandboxWorkspaceMountEntity,
+        allFilesGranted: Boolean = hasAllFilesAccess(),
+    ): SandboxMountIssueReason? {
+        if (!allFilesGranted) return SandboxMountIssueReason.MISSING_ALL_FILES_ACCESS
+        if (!mountPathResolver.hasPersistedReadWritePermission(mount.treeUri)) {
+            return SandboxMountIssueReason.MISSING_FOLDER_PERMISSION
+        }
+        val valid = runCatching {
+            val resolved = mountPathResolver.resolve(Uri.parse(mount.treeUri))
+            val stored = File(mount.sourcePath).canonicalFile
+            val selected = File(resolved.sourcePath).canonicalFile
+            stored == selected && stored.isDirectory && stored.canRead() && stored.canWrite()
+        }.getOrDefault(false)
+        return if (valid) null else SandboxMountIssueReason.SOURCE_UNAVAILABLE
+    }
+
+    private fun buildMountHealthSummary(
+        mounts: List<SandboxWorkspaceMountEntity>,
+        workspaceNameProvider: (SandboxWorkspaceMountEntity) -> String,
+    ): SandboxMountHealthSummary {
+        val allFilesGranted = hasAllFilesAccess()
+        val invalid = mounts.mapNotNull { mount ->
+            val issue = inspectSandboxMount(mount, allFilesGranted) ?: return@mapNotNull null
+            SandboxMountStatus(
+                mount = mount,
+                workspaceName = workspaceNameProvider(mount),
+                issue = issue,
+            )
+        }
+        return SandboxMountHealthSummary(
+            workspaceIds = invalid.map { it.mount.workspaceId }.toSet(),
+            totalMounts = mounts.size,
+            invalidMounts = invalid,
+            missingAllFilesAccess = !allFilesGranted && mounts.isNotEmpty(),
+        )
+    }
+
     private fun mountSourceFile(mount: SandboxWorkspaceMountEntity): File {
-        check(hasAllFilesAccess()) { "All files access is required for mounted folders" }
-        check(mountPathResolver.hasPersistedReadWritePermission(mount.treeUri)) { "Mounted folder permission is unavailable" }
+        check(hasAllFilesAccess()) {
+            "Mounted folder ${mount.targetPath} requires All files access permission; please re-authorize it in Workspace settings"
+        }
+        check(mountPathResolver.hasPersistedReadWritePermission(mount.treeUri)) {
+            "Mounted folder ${mount.targetPath} permission is unavailable; please re-authorize it in Workspace settings"
+        }
         val resolved = mountPathResolver.resolve(Uri.parse(mount.treeUri))
         val stored = File(mount.sourcePath).canonicalFile
         val selected = File(resolved.sourcePath).canonicalFile
-        check(stored == selected) { "Mounted folder path no longer matches its permission" }
+        check(stored == selected) { "Mounted folder path no longer matches its permission: ${mount.targetPath}" }
         check(stored.isDirectory) { "Mounted folder is unavailable: ${mount.targetPath}" }
         return stored
     }
 
-    private suspend fun loadSandboxBindMounts(id: String, conversationId: String? = null): List<SandboxBindMount> {
+    private suspend fun resolveSandboxBindMounts(id: String, conversationId: String? = null): ResolvedSandboxBindMounts {
         val mounts = dao.getSandboxMounts(id)
-        if (mounts.isNotEmpty()) check(hasAllFilesAccess()) { "All files access is required for mounted folders" }
-        return mounts.map { mount ->
-            sandboxManager.ensureFilesDirectory(id, mountParentRelative(mount))
-            SandboxBindMount(mountSourceFile(mount), mount.targetPath)
-        } + chatSessionBindMounts(context, conversationId)
+        val allFilesGranted = hasAllFilesAccess()
+        val activeBindMounts = mutableListOf<SandboxBindMount>()
+        val skippedMounts = mutableListOf<SandboxMountStatus>()
+        mounts.forEach { mount ->
+            val issue = inspectSandboxMount(mount, allFilesGranted)
+            if (issue != null) {
+                Log.w(TAG, "resolveSandboxBindMounts: skipping unavailable mount ${mount.targetPath} ($issue)")
+                skippedMounts += SandboxMountStatus(mount = mount, issue = issue)
+            } else {
+                val source = runCatching { mountSourceFile(mount) }.getOrNull()
+                if (source == null) {
+                    Log.w(TAG, "resolveSandboxBindMounts: skipping mount ${mount.targetPath} after resolve failure")
+                    skippedMounts += SandboxMountStatus(mount = mount, issue = SandboxMountIssueReason.SOURCE_UNAVAILABLE)
+                } else {
+                    sandboxManager.ensureFilesDirectory(id, mountParentRelative(mount))
+                    activeBindMounts += SandboxBindMount(source, mount.targetPath)
+                }
+            }
+        }
+        return ResolvedSandboxBindMounts(
+            bindMounts = activeBindMounts + chatSessionBindMounts(context, conversationId),
+            skippedMounts = skippedMounts,
+        )
     }
 
     private suspend fun updateSandboxStatus(id: String, status: SandboxRootfsStatus, sourceUrl: String?, version: String?, installedAt: Long?) {
@@ -1678,4 +1839,190 @@ private fun joinRelative(parent: String, child: String): String = when {
     parent.isBlank() -> child.trim('/')
     child.isBlank() -> parent.trim('/')
     else -> "${parent.trimEnd('/')}/${child.trimStart('/')}"
+}
+
+internal fun formatSkippedMountLabel(status: SandboxMountStatus): String = when (status.issue) {
+    SandboxMountIssueReason.MISSING_ALL_FILES_ACCESS ->
+        "${status.mount.targetPath} (missing All files access)"
+    SandboxMountIssueReason.MISSING_FOLDER_PERMISSION ->
+        "${status.mount.targetPath} (folder permission needs re-authorization)"
+    SandboxMountIssueReason.SOURCE_UNAVAILABLE, null ->
+        "${status.mount.targetPath} (folder unavailable)"
+}
+
+internal fun formatSkippedMountError(status: SandboxMountStatus): String = when (status.issue) {
+    SandboxMountIssueReason.MISSING_ALL_FILES_ACCESS ->
+        "Mounted folder ${status.mount.targetPath} requires All files access permission. Please re-authorize it in Workspace settings before accessing this folder."
+    SandboxMountIssueReason.MISSING_FOLDER_PERMISSION ->
+        "Mounted folder ${status.mount.targetPath} lost its folder access permission (for example after reinstalling or restoring a backup). Please re-authorize it in Workspace settings before accessing this folder."
+    SandboxMountIssueReason.SOURCE_UNAVAILABLE, null ->
+        "Mounted folder ${status.mount.targetPath} is currently unavailable on the phone. Please re-authorize or unmount it in Workspace settings."
+}
+
+private data class ShellCommandToken(
+    val value: String,
+    val isCommandPosition: Boolean,
+)
+
+/**
+ * 检查命令行是否直接访问了被跳过的失效挂载目录：
+ * - 工作目录位于失效挂载内时直接拦截；
+ * - 命令参数或路径（绝对路径、相对路径、重定向目标、选项赋值等）解析后落在失效挂载内时拦截；
+ * - 不碰失效挂载的普通命令（例如操作 /workspace 其他文件或 /upload）放行。
+ */
+internal fun findTouchedSkippedMount(
+    cwdRelative: String,
+    command: String,
+    skippedMounts: List<SandboxMountStatus>,
+): SandboxMountStatus? {
+    if (skippedMounts.isEmpty()) return null
+    val statusByMountId = skippedMounts.associateBy { it.mount.id }
+    val skippedEntities = skippedMounts.map { it.mount }
+    val normalizedCwd = cwdRelative.replace('\\', '/').trim().trim('/')
+    if (normalizedCwd.isNotEmpty()) {
+        resolveSandboxMount(skippedEntities, normalizedCwd)?.let { matched ->
+            return statusByMountId[matched.mount.id]
+        }
+    }
+    val cwdAbsolute = if (normalizedCwd.isEmpty()) "/workspace" else "/workspace/$normalizedCwd"
+    for (token in tokenizeShellCommand(command)) {
+        for (candidate in extractPathCandidates(token)) {
+            val resolvedRelative = resolveCandidateWorkspaceRelativePath(candidate, cwdAbsolute) ?: continue
+            if (resolvedRelative.isEmpty()) continue
+            resolveSandboxMount(skippedEntities, resolvedRelative)?.let { matched ->
+                return statusByMountId[matched.mount.id]
+            }
+        }
+    }
+    return null
+}
+
+private fun tokenizeShellCommand(command: String): List<ShellCommandToken> {
+    val tokens = mutableListOf<ShellCommandToken>()
+    val current = StringBuilder()
+    var inSingleQuote = false
+    var inDoubleQuote = false
+    var escaped = false
+    var hasTokenContent = false
+    var expectCommand = true
+
+    fun flushToken() {
+        if (!hasTokenContent) return
+        val value = current.toString()
+        val isEnvAssignment = expectCommand && isShellEnvAssignment(value)
+        tokens += ShellCommandToken(value = value, isCommandPosition = expectCommand && !isEnvAssignment)
+        if (!isEnvAssignment) {
+            expectCommand = false
+        }
+        current.setLength(0)
+        hasTokenContent = false
+    }
+
+    var index = 0
+    while (index < command.length) {
+        val ch = command[index]
+        if (escaped) {
+            current.append(ch)
+            hasTokenContent = true
+            escaped = false
+            index++
+            continue
+        }
+        if (inSingleQuote) {
+            if (ch == '\'') {
+                inSingleQuote = false
+            } else {
+                current.append(ch)
+            }
+            index++
+            continue
+        }
+        if (inDoubleQuote) {
+            when (ch) {
+                '"' -> inDoubleQuote = false
+                '\\' -> escaped = true
+                else -> current.append(ch)
+            }
+            index++
+            continue
+        }
+        when (ch) {
+            '\\' -> {
+                escaped = true
+                hasTokenContent = true
+            }
+            '\'' -> {
+                inSingleQuote = true
+                hasTokenContent = true
+            }
+            '"' -> {
+                inDoubleQuote = true
+                hasTokenContent = true
+            }
+            '#' -> {
+                if (!hasTokenContent) {
+                    while (index < command.length && command[index] != '\n') index++
+                    continue
+                } else {
+                    current.append(ch)
+                }
+            }
+            ' ', '\t' -> flushToken()
+            '\n', '\r', ';', '|', '&', '(', ')', '{', '}' -> {
+                flushToken()
+                expectCommand = true
+            }
+            '<', '>' -> {
+                flushToken()
+            }
+            else -> {
+                current.append(ch)
+                hasTokenContent = true
+            }
+        }
+        index++
+    }
+    flushToken()
+    return tokens
+}
+
+private fun isShellEnvAssignment(token: String): Boolean {
+    val eq = token.indexOf('=')
+    if (eq <= 0) return false
+    val name = token.substring(0, eq)
+    return name.first().let { it == '_' || it.isLetter() } &&
+        name.all { it == '_' || it.isLetterOrDigit() }
+}
+
+private fun extractPathCandidates(token: ShellCommandToken): List<String> {
+    val raw = token.value.trim()
+    if (raw.isEmpty()) return emptyList()
+    val eqIndex = raw.indexOf('=')
+    if (eqIndex in 1 until raw.lastIndex) {
+        val rhs = raw.substring(eqIndex + 1).trim()
+        return if (rhs.isNotEmpty() && !rhs.startsWith('-')) listOf(rhs) else emptyList()
+    }
+    if (raw.startsWith('-')) return emptyList()
+    if (token.isCommandPosition && '/' !in raw) return emptyList()
+    return listOf(raw)
+}
+
+private fun resolveCandidateWorkspaceRelativePath(candidate: String, cwdAbsolute: String): String? {
+    val normalizedRaw = candidate.replace('\\', '/').trim()
+    if (normalizedRaw.isEmpty() || '\u0000' in normalizedRaw) return null
+    val combined = if (normalizedRaw.startsWith('/')) {
+        normalizedRaw
+    } else {
+        "$cwdAbsolute/$normalizedRaw"
+    }
+    val segments = mutableListOf<String>()
+    for (part in combined.split('/')) {
+        when (part) {
+            "", "." -> Unit
+            ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
+            else -> segments.add(part)
+        }
+    }
+    if (segments.isEmpty() || segments.first() != "workspace") return null
+    return segments.drop(1).joinToString("/")
 }

@@ -49,6 +49,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,12 +65,16 @@ import androidx.navigation.NavHostController
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.isNotConfigured
+import me.rerere.rikkahub.data.repository.SandboxMountHealthSummary
 import me.rerere.rikkahub.data.repository.StorageManagerRepository
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.nav.OneUITopAppBar
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.HapticPattern
 import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
+import me.rerere.rikkahub.ui.pages.extensions.workspace.ObserveOnResume
+import me.rerere.rikkahub.ui.pages.extensions.workspace.SandboxMountReauthWarningCard
 import me.rerere.rikkahub.ui.pages.setting.components.SettingGroupItem
 import me.rerere.rikkahub.ui.pages.setting.components.SettingsGroup
 import org.koin.androidx.compose.koinViewModel
@@ -83,6 +88,22 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val lazyListState = rememberLazyListState()
     val mainSettingItemPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp)
     val storageRepo: StorageManagerRepository = koinInject()
+    val workspaceRepo: WorkspaceRepository = koinInject()
+    val allMounts by remember(workspaceRepo) { workspaceRepo.observeAllSandboxMounts() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    var mountResumeTick by remember { mutableIntStateOf(0) }
+    var mountHealth by remember { mutableStateOf(SandboxMountHealthSummary()) }
+
+    ObserveOnResume { mountResumeTick++ }
+
+    LaunchedEffect(allMounts, mountResumeTick) {
+        mountHealth = if (allMounts.isEmpty()) {
+            SandboxMountHealthSummary()
+        } else {
+            runCatching { workspaceRepo.getAllSandboxMountHealth() }
+                .getOrDefault(SandboxMountHealthSummary())
+        }
+    }
 
     LaunchedEffect(Unit) {
         // Best-effort warm-up for StorageManagerPage (heavy IO/DB scan).
@@ -111,6 +132,23 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
             if (settings.isNotConfigured()) {
                 item {
                     ProviderConfigWarningCard(navController)
+                }
+            }
+
+            if (mountHealth.hasIssues) {
+                item {
+                    SandboxMountReauthWarningCard(
+                        summary = mountHealth,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        onClick = {
+                            val targetWorkspaceId = mountHealth.workspaceIds.singleOrNull()
+                            if (targetWorkspaceId != null) {
+                                navController.navigate(Screen.WorkspaceDetail(targetWorkspaceId))
+                            } else {
+                                navController.navigate(Screen.Workspaces)
+                            }
+                        },
+                    )
                 }
             }
 

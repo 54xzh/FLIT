@@ -47,6 +47,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.repository.SandboxMountHealthSummary
 import me.rerere.rikkahub.data.repository.WorkspaceFileEntry
 import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceDetailVM.FilesState
 import me.rerere.rikkahub.ui.hooks.HapticPattern
@@ -62,12 +63,15 @@ import me.rerere.rikkahub.workspace.SandboxStorageArea
 @Composable
 fun WorkspaceFilesPage(
     state: FilesState,
+    mountHealth: SandboxMountHealthSummary,
     showAreaSelector: Boolean,
     onSelectArea: (SandboxStorageArea) -> Unit,
     onGoUp: () -> Unit,
     onOpen: (WorkspaceFileEntry) -> Unit,
     onDelete: (WorkspaceFileEntry) -> Unit,
     onUnmount: (WorkspaceFileEntry) -> Unit,
+    onRepairMounts: () -> Unit,
+    onReauthorizeMount: (WorkspaceFileEntry) -> Unit,
     onOpenFile: (WorkspaceFileEntry) -> Unit,
     onExport: (WorkspaceFileEntry) -> Unit,
 ) {
@@ -89,6 +93,15 @@ fun WorkspaceFilesPage(
                 )
             }
         }
+        if (showAreaSelector && state.area == SandboxStorageArea.FILES && mountHealth.hasIssues) {
+            item(key = "mount_reauth_warning") {
+                SandboxMountReauthWarningCard(
+                    summary = mountHealth,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    onClick = onRepairMounts,
+                )
+            }
+        }
         item { WorkspacePathBar(path = state.path, canGoUp = state.path.isNotBlank(), onGoUp = onGoUp) }
 
         if (state.error != null) {
@@ -103,11 +116,22 @@ fun WorkspaceFilesPage(
             WorkspaceFileCard(
                 entry = entry,
                 context = context,
-                onOpen = { onOpen(entry) },
+                onOpen = {
+                    if (entry.isMountRoot && entry.mountIssue != null) {
+                        haptics.perform(HapticPattern.Pop)
+                        onReauthorizeMount(entry)
+                    } else {
+                        onOpen(entry)
+                    }
+                },
                 onDelete = { onDelete(entry) },
                 onUnmount = {
                     haptics.perform(HapticPattern.Pop)
                     onUnmount(entry)
+                },
+                onReauthorizeMount = {
+                    haptics.perform(HapticPattern.Pop)
+                    onReauthorizeMount(entry)
                 },
                 onOpenFile = { onOpenFile(entry) },
                 onExport = { onExport(entry) },
@@ -173,11 +197,13 @@ private fun WorkspaceFileCard(
     onOpen: () -> Unit,
     onDelete: () -> Unit,
     onUnmount: () -> Unit,
+    onReauthorizeMount: () -> Unit,
     onOpenFile: () -> Unit,
     onExport: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    // 文件点击直接打开，文件夹点击进入子目录
+    val hasMountIssue = entry.isMountRoot && entry.mountIssue != null
+    // 文件点击直接打开，文件夹点击进入子目录（失效挂载点击走重新授权）
     val onClick: () -> Unit = if (entry.isDirectory) onOpen else onOpenFile
     Card(
         shape = AppShapes.CardMedium,
@@ -198,14 +224,18 @@ private fun WorkspaceFileCard(
                 Icon(
                     imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
                     contentDescription = null,
-                    tint = if (entry.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = when {
+                        hasMountIssue -> MaterialTheme.colorScheme.error
+                        entry.isDirectory -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     modifier = Modifier.size(24.dp),
                 )
                 if (entry.isMountRoot) {
                     Icon(
                         imageVector = Icons.Rounded.Link,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
+                        tint = if (hasMountIssue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier
                             .size(14.dp)
                             .align(Alignment.BottomEnd),
@@ -221,18 +251,20 @@ private fun WorkspaceFileCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val subtitle = if (entry.isDirectory) {
-                    entry.path
-                } else {
-                    val size = runCatching {
-                        Formatter.formatShortFileSize(context, entry.sizeBytes)
-                    }.getOrDefault(entry.sizeBytes.toString())
-                    "$size"
+                val subtitle = when {
+                    hasMountIssue -> "${mountIssueShortText(entry.mountIssue)} · ${entry.path}"
+                    entry.isDirectory -> entry.path
+                    else -> {
+                        val size = runCatching {
+                            Formatter.formatShortFileSize(context, entry.sizeBytes)
+                        }.getOrDefault(entry.sizeBytes.toString())
+                        size
+                    }
                 }
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (hasMountIssue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -242,6 +274,13 @@ private fun WorkspaceFileCard(
                     Icon(Icons.Rounded.MoreVert, contentDescription = null)
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                    if (hasMountIssue) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.workspace_mount_reauth_action)) },
+                            leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+                            onClick = { menuExpanded = false; onReauthorizeMount() },
+                        )
+                    }
                     if (entry.isMountRoot) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.workspace_mount_unmount)) },

@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -262,6 +264,9 @@ private fun sandboxShellTool(
             put("stderr", result.stderr)
             put("timed_out", result.timedOut)
             if (result.truncated) put("truncated", true)
+            if (result.skippedMounts.isNotEmpty()) {
+                put("skipped_mounts", buildJsonArray { result.skippedMounts.forEach(::add) })
+            }
         }
     },
     )

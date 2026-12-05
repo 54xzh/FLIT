@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -24,6 +25,7 @@ import me.rerere.rikkahub.data.db.entity.WorkspaceType
 import me.rerere.rikkahub.data.db.entity.toolDefaultNeedsApproval
 import me.rerere.rikkahub.data.db.entity.workspaceToolNames
 import me.rerere.rikkahub.data.repository.SafRepository
+import me.rerere.rikkahub.data.repository.SandboxMountHealthSummary
 import me.rerere.rikkahub.data.repository.Workspace
 import me.rerere.rikkahub.data.repository.WorkspaceFileEntry
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -55,6 +57,13 @@ class WorkspaceDetailVM(
 
     private val _installState = MutableStateFlow(SandboxInstallState())
     val installState = _installState.asStateFlow()
+
+    private val mountRefreshTick = MutableStateFlow(0)
+
+    val mountHealth: StateFlow<SandboxMountHealthSummary> =
+        combine(repository.observeSandboxMounts(workspaceId), mountRefreshTick) { _, _ ->
+            repository.getSandboxMountHealth(workspaceId)
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SandboxMountHealthSummary())
 
     private val transferController = WorkspaceTransferController(repository, viewModelScope)
     val transferState = transferController.transferState
@@ -147,7 +156,42 @@ class WorkspaceDetailVM(
 
     fun hasAllFilesAccess(): Boolean = repository.hasAllFilesAccess()
 
+    fun refreshMountHealth() {
+        mountRefreshTick.update { it + 1 }
+    }
+
+    suspend fun checkMountHealthNow(): SandboxMountHealthSummary =
+        repository.getSandboxMountHealth(workspaceId)
+
     suspend fun terminalBindMounts(): List<SandboxBindMount> = repository.getSandboxBindMounts(workspaceId)
+
+    fun reauthorizeMount(
+        mountId: String,
+        treeUri: String,
+        onResult: (Result<SandboxWorkspaceMountEntity>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val result = runCatching { repository.reauthorizeSandboxMount(workspaceId, mountId, treeUri) }
+            if (result.isSuccess) {
+                refreshMountHealth()
+                refreshFiles()
+            }
+            onResult(result)
+        }
+    }
+
+    fun unmountById(mountId: String) {
+        viewModelScope.launch {
+            runCatching { repository.removeSandboxMount(workspaceId, mountId) }
+                .onSuccess {
+                    refreshMountHealth()
+                    refreshFiles()
+                }
+                .onFailure { error ->
+                    _filesState.update { it.copy(error = error.message ?: "Unmount failed") }
+                }
+        }
+    }
 
     fun prepareMount(treeUri: String, onResult: (Result<SandboxMountDraft>) -> Unit) {
         viewModelScope.launch {
@@ -183,13 +227,7 @@ class WorkspaceDetailVM(
 
     fun unmount(entry: WorkspaceFileEntry) {
         val mountId = entry.mountId ?: return
-        viewModelScope.launch {
-            runCatching { repository.removeSandboxMount(workspaceId, mountId) }
-                .onSuccess { refreshFiles() }
-                .onFailure { error ->
-                    _filesState.update { it.copy(error = error.message ?: "Unmount failed") }
-                }
-        }
+        unmountById(mountId)
     }
 
     fun importFile(input: InputStream, displayName: String) {

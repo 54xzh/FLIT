@@ -183,4 +183,5 @@ data class WorkspaceFileEntry(
     val updatedAt: Long,
     val mountId: String? = null,
     val isMountRoot: Boolean = false,
+    val mountIssue: SandboxMountIssueReason? = null,
 )

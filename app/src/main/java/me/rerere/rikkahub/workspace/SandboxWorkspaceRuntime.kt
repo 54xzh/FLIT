@@ -37,6 +37,7 @@ data class SandboxCommandResult(
     val stderr: String,
     val timedOut: Boolean = false,
     val truncated: Boolean = false,
+    val skippedMounts: List<String> = emptyList(),
 )
 
 data class SandboxShellContext(

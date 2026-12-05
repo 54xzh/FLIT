@@ -74,6 +74,7 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val mountHealth by vm.mountHealth.collectAsStateWithLifecycle()
     val transferState by vm.transferState.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val navController = LocalNavController.current
@@ -81,6 +82,8 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
     val haptics = rememberPremiumHaptics()
     val context = LocalContext.current
     val repository: WorkspaceRepository = koinInject()
+
+    ObserveOnResume { vm.refreshMountHealth() }
 
     var pendingUri by remember { mutableStateOf<Uri?>(null) }
     var createType by remember { mutableStateOf<WorkspaceType?>(null) }
@@ -195,16 +198,36 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (mountHealth.hasIssues) {
+                item(key = "mount_reauth_warning") {
+                    SandboxMountReauthWarningCard(
+                        summary = mountHealth,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val targetWorkspaceId = mountHealth.workspaceIds.firstOrNull()
+                            if (targetWorkspaceId != null) {
+                                navController.navigate(Screen.WorkspaceDetail(targetWorkspaceId))
+                            }
+                        },
+                    )
+                }
+            }
             if (workspaces.isEmpty()) {
                 item { EmptyWorkspaceState() }
             } else {
                 items(workspaces, key = { it.id }) { workspace ->
+                    val baseRootLabel = when (workspace.type) {
+                        WorkspaceType.LIGHTWEIGHT -> workspace.treeUri?.let(repository::friendlyShortPath).orEmpty()
+                        WorkspaceType.SANDBOX -> sandboxStatusText(workspace.sandboxStatus)
+                    }
+                    val rootLabel = if (workspace.id in mountHealth.workspaceIds) {
+                        stringResource(R.string.workspace_card_mount_reauth_suffix, baseRootLabel)
+                    } else {
+                        baseRootLabel
+                    }
                     WorkspaceCard(
                         workspace = workspace,
-                        rootLabel = when (workspace.type) {
-                            WorkspaceType.LIGHTWEIGHT -> workspace.treeUri?.let(repository::friendlyShortPath).orEmpty()
-                            WorkspaceType.SANDBOX -> sandboxStatusText(workspace.sandboxStatus)
-                        },
+                        rootLabel = rootLabel,
                         onOpen = { navController.navigate(Screen.WorkspaceDetail(workspace.id)) },
                         onRename = { renamingWorkspace = workspace },
                         onDelete = { deletingWorkspace = workspace },
