@@ -39,6 +39,8 @@ data class ClaudeReasoningMetadata(
  * generateContent 把 signature 附在内容部件上；Interactions API 则把它放在独立的
  * thought / 内置工具步骤中。后者在无状态续聊时必须保留原始结构。
  */
+const val GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL = "google_generate_content"
+
 @Serializable
 data class GoogleThoughtMetadata(
     val thoughtSignature: String? = null,
@@ -46,6 +48,12 @@ data class GoogleThoughtMetadata(
     val interactionSteps: List<GoogleInteractionStep>? = null,
     /** 手动清除过该片段的 Gemini 思考签名，用于发送层按协议做安全兜底（不计入“仍有可清除签名”）。 */
     val thoughtSignatureCleared: Boolean? = null,
+    /** generateContent 服务端工具协议标记，用于和 Interactions API 步骤隔离。 */
+    val serverToolProtocol: String? = null,
+    /** generateContent 服务端工具原始 toolCall part JSON（含 thoughtSignature），供多轮原样回传。 */
+    val serverToolCall: JsonObject? = null,
+    /** generateContent 服务端工具原始 toolResponse part JSON（含 thoughtSignature），供多轮原样回传。 */
+    val serverToolResult: JsonObject? = null,
 ) : PartMetadata
 
 @Serializable
@@ -83,6 +91,20 @@ internal fun UIMessagePart.sharesGoogleInteractionStep(other: UIMessagePart): Bo
     val own = metadataAs<GoogleThoughtMetadata>()?.interactionSteps.orEmpty()
     val incoming = other.metadataAs<GoogleThoughtMetadata>()?.interactionSteps.orEmpty()
     return own.any { step -> incoming.any { it.turnId == step.turnId && it.index == step.index } }
+}
+
+internal fun UIMessagePart.googleThoughtSignature(): String? =
+    metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.takeIf { it.isNotBlank() }
+
+internal fun UIMessagePart.Text.isStandaloneGoogleThoughtSignatureText(): Boolean =
+    text.isEmpty() &&
+        metadata?.containsKey("interactionSteps") != true &&
+        googleThoughtSignature() != null
+
+internal fun UIMessagePart.WebSearch.hasReplayableGoogleServerToolMetadata(): Boolean {
+    val googleMeta = metadataAs<GoogleThoughtMetadata>() ?: return false
+    return googleMeta.serverToolProtocol == GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL &&
+        (googleMeta.serverToolCall != null || googleMeta.serverToolResult != null)
 }
 
 /**
@@ -143,6 +165,14 @@ fun UIMessagePart.hasGeminiThoughtSignature(): Boolean {
     if (singleStep != null && singleStep.hasNonBlankGeminiStepSignature()) {
         return true
     }
+    val serverToolCall = meta["serverToolCall"] as? JsonObject
+    if (serverToolCall != null && serverToolCall.hasNonBlankGeminiStepSignature()) {
+        return true
+    }
+    val serverToolResult = meta["serverToolResult"] as? JsonObject
+    if (serverToolResult != null && serverToolResult.hasNonBlankGeminiStepSignature()) {
+        return true
+    }
     val steps = meta["interactionSteps"] as? JsonArray
     if (steps != null) {
         for (element in steps) {
@@ -175,7 +205,7 @@ fun UIMessagePart.clearGeminiThoughtSignature(): Pair<UIMessagePart, Boolean> {
                 metadataChanged = true
             }
 
-            "interactionStep" -> {
+            "interactionStep", "serverToolCall", "serverToolResult" -> {
                 val step = value as? JsonObject
                 if (step != null) {
                     val (cleanedStep, stepChanged) = step.stripGeminiStepSignatures()
@@ -222,7 +252,9 @@ fun UIMessagePart.clearGeminiThoughtSignature(): Pair<UIMessagePart, Boolean> {
     val shouldMarkCleared = hadSignature && (
         this is UIMessagePart.ToolCall ||
             nextEntries.containsKey("interactionStep") ||
-            nextEntries.containsKey("interactionSteps")
+            nextEntries.containsKey("interactionSteps") ||
+            nextEntries.containsKey("serverToolCall") ||
+            nextEntries.containsKey("serverToolResult")
         )
     if (shouldMarkCleared) {
         nextEntries[THOUGHT_SIGNATURE_CLEARED_KEY] = JsonPrimitive(true)

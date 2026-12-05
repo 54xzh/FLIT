@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -28,6 +29,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.common.http.jsonObjectOrNull
+import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.ai.core.InputSchema
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.ai.core.MessageRole
@@ -148,9 +150,54 @@ private const val SESSION_MEMORY_MAX_CONTENT_CHARS = 3000
 private const val MCP_TOOL_APPROVAL_REJECTED_TEXT = "User declined this call"
 private const val META_ANTHROPIC_TYPE = "anthropic_type"
 private const val TYPE_SERVER_TOOL_USE = "server_tool_use"
+private val META_SERVER_TOOL_PROTOCOL_KEYS = setOf("server_tool_protocol", "serverToolProtocol")
 private const val CLAUDE_WEB_SEARCH_TOOL_NAME = "web_search"
 private const val GROK_WEB_SEARCH_TOOL_NAME = "web_search"
 private const val GROK_X_SEARCH_TOOL_NAME = "x_search"
+private val GEMINI_SERVER_TOOL_INTERACTION_TYPES = setOf(
+    "google_search_call",
+    "google_search_result",
+    "url_context_call",
+    "url_context_result",
+    "code_execution_call",
+    "code_execution_result",
+)
+private val NORMAL_FINISH_REASONS = setOf(
+    "STOP",
+    "END_TURN",
+    "COMPLETED",
+    "LENGTH",
+    "MAX_TOKENS",
+    "MAX_OUTPUT_TOKENS",
+    "MAX_TOKENS_EXCEEDED",
+    "TOKEN_LIMIT_REACHED",
+    "INCOMPLETE",
+    "TOOL_CALLS",
+    "TOOL_USE",
+    "FUNCTION_CALL",
+    "REQUIRES_ACTION",
+    "PAUSE_TURN",
+)
+private val ABNORMAL_TOOL_CALL_FINISH_REASONS = setOf(
+    "MALFORMED_FUNCTION_CALL",
+    "UNEXPECTED_TOOL_CALL",
+    "TOO_MANY_TOOL_CALLS",
+)
+private val ABNORMAL_SAFETY_FINISH_REASONS = setOf(
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "MODEL_ARMOR",
+)
+private val ABNORMAL_RECITATION_FINISH_REASONS = setOf(
+    "RECITATION",
+    "IMAGE_RECITATION",
+)
+private const val MAX_MALFORMED_TOOL_CALL_RETRIES_PER_STEP = 1
+private const val MAX_TOTAL_MALFORMED_TOOL_CALL_RETRIES = 2
 private val RETRYABLE_HTTP_STATUS_CODES = setOf(408, 429, 500, 502, 503, 504)
 private const val STREAM_UI_UPDATE_UNTHROTTLED_CHARS = 1_000
 private const val STREAM_UI_UPDATE_FIRST_LIMIT_CHARS = 2_500
@@ -184,7 +231,269 @@ sealed interface GenerationChunk {
     data class Messages(
         val messages: List<UIMessage>,
         val finishReasons: Set<String> = emptySet(),
+        val isStepFinished: Boolean = false,
     ) : GenerationChunk
+}
+
+internal enum class AbnormalFinishReasonKind {
+    MALFORMED_TOOL_CALL,
+    SAFETY_BLOCKED,
+    RECITATION_BLOCKED,
+}
+
+internal data class AbnormalFinishReason(
+    val rawReason: String,
+    val kind: AbnormalFinishReasonKind,
+)
+
+internal class AbnormalFinishReasonException(
+    val finishReason: String,
+    val kind: AbnormalFinishReasonKind,
+    message: String,
+) : IllegalStateException(message)
+
+internal fun detectAbnormalFinishReason(finishReasons: Set<String>): AbnormalFinishReason? {
+    if (finishReasons.isEmpty()) return null
+    val normalizedEntries = finishReasons
+        .mapNotNull { raw ->
+            val trimmed = raw.trim()
+            trimmed.takeIf { it.isNotEmpty() }?.let { it to it.uppercase(Locale.US) }
+        }
+    if (normalizedEntries.isEmpty()) return null
+    if (normalizedEntries.any { (_, normalized) -> normalized in NORMAL_FINISH_REASONS }) {
+        return null
+    }
+    for ((raw, normalized) in normalizedEntries) {
+        when (normalized) {
+            in ABNORMAL_TOOL_CALL_FINISH_REASONS -> {
+                return AbnormalFinishReason(rawReason = raw, kind = AbnormalFinishReasonKind.MALFORMED_TOOL_CALL)
+            }
+
+            in ABNORMAL_SAFETY_FINISH_REASONS -> {
+                return AbnormalFinishReason(rawReason = raw, kind = AbnormalFinishReasonKind.SAFETY_BLOCKED)
+            }
+
+            in ABNORMAL_RECITATION_FINISH_REASONS -> {
+                return AbnormalFinishReason(rawReason = raw, kind = AbnormalFinishReasonKind.RECITATION_BLOCKED)
+            }
+        }
+    }
+    return null
+}
+
+internal fun hasStepProducedVisibleContent(
+    stepStartMessages: List<UIMessage>,
+    currentMessages: List<UIMessage>,
+): Boolean {
+    if (currentMessages.size < stepStartMessages.size) return false
+    val addedMessages = currentMessages.drop(stepStartMessages.size)
+    if (addedMessages.any { it.hasVisibleContentParts() }) return true
+    if (currentMessages.size == stepStartMessages.size && currentMessages.isNotEmpty()) {
+        val beforeLast = stepStartMessages.last()
+        val afterLast = currentMessages.last()
+        if (beforeLast.id == afterLast.id && afterLast.role == MessageRole.ASSISTANT) {
+            val beforeTextLen = beforeLast.parts
+                .filterIsInstance<UIMessagePart.Text>()
+                .sumOf { it.text.trim().length }
+            val afterTextLen = afterLast.parts
+                .filterIsInstance<UIMessagePart.Text>()
+                .sumOf { it.text.trim().length }
+            if (afterTextLen > beforeTextLen) return true
+            if (afterLast.nonTextVisibleMediaCount() > beforeLast.nonTextVisibleMediaCount()) return true
+        }
+    }
+    return false
+}
+
+private fun UIMessage.hasVisibleContentParts(): Boolean {
+    return parts.any { part ->
+        when (part) {
+            is UIMessagePart.Text -> part.text.isNotBlank()
+            is UIMessagePart.Image -> part.url.isNotBlank()
+            is UIMessagePart.Video -> part.url.isNotBlank()
+            is UIMessagePart.Audio -> part.url.isNotBlank()
+            is UIMessagePart.Document -> part.url.isNotBlank()
+            else -> false
+        }
+    }
+}
+
+private fun UIMessage.nonTextVisibleMediaCount(): Int {
+    return parts.count { part ->
+        when (part) {
+            is UIMessagePart.Image -> part.url.isNotBlank()
+            is UIMessagePart.Video -> part.url.isNotBlank()
+            is UIMessagePart.Audio -> part.url.isNotBlank()
+            is UIMessagePart.Document -> part.url.isNotBlank()
+            else -> false
+        }
+    }
+}
+
+internal fun shouldRetryMalformedToolCallStep(
+    abnormalFinishReason: AbnormalFinishReason,
+    stepProducedVisibleContent: Boolean,
+    retriesForCurrentPosition: Int,
+    totalRetriesUsed: Int,
+    hasRemainingSteps: Boolean,
+    maxRetriesPerStep: Int = MAX_MALFORMED_TOOL_CALL_RETRIES_PER_STEP,
+    maxTotalRetries: Int = MAX_TOTAL_MALFORMED_TOOL_CALL_RETRIES,
+): Boolean {
+    if (abnormalFinishReason.rawReason.trim().uppercase(Locale.US) != "MALFORMED_FUNCTION_CALL") {
+        return false
+    }
+    if (stepProducedVisibleContent) return false
+    if (!hasRemainingSteps) return false
+    if (retriesForCurrentPosition >= maxRetriesPerStep) return false
+    if (totalRetriesUsed >= maxTotalRetries) return false
+    return true
+}
+
+internal fun UIMessagePart.ToolCall.requiresLocalToolResult(model: Model?): Boolean {
+    val isServerToolUseByMetadata = metadata
+        ?.get(META_ANTHROPIC_TYPE)
+        ?.jsonPrimitiveOrNull
+        ?.contentOrNull == TYPE_SERVER_TOOL_USE
+    if (isServerToolUseByMetadata) return false
+
+    val isServerToolProtocol = META_SERVER_TOOL_PROTOCOL_KEYS.any { key ->
+        !metadata
+            ?.get(key)
+            ?.jsonPrimitiveOrNull
+            ?.contentOrNull
+            .isNullOrBlank()
+    }
+    if (isServerToolProtocol) return false
+
+    val interactionStepType = (metadata?.get("interactionStep") as? JsonObject)
+        ?.get("type")
+        ?.jsonPrimitiveOrNull
+        ?.contentOrNull
+    if (interactionStepType in GEMINI_SERVER_TOOL_INTERACTION_TYPES) return false
+
+    if (model == null) return true
+
+    val isClaudeBuiltInWebSearchToolCall =
+        toolName == CLAUDE_WEB_SEARCH_TOOL_NAME &&
+            model.tools.contains(BuiltInTools.ClaudeWebSearch)
+    val isGrokBuiltInToolCall =
+        (toolName == GROK_WEB_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokWebSearch)) ||
+            (toolName == GROK_X_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokXSearch))
+    return !isClaudeBuiltInWebSearchToolCall && !isGrokBuiltInToolCall
+}
+
+internal fun syncResolvedToolCallIdInMetadata(
+    metadata: JsonObject?,
+    resolvedToolCallId: String,
+): JsonObject? {
+    if (metadata == null || resolvedToolCallId.isBlank()) return metadata
+
+    var changed = false
+    val updatedEntries = linkedMapOf<String, JsonElement>()
+    for ((key, value) in metadata) {
+        when (key) {
+            "interactionStep" -> {
+                val step = value as? JsonObject
+                if (step != null) {
+                    val synced = step.syncFunctionCallStepId(resolvedToolCallId)
+                    if (synced != step) changed = true
+                    updatedEntries[key] = synced
+                } else {
+                    updatedEntries[key] = value
+                }
+            }
+
+            "interactionSteps" -> {
+                val steps = value as? JsonArray
+                if (steps != null) {
+                    var anyStepChanged = false
+                    val syncedSteps = steps.map { element ->
+                        val wrapper = element as? JsonObject ?: return@map element
+                        val step = wrapper["step"] as? JsonObject ?: return@map element
+                        val synced = step.syncFunctionCallStepId(resolvedToolCallId)
+                        if (synced != step) {
+                            anyStepChanged = true
+                            JsonObject(wrapper + ("step" to synced))
+                        } else {
+                            wrapper
+                        }
+                    }
+                    if (anyStepChanged) {
+                        changed = true
+                        updatedEntries[key] = JsonArray(syncedSteps)
+                    } else {
+                        updatedEntries[key] = value
+                    }
+                } else {
+                    updatedEntries[key] = value
+                }
+            }
+
+            else -> {
+                updatedEntries[key] = value
+            }
+        }
+    }
+    return if (changed) JsonObject(updatedEntries) else metadata
+}
+
+private fun JsonObject.syncFunctionCallStepId(resolvedToolCallId: String): JsonObject {
+    val type = this["type"]?.jsonPrimitiveOrNull?.contentOrNull
+    if (type != "function_call") return this
+
+    val currentId = this["id"]?.jsonPrimitiveOrNull?.contentOrNull
+    val hasCallIdKey = containsKey("call_id")
+    val currentCallId = this["call_id"]?.jsonPrimitiveOrNull?.contentOrNull
+    val needsId = currentId.isNullOrBlank()
+    val needsCallId = hasCallIdKey && currentCallId.isNullOrBlank()
+    if (!needsId && !needsCallId) return this
+
+    val updated = toMutableMap()
+    if (needsId) {
+        updated["id"] = JsonPrimitive(resolvedToolCallId)
+    }
+    if (needsCallId) {
+        updated["call_id"] = JsonPrimitive(resolvedToolCallId)
+    }
+    return JsonObject(updated)
+}
+
+internal fun resolveMissingToolCallIds(
+    lastMessage: UIMessage,
+    localToolCalls: List<UIMessagePart.ToolCall>,
+    model: Model,
+    idGenerator: (index: Int, toolCall: UIMessagePart.ToolCall) -> String = { index, toolCall ->
+        "gen_${toolCall.toolName}_${index}_${Uuid.random()}"
+    },
+): Pair<UIMessage, List<UIMessagePart.ToolCall>> {
+    val resolvedToolCalls = localToolCalls.mapIndexed { index, toolCall ->
+        if (toolCall.toolCallId.isNotBlank()) {
+            toolCall
+        } else {
+            val resolvedToolCallId = idGenerator(index, toolCall)
+            toolCall.copy(
+                toolCallId = resolvedToolCallId,
+                metadata = syncResolvedToolCallIdInMetadata(toolCall.metadata, resolvedToolCallId),
+            )
+        }
+    }
+    if (resolvedToolCalls == localToolCalls) {
+        return lastMessage to resolvedToolCalls
+    }
+    var localIndex = 0
+    val updatedMessage = lastMessage.copy(
+        parts = lastMessage.parts.map { part ->
+            if (part is UIMessagePart.ToolCall &&
+                part.requiresLocalToolResult(model) &&
+                localIndex < resolvedToolCalls.size
+            ) {
+                resolvedToolCalls[localIndex++]
+            } else {
+                part
+            }
+        }
+    )
+    return updatedMessage to resolvedToolCalls
 }
 
 internal fun shouldRetryHttpRequest(
@@ -474,8 +783,11 @@ class GenerationHandler(
 
         var messages: List<UIMessage> = messages
         var currentSessionMemories = sessionMemories
+        var malformedToolCallRetriesForPosition = 0
+        var totalMalformedToolCallRetries = 0
         for (stepIndex in 0 until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
+            val stepStartMessages = messages
             var latestFinishReasons: Set<String> = emptySet()
 
             val toolsInternal = if (provider !is ProviderSetting.Local || ModelAbility.TOOL in model.abilities) buildList {
@@ -588,21 +900,19 @@ class GenerationHandler(
                     }
                 }
             }
-            emit(GenerationChunk.Messages(messages))
+            emit(
+                GenerationChunk.Messages(
+                    messages = messages,
+                    finishReasons = latestFinishReasons,
+                    isStepFinished = true,
+                )
+            )
 
-            val toolCalls = messages.last().getToolCalls().filterNot { toolCall ->
-                val isServerToolUseByMetadata = toolCall.metadata
-                    ?.get(META_ANTHROPIC_TYPE)
-                    ?.jsonPrimitive
-                    ?.contentOrNull == TYPE_SERVER_TOOL_USE
-                val isClaudeBuiltInWebSearchToolCall =
-                    toolCall.toolName == CLAUDE_WEB_SEARCH_TOOL_NAME &&
-                        model.tools.contains(BuiltInTools.ClaudeWebSearch)
-                val isGrokBuiltInToolCall =
-                    (toolCall.toolName == GROK_WEB_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokWebSearch)) ||
-                        (toolCall.toolName == GROK_X_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokXSearch))
-                isServerToolUseByMetadata || isClaudeBuiltInWebSearchToolCall || isGrokBuiltInToolCall
-            }
+            val toolCalls = messages.lastOrNull()
+                ?.takeIf { it.role == MessageRole.ASSISTANT }
+                ?.getToolCalls()
+                ?.filter { it.requiresLocalToolResult(model) }
+                .orEmpty()
             if (toolCalls.isEmpty()) {
                 val shouldResumePauseTurn = latestFinishReasons.any { reason ->
                     reason.trim().lowercase(Locale.US) == "pause_turn"
@@ -611,33 +921,62 @@ class GenerationHandler(
                     Log.i(TAG, "generateText: pause_turn detected at step #$stepIndex, resume next step")
                     continue
                 }
+                val abnormalFinishReason = detectAbnormalFinishReason(latestFinishReasons)
+                if (abnormalFinishReason != null) {
+                    val stepProducedVisibleContent = hasStepProducedVisibleContent(
+                        stepStartMessages = stepStartMessages,
+                        currentMessages = messages,
+                    )
+                    if (
+                        shouldRetryMalformedToolCallStep(
+                            abnormalFinishReason = abnormalFinishReason,
+                            stepProducedVisibleContent = stepProducedVisibleContent,
+                            retriesForCurrentPosition = malformedToolCallRetriesForPosition,
+                            totalRetriesUsed = totalMalformedToolCallRetries,
+                            hasRemainingSteps = stepIndex + 1 < maxSteps,
+                        )
+                    ) {
+                        malformedToolCallRetriesForPosition += 1
+                        totalMalformedToolCallRetries += 1
+                        Log.w(
+                            TAG,
+                            "generateText: ${abnormalFinishReason.rawReason} at step #$stepIndex without visible output, retrying ($malformedToolCallRetriesForPosition/$MAX_MALFORMED_TOOL_CALL_RETRIES_PER_STEP)"
+                        )
+                        messages = stepStartMessages
+                        emit(
+                            GenerationChunk.Messages(
+                                messages = messages,
+                                finishReasons = emptySet(),
+                                isStepFinished = true,
+                            )
+                        )
+                        continue
+                    }
+                    Log.w(
+                        TAG,
+                        "generateText: abnormal finishReason=${abnormalFinishReason.rawReason} at step #$stepIndex (visibleContent=$stepProducedVisibleContent)"
+                    )
+                    throw AbnormalFinishReasonException(
+                        finishReason = abnormalFinishReason.rawReason,
+                        kind = abnormalFinishReason.kind,
+                        message = formatAbnormalFinishReasonMessage(abnormalFinishReason),
+                    )
+                }
                 // no tool calls, break
                 break
             }
 
+            malformedToolCallRetriesForPosition = 0
             val lastMessageIndex = messages.lastIndex
             val lastMessage = messages[lastMessageIndex]
-            val resolvedToolCalls = toolCalls.mapIndexed { index, toolCall ->
-                val resolvedToolCallId = toolCall.toolCallId.ifBlank {
-                    "gen_${toolCall.toolName}_${index}_${Uuid.random()}"
-                }
-                toolCall.copy(toolCallId = resolvedToolCallId)
-            }
-            if (resolvedToolCalls != toolCalls) {
-                var toolCallIndex = 0
+            val (updatedLastMessage, resolvedToolCalls) = resolveMissingToolCallIds(
+                lastMessage = lastMessage,
+                localToolCalls = toolCalls,
+                model = model,
+            )
+            if (updatedLastMessage != lastMessage) {
                 messages = messages.toMutableList().apply {
-                    set(
-                        lastMessageIndex,
-                        lastMessage.copy(
-                            parts = lastMessage.parts.map { part ->
-                                if (part is UIMessagePart.ToolCall && toolCallIndex < resolvedToolCalls.size) {
-                                    resolvedToolCalls[toolCallIndex++]
-                                } else {
-                                    part
-                                }
-                            }
-                        )
-                    )
+                    set(lastMessageIndex, updatedLastMessage)
                 }
                 emit(
                     GenerationChunk.Messages(
@@ -2138,18 +2477,17 @@ class GenerationHandler(
         return JsonObject(callMetadata + resultMetadata)
     }
 
-    private fun UIMessagePart.ToolCall.requiresLocalToolResult(model: Model): Boolean {
-        val isServerToolUseByMetadata = metadata
-            ?.get(META_ANTHROPIC_TYPE)
-            ?.jsonPrimitive
-            ?.contentOrNull == TYPE_SERVER_TOOL_USE
-        val isClaudeBuiltInWebSearchToolCall =
-            toolName == CLAUDE_WEB_SEARCH_TOOL_NAME &&
-                model.tools.contains(BuiltInTools.ClaudeWebSearch)
-        val isGrokBuiltInToolCall =
-            (toolName == GROK_WEB_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokWebSearch)) ||
-                (toolName == GROK_X_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokXSearch))
-        return !isServerToolUseByMetadata && !isClaudeBuiltInWebSearchToolCall && !isGrokBuiltInToolCall
+    private fun formatAbnormalFinishReasonMessage(reason: AbnormalFinishReason): String {
+        val stringRes = when (reason.kind) {
+            AbnormalFinishReasonKind.MALFORMED_TOOL_CALL -> R.string.generation_aborted_malformed_tool_call
+            AbnormalFinishReasonKind.SAFETY_BLOCKED -> R.string.generation_blocked_safety
+            AbnormalFinishReasonKind.RECITATION_BLOCKED -> R.string.generation_blocked_recitation
+        }
+        return runCatching {
+            context.getString(stringRes, reason.rawReason)
+        }.getOrElse {
+            "Generation interrupted (${reason.rawReason})"
+        }
     }
 
     private fun buildMemoryTools(

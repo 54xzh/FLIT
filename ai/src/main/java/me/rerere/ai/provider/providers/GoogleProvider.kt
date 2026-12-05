@@ -7,8 +7,10 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -17,9 +19,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -42,6 +41,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.vertex.ServiceAccountTokenProvider
 import me.rerere.ai.registry.ModelRegistry
+import me.rerere.ai.ui.GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL
 import me.rerere.ai.ui.GOOGLE_SKIP_THOUGHT_SIGNATURE_VALIDATOR
 import me.rerere.ai.ui.GoogleThoughtMetadata
 import me.rerere.ai.ui.ImageGenerationItem
@@ -51,7 +51,12 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessageChoice
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.WebSearchAction
+import me.rerere.ai.ui.WebSearchStatus
 import me.rerere.ai.ui.contentForModelInput
+import me.rerere.ai.ui.googleThoughtSignature
+import me.rerere.ai.ui.isStandaloneGoogleThoughtSignatureText
+import me.rerere.ai.ui.mergeGooglePartMetadata
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.KeyRoulette
@@ -68,6 +73,7 @@ import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
+import me.rerere.common.http.sse.newEventSource
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -77,12 +83,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 import org.apache.commons.text.StringEscapeUtils
 import java.util.concurrent.TimeUnit
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
+import me.rerere.ai.provider.providers.google.VERTEX_INTERACTIONS_LOCATIONS
 import me.rerere.ai.provider.providers.google.googleThinkingLevel
 import me.rerere.ai.provider.providers.google.InteractionsAPI
 
@@ -97,21 +103,14 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         InteractionsAPI(client, keyRoulette, serviceAccountTokenProvider)
     }
 
-    private fun buildUrl(providerSetting: ProviderSetting.Google, path: String): HttpUrl {
+    internal fun buildUrl(providerSetting: ProviderSetting.Google, path: String): HttpUrl {
         return when {
             providerSetting.platform != GooglePlatform.AGENT_PLATFORM -> {
-                val key = keyRoulette.next(providerSetting)
                 "${providerSetting.baseUrl}/$path".toHttpUrl()
-                    .newBuilder()
-                    .addQueryParameter("key", key)
-                    .build()
             }
 
             providerSetting.agentPlatformMode == AgentPlatformMode.EXPRESS -> {
                 "https://aiplatform.googleapis.com/v1/$path".toHttpUrl()
-                    .newBuilder()
-                    .addQueryParameter("key", keyRoulette.next(providerSetting))
-                    .build()
             }
 
             else -> {
@@ -120,23 +119,36 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
     }
 
-    private suspend fun transformRequest(
+    internal suspend fun transformRequest(
         providerSetting: ProviderSetting.Google,
         request: Request
     ): Request {
-        return if (
+        return when {
             providerSetting.platform == GooglePlatform.AGENT_PLATFORM &&
-            providerSetting.agentPlatformMode == AgentPlatformMode.STANDARD
-        ) {
-            val accessToken = serviceAccountTokenProvider.fetchAccessToken(
-                serviceAccountEmail = providerSetting.serviceAccountEmail.trim(),
-                privateKeyPem = StringEscapeUtils.unescapeJson(providerSetting.privateKey.trim()),
-            )
-            request.newBuilder()
-                .addHeader("Authorization", "Bearer $accessToken")
-                .build()
-        } else {
-            request.newBuilder().build()
+                providerSetting.agentPlatformMode == AgentPlatformMode.STANDARD -> {
+                val accessToken = serviceAccountTokenProvider.fetchAccessToken(
+                    serviceAccountEmail = providerSetting.serviceAccountEmail.trim(),
+                    privateKeyPem = StringEscapeUtils.unescapeJson(providerSetting.privateKey.trim()),
+                )
+                request.newBuilder()
+                    .header("Authorization", "Bearer $accessToken")
+                    .build()
+            }
+
+            providerSetting.platform == GooglePlatform.AGENT_PLATFORM &&
+                providerSetting.agentPlatformMode == AgentPlatformMode.EXPRESS -> {
+                val key = keyRoulette.next(providerSetting)
+                request.newBuilder()
+                    .url(request.url.newBuilder().addQueryParameter("key", key).build())
+                    .build()
+            }
+
+            else -> {
+                val key = keyRoulette.next(providerSetting)
+                request.newBuilder()
+                    .header("x-goog-api-key", key)
+                    .build()
+            }
         }
     }
 
@@ -211,9 +223,11 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
     }
 
-    private fun canUseInteractions(providerSetting: ProviderSetting.Google): Boolean {
-        return providerSetting.useInteractionsApi &&
-            !(providerSetting.platform == GooglePlatform.AGENT_PLATFORM && providerSetting.agentPlatformMode == AgentPlatformMode.EXPRESS)
+    internal fun canUseInteractions(providerSetting: ProviderSetting.Google): Boolean {
+        if (!providerSetting.useInteractionsApi) return false
+        if (providerSetting.platform != GooglePlatform.AGENT_PLATFORM) return true
+        return providerSetting.agentPlatformMode == AgentPlatformMode.STANDARD &&
+            providerSetting.location.trim().lowercase() in VERTEX_INTERACTIONS_LOCATIONS
     }
 
     override suspend fun generateText(
@@ -262,7 +276,8 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
 
         val bodyStr = response.body?.string() ?: ""
         val bodyJson = runCatching {
-            json.parseToJsonElement(bodyStr).jsonObject
+            json.parseToJsonElement(bodyStr) as? JsonObject
+                ?: error("Response body is not a JSON object")
         }.getOrElse { throwable ->
             throw RawResponseException(
                 message = "Failed to parse response body: ${throwable.message}",
@@ -272,25 +287,30 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
 
         runCatching {
-            val candidates = bodyJson["candidates"]!!.jsonArray
-            val usage = bodyJson["usageMetadata"]!!.jsonObject
+            val blockReason = extractPromptBlockReason(bodyJson)
+            if (blockReason != null) {
+                error("Prompt feedback: $blockReason")
+            }
+            val candidates = bodyJson["candidates"] as? JsonArray
+                ?: error("No candidates in response")
+            val usage = bodyJson["usageMetadata"] as? JsonObject
 
             MessageChunk(
                 id = Uuid.random().toString(),
                 model = params.model.modelId,
-                choices = candidates.map { candidate ->
-                    val candidateObj = candidate.jsonObject
+                choices = candidates.mapIndexedNotNull { index, candidate ->
+                    val candidateObj = candidate as? JsonObject ?: return@mapIndexedNotNull null
                     UIMessageChoice(
                         message = parseMessage(candidateObj),
-                        index = 0,
-                        finishReason = candidateObj["finishReason"]?.jsonPrimitive?.contentOrNull,
+                        index = index,
+                        finishReason = candidateObj["finishReason"]?.jsonPrimitiveOrNull?.contentOrNull,
                         delta = null
                     )
                 },
                 usage = parseUsageMeta(usage),
                 finishReasons = candidates
                     .mapNotNull { candidate ->
-                        candidate.jsonObject["finishReason"]?.jsonPrimitive?.contentOrNull
+                        (candidate as? JsonObject)?.get("finishReason")?.jsonPrimitiveOrNull?.contentOrNull
                     }
                     .filter { reason -> reason.isNotBlank() && reason != "unknown" }
                     .toSet(),
@@ -355,7 +375,7 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                 if (rawEventBuffer.isNotEmpty()) rawEventBuffer.append("\n")
                 rawEventBuffer.append(data)
 
-                val jsonData = runCatching { json.parseToJsonElement(data).jsonObject }
+                val jsonData = runCatching { parseStreamEventData(data) }
                     .getOrElse { throwable ->
                         close(
                             RawResponseException(
@@ -366,6 +386,10 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                         )
                         return
                     }
+                if (jsonData == null) {
+                    close()
+                    return
+                }
                 val messageChunk = runCatching {
                     parseStreamMessageChunk(
                         jsonData = jsonData,
@@ -407,7 +431,10 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                             if (BuildConfig.DEBUG) println(bodyElement)
                             if (bodyElement is JsonObject) {
                                 exception = Exception(
-                                    bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                                    (bodyElement["error"] as? JsonObject)
+                                        ?.get("message")
+                                        ?.jsonPrimitiveOrNull
+                                        ?.contentOrNull
                                         ?: "unknown"
                                 )
                             }
@@ -446,7 +473,7 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
 
         val eventSource =
-            EventSources.createFactory(client.configureClientWithProxy(providerSetting.proxy))
+            client.configureClientWithProxy(providerSetting.proxy)
                 .newEventSource(request, listener)
 
         awaitClose {
@@ -454,8 +481,21 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
             eventSource.cancel()
         }
         // SSE 回调线程用 trySend 推送且不检查结果，默认 64 容量在下游繁忙时会静默丢块，放开为无限缓冲
-    }.buffer(Channel.UNLIMITED)
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
     }
+
+    internal fun parseStreamEventData(data: String): JsonObject? {
+        if (data.trim() == "[DONE]") return null
+        return json.parseToJsonElement(data) as? JsonObject
+            ?: error("Stream event is not a JSON object")
+    }
+
+    private fun extractPromptBlockReason(jsonData: JsonObject): String? =
+        (jsonData["promptFeedback"] as? JsonObject)
+            ?.get("blockReason")
+            ?.jsonPrimitiveOrNull
+            ?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
 
     private fun buildCompletionRequestBody(
         messages: List<UIMessage>,
@@ -518,61 +558,68 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
             buildContents(messages, params.model)
         )
 
-        // Tools
-        if (params.tools.isNotEmpty() && params.model.abilities.contains(ModelAbility.TOOL)) {
-            put("tools", buildJsonArray {
-                add(buildJsonObject {
-                    put("functionDeclarations", buildJsonArray {
-                        params.tools.forEach { tool ->
-                            add(buildJsonObject {
-                                put("name", JsonPrimitive(tool.name))
-                                put("description", JsonPrimitive(tool.description))
-                                put(
-                                    key = "parameters",
-                                    element = json.encodeToJsonElement(tool.parametersOrEmptyObject())
-                                        .removeElements(
-                                            listOf(
-                                                "const",
-                                                "exclusiveMaximum",
-                                                "exclusiveMinimum",
-                                                "format",
-                                                "additionalProperties",
-                                                "enum",
+        // Client function tools and model built-in tools share the same array.
+        val useFunctionTools =
+            params.tools.isNotEmpty() && params.model.abilities.contains(ModelAbility.TOOL)
+        val useBuiltInTools = params.model.tools.any {
+            it == BuiltInTools.Search || it == BuiltInTools.UrlContext
+        }
+        if (useFunctionTools || useBuiltInTools) {
+            putJsonArray("tools") {
+                if (useFunctionTools) {
+                    add(buildJsonObject {
+                        putJsonArray("functionDeclarations") {
+                            params.tools.forEach { tool ->
+                                add(buildJsonObject {
+                                    put("name", JsonPrimitive(tool.name))
+                                    put("description", JsonPrimitive(tool.description))
+                                    put(
+                                        key = "parameters",
+                                        element = json.encodeToJsonElement(tool.parametersOrEmptyObject())
+                                            .removeElements(
+                                                listOf(
+                                                    "const",
+                                                    "exclusiveMaximum",
+                                                    "exclusiveMinimum",
+                                                    "format",
+                                                    "additionalProperties",
+                                                    "propertyNames",
+                                                    "enum",
+                                                )
                                             )
-                                        )
-                                )
-                            })
+                                    )
+                                })
+                            }
                         }
                     })
-                })
-            })
-        }
-        // Model BuiltIn Tools
-        // 目前不能和工具调用兼容
-        if (params.model.tools.isNotEmpty()) {
-            put("tools", buildJsonArray {
+                }
                 params.model.tools.forEach { builtInTool ->
                     when (builtInTool) {
                         BuiltInTools.Search -> {
                             add(buildJsonObject {
-                                put("google_search", buildJsonObject {})
+                                put("googleSearch", buildJsonObject {})
                             })
                         }
-
-                        BuiltInTools.ClaudeWebSearch -> Unit
-                        BuiltInTools.ClaudeWebSearchDisabled -> Unit
-                        BuiltInTools.GrokWebSearch -> Unit
-                        BuiltInTools.GrokXSearch -> Unit
-                        BuiltInTools.CodexWebSearch -> Unit
-                        BuiltInTools.CodexImageGeneration -> Unit
 
                         BuiltInTools.UrlContext -> {
                             add(buildJsonObject {
-                                put("url_context", buildJsonObject {})
+                                put("urlContext", buildJsonObject {})
                             })
                         }
+
+                        BuiltInTools.ClaudeWebSearch,
+                        BuiltInTools.ClaudeWebSearchDisabled,
+                        BuiltInTools.GrokWebSearch,
+                        BuiltInTools.GrokXSearch,
+                        BuiltInTools.CodexWebSearch,
+                        BuiltInTools.CodexImageGeneration -> Unit
                     }
                 }
+            }
+        }
+        if (useFunctionTools && useBuiltInTools) {
+            put("toolConfig", buildJsonObject {
+                put("includeServerSideToolInvocations", true)
             })
         }
 
@@ -620,16 +667,16 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
     }
 
     private fun parseMessage(message: JsonObject): UIMessage {
+        val content = message["content"] as? JsonObject ?: error("No content")
         val role = googleRoleToCommonRole(
-            message["role"]?.jsonPrimitive?.contentOrNull ?: "model"
+            content["role"]?.jsonPrimitiveOrNull?.contentOrNull
+                ?: message["role"]?.jsonPrimitiveOrNull?.contentOrNull
+                ?: "model"
         )
-        val content = message["content"]?.jsonObject ?: error("No content")
-        val parts = content["parts"]?.jsonArray?.mapNotNull { part ->
-            parseMessagePart(part.jsonObject)
-        } ?: emptyList()
+        val parts = parseMessageParts(content["parts"] as? JsonArray)
 
-        val groundingMetadata = message["groundingMetadata"]?.jsonObject
-        if (BuildConfig.DEBUG) Log.i(TAG, "parseMessage: $groundingMetadata")
+        val groundingMetadata = message["groundingMetadata"] as? JsonObject
+        if (BuildConfig.DEBUG) runCatching { Log.i(TAG, "parseMessage: $groundingMetadata") }
         val annotations = parseSearchGroundingMetadata(groundingMetadata)
 
         return UIMessage(
@@ -639,34 +686,39 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         )
     }
 
-    private fun parseStreamMessageChunk(
+    internal fun parseStreamMessageChunk(
         jsonData: JsonObject,
         modelId: String,
         rawResponse: String,
     ): MessageChunk? {
-        val candidates = jsonData["candidates"]?.jsonArray ?: return null
+        val blockReason = extractPromptBlockReason(jsonData)
+        if (blockReason != null) {
+            error("Prompt feedback: $blockReason")
+        }
+
+        val candidates = jsonData["candidates"] as? JsonArray ?: return null
         if (candidates.isEmpty()) return null
 
         val choices = candidates.mapIndexedNotNull { index, candidate ->
-            val candidateObj = candidate.jsonObject
-            val content = candidateObj["content"]?.jsonObject ?: return@mapIndexedNotNull null
-            if (content["parts"]?.jsonArray.isNullOrEmpty()) return@mapIndexedNotNull null
+            val candidateObj = candidate as? JsonObject ?: return@mapIndexedNotNull null
+            val content = candidateObj["content"] as? JsonObject
+            val groundingMetadata = candidateObj["groundingMetadata"] as? JsonObject
+            val parts = parseMessageParts(content?.get("parts") as? JsonArray)
+            val annotations = parseSearchGroundingMetadata(groundingMetadata)
+            if (parts.isEmpty() && annotations.isEmpty()) return@mapIndexedNotNull null
 
-            val groundingMetadata = candidateObj["groundingMetadata"]?.jsonObject
-            val message = parseMessage(buildJsonObject {
-                put("role", JsonPrimitive("model"))
-                put("content", content)
-                groundingMetadata?.let { metadata ->
-                    put("groundingMetadata", metadata)
-                }
-            })
-            if (message.parts.isEmpty()) return@mapIndexedNotNull null
-
+            val role = googleRoleToCommonRole(
+                content?.get("role")?.jsonPrimitiveOrNull?.contentOrNull ?: "model"
+            )
             UIMessageChoice(
                 index = index,
-                delta = message,
+                delta = UIMessage(
+                    role = role,
+                    parts = parts,
+                    annotations = annotations,
+                ),
                 message = null,
-                finishReason = candidateObj["finishReason"]?.jsonPrimitive?.contentOrNull,
+                finishReason = candidateObj["finishReason"]?.jsonPrimitiveOrNull?.contentOrNull,
             )
         }
 
@@ -676,7 +728,7 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
             choices = choices,
             usage = parseUsageMeta(jsonData["usageMetadata"] as? JsonObject),
             finishReasons = candidates.mapNotNull { candidate ->
-                candidate.jsonObject["finishReason"]?.jsonPrimitive?.contentOrNull
+                (candidate as? JsonObject)?.get("finishReason")?.jsonPrimitiveOrNull?.contentOrNull
             }
                 .filter { reason -> reason.isNotBlank() && reason != "unknown" }
                 .toSet(),
@@ -686,26 +738,66 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
 
     private fun parseSearchGroundingMetadata(jsonObject: JsonObject?): List<UIMessageAnnotation> {
         if (jsonObject == null) return emptyList()
-        val groundingChunks = jsonObject["groundingChunks"]?.jsonArray ?: emptyList()
+        val groundingChunks = jsonObject["groundingChunks"] as? JsonArray ?: return emptyList()
         val chunks = groundingChunks.mapNotNull { chunk ->
-            val web = chunk.jsonObject["web"]?.jsonObject ?: return@mapNotNull null
-            val uri = web["uri"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val title = web["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val web = (chunk as? JsonObject)?.get("web") as? JsonObject ?: return@mapNotNull null
+            val uri = web["uri"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@mapNotNull null
+            val title = web["title"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@mapNotNull null
             UIMessageAnnotation.UrlCitation(
                 title = title,
                 url = uri
             )
         }
-        if (BuildConfig.DEBUG) Log.i(TAG, "parseSearchGroundingMetadata: $chunks")
+        if (BuildConfig.DEBUG) runCatching { Log.i(TAG, "parseSearchGroundingMetadata: $chunks") }
         return chunks
+    }
+
+    internal fun parseMessageParts(parts: JsonArray?): List<UIMessagePart> = buildList {
+        parts.orEmpty().forEach { element ->
+            val partObj = element as? JsonObject ?: return@forEach
+            val part = parseMessagePart(partObj) ?: return@forEach
+            if (part is UIMessagePart.Text && part.isStandaloneGoogleThoughtSignatureText()) {
+                // 不带文本的签名 part：优先挂到紧邻且尚无签名的文本或思考 part 上，否则单独保留
+                val previous = lastOrNull()
+                when {
+                    previous is UIMessagePart.Text && previous.googleThoughtSignature() == null ->
+                        set(
+                            lastIndex,
+                            previous.copy(metadata = mergeGooglePartMetadata(previous.metadata, part.metadata)),
+                        )
+
+                    previous is UIMessagePart.Reasoning && previous.googleThoughtSignature() == null ->
+                        set(
+                            lastIndex,
+                            previous.copy(metadata = mergeGooglePartMetadata(previous.metadata, part.metadata)),
+                        )
+
+                    else -> add(part)
+                }
+                return@forEach
+            }
+            if (part is UIMessagePart.WebSearch) {
+                val existingIndex = indexOfFirst {
+                    it is UIMessagePart.WebSearch && it.callId == part.callId
+                }
+                if (existingIndex < 0) {
+                    add(part)
+                } else {
+                    val existing = get(existingIndex) as UIMessagePart.WebSearch
+                    set(existingIndex, existing.merge(part))
+                }
+                return@forEach
+            }
+            add(part)
+        }
     }
 
     private fun parseMessagePart(jsonObject: JsonObject): UIMessagePart? {
         val thoughtSignatureMetadata = parseThoughtSignatureMetadata(jsonObject)
         return when {
             jsonObject.containsKey("text") -> {
-                val thought = jsonObject["thought"]?.jsonPrimitive?.booleanOrNull ?: false
-                val text = jsonObject["text"]?.jsonPrimitive?.content ?: ""
+                val thought = jsonObject["thought"]?.jsonPrimitiveOrNull?.booleanOrNull ?: false
+                val text = jsonObject["text"]?.jsonPrimitiveOrNull?.contentOrNull ?: ""
                 if (thought) UIMessagePart.Reasoning(
                     reasoning = text,
                     createdAt = Clock.System.now(),
@@ -718,23 +810,93 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
             }
 
             jsonObject.containsKey("functionCall") -> {
+                val functionCall = jsonObject["functionCall"] as? JsonObject ?: return null
+                val toolName = functionCall["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                    ?.takeIf { it.isNotBlank() } ?: return null
+                val toolCallId = functionCall["id"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val argsElement = functionCall["args"]
+                val arguments = when {
+                    argsElement == null || argsElement is JsonNull -> "{}"
+                    else -> json.encodeToString(argsElement)
+                }
                 UIMessagePart.ToolCall(
-                    toolCallId = "",
-                    toolName = jsonObject["functionCall"]!!.jsonObject["name"]!!.jsonPrimitive.content,
-                    arguments = json.encodeToString(jsonObject["functionCall"]!!.jsonObject["args"]),
+                    toolCallId = toolCallId,
+                    toolName = toolName,
+                    arguments = arguments,
                     metadata = thoughtSignatureMetadata,
                 )
             }
 
+            jsonObject.containsKey("toolCall") -> {
+                val toolCall = jsonObject["toolCall"] as? JsonObject ?: return null
+                val toolType = toolCall["toolType"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val callId = toolCall["id"]?.jsonPrimitiveOrNull?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "google_gc_server_tool_${Uuid.random()}"
+                val args = toolCall["args"] as? JsonObject
+                val isUrlContext = toolType.contains("URL_CONTEXT", ignoreCase = true)
+                val queries = (args?.get("queries") as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?.distinct()
+                    .orEmpty()
+                    .ifEmpty {
+                        listOfNotNull(
+                            args?.get("query")?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                        )
+                    }
+                val url = (args?.get("urls") as? JsonArray)
+                    ?.firstOrNull()?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: args?.get("url")?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                UIMessagePart.WebSearch(
+                    callId = callId,
+                    status = WebSearchStatus.Searching,
+                    action = if (isUrlContext) WebSearchAction.OpenPage else WebSearchAction.Search,
+                    queries = queries,
+                    url = url,
+                    metadata = GoogleThoughtMetadata(
+                        serverToolProtocol = GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL,
+                        serverToolCall = jsonObject,
+                    ).toMetadata(),
+                )
+            }
+
+            jsonObject.containsKey("toolResponse") -> {
+                val toolResponse = jsonObject["toolResponse"] as? JsonObject ?: return null
+                val toolType = toolResponse["toolType"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val callId = toolResponse["id"]?.jsonPrimitiveOrNull?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "google_gc_server_tool_${Uuid.random()}"
+                val isUrlContext = toolType.contains("URL_CONTEXT", ignoreCase = true)
+                val responseObj = toolResponse["response"] as? JsonObject
+                val isError = responseObj?.get("error") != null ||
+                    toolResponse["isError"]?.jsonPrimitiveOrNull?.booleanOrNull == true
+                UIMessagePart.WebSearch(
+                    callId = callId,
+                    status = if (isError) WebSearchStatus.Failed else WebSearchStatus.Completed,
+                    action = if (isUrlContext) WebSearchAction.OpenPage else WebSearchAction.Search,
+                    finishedAt = Clock.System.now(),
+                    metadata = GoogleThoughtMetadata(
+                        serverToolProtocol = GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL,
+                        serverToolResult = jsonObject,
+                    ).toMetadata(),
+                )
+            }
+
             jsonObject.containsKey("inlineData") -> {
-                val inlineData = jsonObject["inlineData"]!!.jsonObject
-                val mime = inlineData["mimeType"]?.jsonPrimitive?.content ?: "image/png"
-                val data = inlineData["data"]?.jsonPrimitive?.content ?: ""
+                val inlineData = jsonObject["inlineData"] as? JsonObject ?: return null
+                val mime = inlineData["mimeType"]?.jsonPrimitiveOrNull?.contentOrNull ?: "image/png"
+                val data = inlineData["data"]?.jsonPrimitiveOrNull?.contentOrNull ?: ""
                 require(mime.startsWith("image/")) {
                     "Only image mime type is supported"
                 }
+                val thought = jsonObject["thought"]?.jsonPrimitiveOrNull?.booleanOrNull == true
+                if (thought) {
+                    // 过滤思考阶段的草稿图，避免污染最终图片结果
+                    return null
+                }
                 UIMessagePart.Image(
-                    url = data,
+                    url = "data:$mime;base64,$data",
                     metadata = thoughtSignatureMetadata,
                 )
             }
@@ -749,9 +911,9 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
     }
 
     private fun parseThoughtSignatureMetadata(jsonObject: JsonObject): JsonObject? {
-        val thoughtSignature = jsonObject["thoughtSignature"]?.jsonPrimitive?.contentOrNull
-            ?: jsonObject["thought_signature"]?.jsonPrimitive?.contentOrNull
-        return thoughtSignature?.let { signature ->
+        val thoughtSignature = jsonObject["thoughtSignature"]?.jsonPrimitiveOrNull?.contentOrNull
+            ?: jsonObject["thought_signature"]?.jsonPrimitiveOrNull?.contentOrNull
+        return thoughtSignature?.takeIf { it.isNotBlank() }?.let { signature ->
             GoogleThoughtMetadata(thoughtSignature = signature).toMetadata()
         }
     }
@@ -759,7 +921,15 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
     private fun buildContents(messages: List<UIMessage>, model: Model): JsonArray {
         return buildJsonArray {
             messages
-                .filter { it.role != MessageRole.SYSTEM && it.isValidToUpload() }
+                .filter { message ->
+                    message.role != MessageRole.SYSTEM && (
+                        message.isValidToUpload() ||
+                            message.parts.any { part ->
+                                part is UIMessagePart.Reasoning &&
+                                    (part.reasoning.isNotBlank() || part.googleThoughtSignature() != null)
+                            }
+                        )
+                }
                 .forEach { message ->
                     val parts = buildJsonArray {
                         for (part in message.parts) {
@@ -777,12 +947,39 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                                     })
                                 }
 
+                                is UIMessagePart.Reasoning -> {
+                                    val thoughtSignature = part.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature
+                                    if (part.reasoning.isBlank() && thoughtSignature == null) continue
+                                    add(buildJsonObject {
+                                        put("text", part.reasoning)
+                                        put("thought", true)
+                                        thoughtSignature?.let {
+                                            put("thoughtSignature", it)
+                                        }
+                                    })
+                                }
+
+                                is UIMessagePart.WebSearch -> {
+                                    val googleMetadata = part.metadataAs<GoogleThoughtMetadata>()
+                                    if (googleMetadata?.serverToolProtocol == GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL) {
+                                        val cleared = googleMetadata.thoughtSignatureCleared == true
+                                        val rawCall = googleMetadata.serverToolCall
+                                        val rawResult = googleMetadata.serverToolResult
+                                        val hasSignature = rawCall.hasGooglePartSignature() || rawResult.hasGooglePartSignature()
+                                        if (!cleared || hasSignature) {
+                                            rawCall?.let(::add)
+                                            rawResult?.let(::add)
+                                        }
+                                    }
+                                }
+
                                 is UIMessagePart.Image -> {
-                                    part.encodeBase64(false).onSuccess { base64Data ->
+                                    part.encodeBase64(withPrefix = true).onSuccess { encoded ->
+                                        val (mimeType, data) = encoded.extractInlineData("image/png")
                                         add(buildJsonObject {
                                             put("inlineData", buildJsonObject {
-                                                put("mimeType", "image/png")
-                                                put("data", base64Data.toGoogleInlineDataPayload())
+                                                put("mimeType", mimeType)
+                                                put("data", data)
                                             })
                                             part.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
                                                 put("thoughtSignature", it)
@@ -792,11 +989,12 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                                 }
 
                                 is UIMessagePart.Video -> {
-                                    part.encodeBase64(false).onSuccess { base64Data ->
+                                    part.encodeBase64(withPrefix = true).onSuccess { encoded ->
+                                        val (mimeType, data) = encoded.extractInlineData("video/mp4")
                                         add(buildJsonObject {
                                             put("inlineData", buildJsonObject {
-                                                put("mimeType", "video/mp4")
-                                                put("data", base64Data.toGoogleInlineDataPayload())
+                                                put("mimeType", mimeType)
+                                                put("data", data)
                                             })
                                             part.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
                                                 put("thoughtSignature", it)
@@ -806,11 +1004,12 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                                 }
 
                                 is UIMessagePart.Audio -> {
-                                    part.encodeBase64(false).onSuccess { base64Data ->
+                                    part.encodeBase64(withPrefix = true).onSuccess { encoded ->
+                                        val (mimeType, data) = encoded.extractInlineData("audio/mp3")
                                         add(buildJsonObject {
                                             put("inlineData", buildJsonObject {
-                                                put("mimeType", "audio/mp3")
-                                                put("data", base64Data.toGoogleInlineDataPayload())
+                                                put("mimeType", mimeType)
+                                                put("data", data)
                                             })
                                             part.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.let {
                                                 put("thoughtSignature", it)
@@ -827,8 +1026,11 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                                         }
                                     add(buildJsonObject {
                                         put("functionCall", buildJsonObject {
+                                            if (part.toolCallId.isNotBlank()) {
+                                                put("id", part.toolCallId)
+                                            }
                                             put("name", part.toolName)
-                                            put("args", json.parseToJsonElement(part.arguments))
+                                            put("args", parseToolCallArgs(part.arguments))
                                         })
                                         thoughtSignature?.let {
                                             put("thoughtSignature", it)
@@ -837,30 +1039,54 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                                 }
 
                                 is UIMessagePart.ToolResult -> {
-                                    add(buildJsonObject {
-                                        put("functionResponse", buildJsonObject {
-                                            put("name", part.toolName)
-                                            put("response", buildJsonObject {
-                                                put("result", part.contentForModelInput(model))
-                                            })
-                                        })
-                                    })
+                                    val encodedImages = mutableListOf<Pair<String, String>>()
+                                    val missingImageNotices = mutableListOf<String>()
                                     part.images
                                         .filter { it.includeInModel && Modality.IMAGE in model.inputModalities }
                                         .forEach { image ->
                                             image.encodeBase64ForToolResult(withPrefix = false).onSuccess { data ->
-                                                add(buildJsonObject {
-                                                    put("inlineData", buildJsonObject {
-                                                        put("mimeType", image.mimeType)
-                                                        put("data", data)
-                                                    })
-                                                })
+                                                encodedImages += image.mimeType to data
                                             }.onFailure {
-                                                add(buildJsonObject {
-                                                    put("text", "An image returned by ${part.toolName} is no longer available.")
-                                                })
+                                                missingImageNotices += "An image returned by ${part.toolName} is no longer available."
                                             }
                                         }
+                                    add(buildJsonObject {
+                                        put("functionResponse", buildJsonObject {
+                                            if (part.toolCallId.isNotBlank()) {
+                                                put("id", part.toolCallId)
+                                            }
+                                            put("name", part.toolName)
+                                            put("response", buildJsonObject {
+                                                put("result", part.contentForModelInput(model))
+                                                encodedImages.forEachIndexed { index, _ ->
+                                                    val refName = "media_ref_$index"
+                                                    put(refName, buildJsonObject {
+                                                        put("\$ref", refName)
+                                                    })
+                                                }
+                                                if (missingImageNotices.isNotEmpty()) {
+                                                    put(
+                                                        "missingImages",
+                                                        JsonPrimitive(missingImageNotices.joinToString("\n")),
+                                                    )
+                                                }
+                                            })
+                                            if (encodedImages.isNotEmpty()) {
+                                                putJsonArray("parts") {
+                                                    encodedImages.forEachIndexed { index, (mimeType, data) ->
+                                                        val refName = "media_ref_$index"
+                                                        add(buildJsonObject {
+                                                            put("inlineData", buildJsonObject {
+                                                                put("mimeType", mimeType)
+                                                                put("data", data)
+                                                                put("displayName", refName)
+                                                            })
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        })
+                                    })
                                 }
 
                                 else -> {
@@ -878,8 +1104,27 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
     }
 
-    private fun String.toGoogleInlineDataPayload(): String {
-        return substringAfter("base64,", this)
+    private fun parseToolCallArgs(arguments: String): JsonObject {
+        val parsed = arguments.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        }
+        return parsed as? JsonObject ?: buildJsonObject {}
+    }
+
+    private fun JsonObject?.hasGooglePartSignature(): Boolean {
+        if (this == null) return false
+        return !this["thoughtSignature"]?.jsonPrimitiveOrNull?.contentOrNull.isNullOrBlank() ||
+            !this["thought_signature"]?.jsonPrimitiveOrNull?.contentOrNull.isNullOrBlank()
+    }
+
+    private fun String.extractInlineData(defaultMimeType: String): Pair<String, String> {
+        if (startsWith("data:")) {
+            val header = substringAfter("data:").substringBefore(",", missingDelimiterValue = "")
+            val mimeType = header.substringBefore(";").takeIf { it.isNotBlank() } ?: defaultMimeType
+            val payload = substringAfter("base64,", missingDelimiterValue = substringAfter(",", this))
+            return mimeType to payload
+        }
+        return defaultMimeType to this
     }
 
     private fun parseUsageMeta(jsonObject: JsonObject?): TokenUsage? {
@@ -989,13 +1234,14 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
 
         val bodyStr = response.body.string()
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+        val bodyJson = json.parseToJsonElement(bodyStr) as? JsonObject
+            ?: error("Response is not a JSON object")
 
-        val predictions = bodyJson["predictions"]?.jsonArray ?: error("No predictions in response")
+        val predictions = bodyJson["predictions"] as? JsonArray ?: error("No predictions in response")
 
         val items = predictions.mapNotNull { prediction ->
-            val predictionObj = prediction.jsonObject
-            val bytesBase64Encoded = predictionObj["bytesBase64Encoded"]?.jsonPrimitive?.contentOrNull
+            val predictionObj = prediction as? JsonObject ?: return@mapNotNull null
+            val bytesBase64Encoded = predictionObj["bytesBase64Encoded"]?.jsonPrimitiveOrNull?.contentOrNull
 
             if (bytesBase64Encoded != null) {
                 ImageGenerationItem(
@@ -1081,15 +1327,18 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
         }
 
         val bodyStr = response.body.string()
-        val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
+        val bodyJson = json.parseToJsonElement(bodyStr) as? JsonObject
+            ?: error("Response is not a JSON object")
 
-        val candidates = bodyJson["candidates"]?.jsonArray ?: error("No candidates in response")
+        val candidates = bodyJson["candidates"] as? JsonArray ?: error("No candidates in response")
         val items = mutableListOf<ImageGenerationItem>()
         candidates.forEach { candidate ->
-            val parts = candidate.jsonObject["content"]?.jsonObject?.get("parts")?.jsonArray ?: return@forEach
+            val candidateObj = candidate as? JsonObject ?: return@forEach
+            val parts = (candidateObj["content"] as? JsonObject)?.get("parts") as? JsonArray ?: return@forEach
             parts.forEach { partEl ->
-                val part = partEl.jsonObject
-                val inlineData = part["inlineData"]?.jsonObject
+                val part = partEl as? JsonObject ?: return@forEach
+                if (part["thought"]?.jsonPrimitiveOrNull?.booleanOrNull == true) return@forEach
+                val inlineData = part["inlineData"] as? JsonObject
                 val data = inlineData?.get("data")?.jsonPrimitiveOrNull?.contentOrNull
                 val mimeType = inlineData?.get("mimeType")?.jsonPrimitiveOrNull?.contentOrNull ?: "image/png"
                 if (data != null) {
@@ -1158,13 +1407,14 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                 error("Failed to create embedding: ${response.code} $bodyStr")
             }
 
-            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-            val embedding = bodyJson["embedding"]?.jsonObject
+            val bodyJson = json.parseToJsonElement(bodyStr) as? JsonObject
+                ?: error("Embedding response is not a JSON object: $bodyStr")
+            val embedding = bodyJson["embedding"] as? JsonObject
                 ?: error("No embedding in response: $bodyStr")
-            val values = embedding["values"]?.jsonArray
+            val values = embedding["values"] as? JsonArray
                 ?: error("No values in embedding response: $bodyStr")
 
-            listOf(values.map { it.jsonPrimitive.content.toFloat() })
+            listOf(values.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull?.toFloatOrNull() })
         } else {
             // Batch embedding
             val requestBody = buildEmbeddingRequestBody(input = input, model = model)
@@ -1203,14 +1453,15 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
                 error("Failed to create batch embedding: ${response.code} $bodyStr")
             }
 
-            val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
-            val embeddings = bodyJson["embeddings"]?.jsonArray
+            val bodyJson = json.parseToJsonElement(bodyStr) as? JsonObject
+                ?: error("Batch embedding response is not a JSON object: $bodyStr")
+            val embeddings = bodyJson["embeddings"] as? JsonArray
                 ?: error("No embeddings in batch response: $bodyStr")
 
             embeddings.map { embeddingObj ->
-                val values = embeddingObj.jsonObject["values"]?.jsonArray
+                val values = (embeddingObj as? JsonObject)?.get("values") as? JsonArray
                     ?: error("No values in embedding")
-                values.map { it.jsonPrimitive.content.toFloat() }
+                values.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull?.toFloatOrNull() }
             }
         }
     }

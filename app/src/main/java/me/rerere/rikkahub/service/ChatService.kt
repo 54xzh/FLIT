@@ -69,7 +69,6 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
-import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ensureBuiltInSearchTool
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -93,6 +92,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationHandler
+import me.rerere.rikkahub.data.ai.requiresLocalToolResult
 import me.rerere.rikkahub.data.ai.shouldAutoContinueOnNetworkError
 import me.rerere.rikkahub.data.ai.AIRequestLogManager
 import me.rerere.rikkahub.data.ai.AIRequestSource
@@ -189,11 +189,38 @@ private const val CHAT_GENERATION_DONE_NOTIFICATION_ID = 1
 private const val FALLBACK_TITLE_MAX_CODE_POINTS = 15
 private const val OLDER_HISTORY_LOAD_BATCH_SIZE = 120
 private const val GENERATION_DRAFT_SAVE_INTERVAL_MS = 4_000L
-private const val META_ANTHROPIC_TYPE = "anthropic_type"
-private const val TYPE_SERVER_TOOL_USE = "server_tool_use"
-private const val CLAUDE_WEB_SEARCH_TOOL_NAME = "web_search"
-private const val GROK_WEB_SEARCH_TOOL_NAME = "web_search"
-private const val GROK_X_SEARCH_TOOL_NAME = "x_search"
+
+internal fun updateLatestFinishReasons(
+    current: Set<String>,
+    incoming: Set<String>,
+    isStepFinished: Boolean,
+): Set<String> = when {
+    isStepFinished -> incoming
+    incoming.isNotEmpty() -> incoming
+    else -> current
+}
+
+internal fun shouldAutoContinueForFinishReasons(finishReasons: Set<String>): Boolean {
+    if (finishReasons.isEmpty()) return false
+    return finishReasons.any { reason ->
+        when (reason.trim().lowercase(Locale.US)) {
+            "length",
+            "max_tokens",
+            "max_output_tokens",
+            "max_tokens_exceeded",
+            "token_limit_reached",
+            "incomplete" -> true
+            else -> false
+        }
+    }
+}
+
+internal fun shouldAutoResumeForPauseTurn(finishReasons: Set<String>): Boolean {
+    if (finishReasons.isEmpty()) return false
+    return finishReasons.any { reason ->
+        reason.trim().lowercase(Locale.US) == "pause_turn"
+    }
+}
 
 private val inputTransformers by lazy {
     listOf(
@@ -1466,22 +1493,8 @@ class ChatService(
             ?: javaClass.simpleName
     }
 
-    private fun UIMessagePart.ToolCall.requiresInterruptedToolResult(model: Model?): Boolean {
-        val isServerToolUseByMetadata = metadata
-            ?.get(META_ANTHROPIC_TYPE)
-            ?.jsonPrimitiveOrNull
-            ?.contentOrNull == TYPE_SERVER_TOOL_USE
-        if (isServerToolUseByMetadata) return false
-        if (model == null) return true
-
-        val isClaudeBuiltInWebSearchToolCall =
-            toolName == CLAUDE_WEB_SEARCH_TOOL_NAME &&
-                model.tools.contains(BuiltInTools.ClaudeWebSearch)
-        val isGrokBuiltInToolCall =
-            (toolName == GROK_WEB_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokWebSearch)) ||
-                (toolName == GROK_X_SEARCH_TOOL_NAME && model.tools.contains(BuiltInTools.GrokXSearch))
-        return !isClaudeBuiltInWebSearchToolCall && !isGrokBuiltInToolCall
-    }
+    private fun UIMessagePart.ToolCall.requiresInterruptedToolResult(model: Model?): Boolean =
+        requiresLocalToolResult(model)
 
     private fun resolveRuntimeModelForInterruptedToolCheck(
         settings: Settings,
@@ -3027,9 +3040,11 @@ class ChatService(
                 
                 when (chunk) {
                     is GenerationChunk.Messages -> {
-                        if (chunk.finishReasons.isNotEmpty()) {
-                            latestFinishReasons = chunk.finishReasons
-                        }
+                        latestFinishReasons = updateLatestFinishReasons(
+                            current = latestFinishReasons,
+                            incoming = chunk.finishReasons,
+                            isStepFinished = chunk.isStepFinished,
+                        )
                         val currentConversation = getConversationFlow(conversationId).value
                         val updatedConversation = currentConversation
                             .updateCurrentMessages(chunk.messages.withInteractiveOwners(existingMessageIds, assistant.id))
@@ -3226,30 +3241,8 @@ class ChatService(
         }
     }
 
-    private fun shouldAutoContinueForFinishReasons(finishReasons: Set<String>): Boolean {
-        if (finishReasons.isEmpty()) return false
-        return finishReasons.any { reason ->
-            when (reason.trim().lowercase(Locale.US)) {
-                "length",
-                "max_tokens",
-                "max_output_tokens",
-                "max_tokens_exceeded",
-                "token_limit_reached",
-                "incomplete" -> true
-                else -> false
-            }
-        }
-    }
-
     private fun shouldAutoContinueForNetworkError(throwable: Throwable): Boolean =
         throwable.shouldAutoContinueOnNetworkError()
-
-    private fun shouldAutoResumeForPauseTurn(finishReasons: Set<String>): Boolean {
-        if (finishReasons.isEmpty()) return false
-        return finishReasons.any { reason ->
-            reason.trim().lowercase(Locale.US) == "pause_turn"
-        }
-    }
 
     private fun resolveContinueCandidate(conversation: Conversation): ContinueCandidate? {
         val nodeIndex = conversation.messageNodes.lastIndex

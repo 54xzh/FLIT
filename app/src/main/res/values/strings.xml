@@ -3088,4 +3088,7 @@
     <string name="media_creation_page_nothing_to_save">No generated images in selected items</string>
     <string name="media_creation_page_saved_files">Saved %1$d image(s) to gallery</string>
     <string name="media_creation_page_saved_files_partial">Saved %1$d image(s), %2$d failed: %3$s</string>
+    <string name="generation_aborted_malformed_tool_call">Model interrupted tool call (%1$s). Please try again.</string>
+    <string name="generation_blocked_safety">Response was blocked by model safety policy (%1$s).</string>
+    <string name="generation_blocked_recitation">Response was stopped due to recitation filter (%1$s).</string>
 </resources>

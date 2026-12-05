@@ -77,12 +77,43 @@ data class UIMessage(
                                     metadata = mergeGooglePartMetadata(part.metadata, deltaPart.metadata),
                                 ) else part
                             }
+                        } else if (deltaPart.isStandaloneGoogleThoughtSignatureText()) {
+                            // Gemini 单独下发的 thoughtSignature-only 片段：优先挂到紧邻且尚无签名的文本或未结束思考上，
+                            // 不覆盖已有签名；否则作为独立空文本签名片段保留。
+                            val lastPart = acc.lastOrNull()
+                            when {
+                                lastPart is UIMessagePart.Text && lastPart.googleThoughtSignature() == null ->
+                                    acc.mapIndexed { index, part ->
+                                        if (index == acc.lastIndex && part is UIMessagePart.Text) {
+                                            part.copy(
+                                                metadata = mergeGooglePartMetadata(part.metadata, deltaPart.metadata),
+                                            )
+                                        } else part
+                                    }
+
+                                lastPart is UIMessagePart.Reasoning &&
+                                    lastPart.finishedAt == null &&
+                                    lastPart.googleThoughtSignature() == null ->
+                                    acc.mapIndexed { index, part ->
+                                        if (index == acc.lastIndex && part is UIMessagePart.Reasoning) {
+                                            part.copy(
+                                                metadata = mergeGooglePartMetadata(part.metadata, deltaPart.metadata),
+                                            )
+                                        } else part
+                                    }
+
+                                else -> acc + deltaPart
+                            }
                         } else {
-                            val existingTextPart =
-                                acc.find { it is UIMessagePart.Text } as? UIMessagePart.Text
+                            val existingTextIndex = acc.indexOfLast { part ->
+                                part is UIMessagePart.Text &&
+                                    part.metadata?.containsKey("interactionSteps") != true &&
+                                    !part.isStandaloneGoogleThoughtSignatureText()
+                            }
+                            val existingTextPart = acc.getOrNull(existingTextIndex) as? UIMessagePart.Text
                             if (existingTextPart != null) {
-                                acc.map { part ->
-                                    if (part is UIMessagePart.Text) {
+                                acc.mapIndexed { index, part ->
+                                    if (index == existingTextIndex && part is UIMessagePart.Text) {
                                         part.copy(
                                             text = existingTextPart.text + deltaPart.text,
                                             metadata = if (part.metadata?.containsKey("interactionSteps") == true || deltaPart.metadata?.containsKey("interactionSteps") == true)
@@ -367,9 +398,12 @@ data class UIMessage(
                 }
             }
             // Handle Reasoning End
-            if (parts.filterIsInstance<UIMessagePart.Reasoning>()
-                    .isNotEmpty() && delta.parts.filterIsInstance<UIMessagePart.Reasoning>()
-                    .isEmpty()
+            val hasOnlyStandaloneThoughtSignature = delta.parts.isNotEmpty() &&
+                delta.parts.all { it is UIMessagePart.Text && it.isStandaloneGoogleThoughtSignatureText() }
+            if (delta.parts.isNotEmpty() &&
+                !hasOnlyStandaloneThoughtSignature &&
+                parts.filterIsInstance<UIMessagePart.Reasoning>().isNotEmpty() &&
+                delta.parts.filterIsInstance<UIMessagePart.Reasoning>().isEmpty()
             ) {
                 newParts = newParts.map { part ->
                     if (part is UIMessagePart.Reasoning && part.finishedAt == null &&
@@ -510,8 +544,12 @@ data class UIMessage(
 
     fun getToolResults() = parts.filterIsInstance<UIMessagePart.ToolResult>()
 
-    fun isValidToUpload() = parts.any {
-        it !is UIMessagePart.Reasoning && it !is UIMessagePart.WebSearch
+    fun isValidToUpload() = parts.any { part ->
+        when (part) {
+            is UIMessagePart.Reasoning -> false
+            is UIMessagePart.WebSearch -> part.hasReplayableGoogleServerToolMetadata()
+            else -> true
+        }
     }
 
     inline fun <reified P : UIMessagePart> hasPart(): Boolean {
@@ -1106,6 +1144,7 @@ private fun UIMessage.hasProviderUploadableParts(): Boolean {
             is UIMessagePart.Document -> part.url.isNotBlank()
             is UIMessagePart.ToolCall -> true
             is UIMessagePart.ToolResult -> true
+            is UIMessagePart.WebSearch -> part.hasReplayableGoogleServerToolMetadata()
             else -> false
         }
     }
@@ -1206,9 +1245,12 @@ sealed class UIMessagePart {
         override var metadata: JsonObject? = null,
     ) : UIMessagePart() {
         fun merge(other: WebSearch): WebSearch {
+            val isGoogleSearch = callId.startsWith("google_interactions:") ||
+                hasReplayableGoogleServerToolMetadata() ||
+                other.hasReplayableGoogleServerToolMetadata()
             return copy(
-                callId = other.callId,
-                status = if (callId.startsWith("google_interactions:") && status in setOf(WebSearchStatus.Completed, WebSearchStatus.Failed) &&
+                callId = other.callId.ifBlank { callId },
+                status = if (isGoogleSearch && status in setOf(WebSearchStatus.Completed, WebSearchStatus.Failed) &&
                     other.status in setOf(WebSearchStatus.InProgress, WebSearchStatus.Searching)) status else other.status,
                 action = if (other.action == WebSearchAction.Unknown) action else other.action,
                 queries = other.queries.takeIf { it.isNotEmpty() } ?: queries,
@@ -1255,7 +1297,7 @@ sealed class UIMessagePart {
                 toolName = mergeStreamedToolName(toolName, other.toolName),
                 arguments = mergeStreamedArguments(arguments, other.arguments),
                 index = index ?: other.index,
-                metadata = if(other.metadata != null) other.metadata else metadata,
+                metadata = mergeGooglePartMetadata(metadata, other.metadata),
             )
         }
 
@@ -1414,7 +1456,11 @@ fun List<UIMessagePart>.toSortedMessageParts(): List<UIMessagePart> {
 
 /** 用户中止时只收尾 Gemini 的未完成搜索，保留已完成步骤和原始元数据。 */
 fun UIMessage.finishGoogleSearches(): UIMessage = copy(parts = parts.map { part ->
-    if (part is UIMessagePart.WebSearch && part.callId.startsWith("google_interactions:") &&
+    val isGoogleSearch = part is UIMessagePart.WebSearch && (
+        part.callId.startsWith("google_interactions:") ||
+            part.hasReplayableGoogleServerToolMetadata()
+        )
+    if (isGoogleSearch &&
         part.status in setOf(WebSearchStatus.InProgress, WebSearchStatus.Searching)) {
         part.copy(status = WebSearchStatus.Failed, finishedAt = Clock.System.now())
     } else part

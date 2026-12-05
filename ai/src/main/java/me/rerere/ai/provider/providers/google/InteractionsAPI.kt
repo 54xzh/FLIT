@@ -7,6 +7,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -52,11 +53,11 @@ import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.encodeBase64ForToolResult
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
-import me.rerere.ai.util.removeElements
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.toHeaders
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
+import me.rerere.common.http.sse.newEventSource
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -66,11 +67,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 import org.apache.commons.text.StringEscapeUtils
 import kotlin.uuid.Uuid
 
 private const val TAG = "InteractionsAPI"
+
+// Vertex 上的 Interactions API 只开放 global 和 us/eu 多区域，不支持 us-central1 这类单区域
+internal val VERTEX_INTERACTIONS_LOCATIONS = setOf("global", "us", "eu")
 
 
 class InteractionsAPI(
@@ -79,46 +82,56 @@ class InteractionsAPI(
     private val serviceAccountTokenProvider: ServiceAccountTokenProvider,
 ) {
 
-    private fun buildUrl(providerSetting: ProviderSetting.Google): HttpUrl {
+    internal fun buildUrl(providerSetting: ProviderSetting.Google): HttpUrl {
         return when {
             providerSetting.platform != GooglePlatform.AGENT_PLATFORM -> {
-                val key = keyRoulette.next(providerSetting)
-                "${providerSetting.baseUrl}/interactions".toHttpUrl()
-                    .newBuilder()
-                    .addQueryParameter("key", key)
-                    .build()
+                "${providerSetting.baseUrl.trimEnd('/')}/interactions".toHttpUrl()
             }
 
             providerSetting.agentPlatformMode == AgentPlatformMode.EXPRESS -> {
-                "https://aiplatform.googleapis.com/v1beta1/interactions".toHttpUrl()
+                "https://aiplatform.googleapis.com/v1/interactions".toHttpUrl()
                     .newBuilder()
                     .addQueryParameter("key", keyRoulette.next(providerSetting))
                     .build()
             }
 
             else -> {
-                "https://aiplatform.googleapis.com/v1beta1/projects/${providerSetting.projectId}/locations/${providerSetting.location}/interactions".toHttpUrl()
+                val location = providerSetting.location.trim().lowercase().ifBlank { "global" }
+                val host = if (location == "global") {
+                    "aiplatform.googleapis.com"
+                } else {
+                    "aiplatform.$location.rep.googleapis.com"
+                }
+                "https://$host/v1/projects/${providerSetting.projectId}/locations/$location/interactions".toHttpUrl()
             }
         }
     }
 
-    private suspend fun transformRequest(
+    internal suspend fun transformRequest(
         providerSetting: ProviderSetting.Google,
         request: Request
     ): Request {
-        return if (
-            providerSetting.platform == GooglePlatform.AGENT_PLATFORM &&
-            providerSetting.agentPlatformMode == AgentPlatformMode.STANDARD
-        ) {
-            val accessToken = serviceAccountTokenProvider.fetchAccessToken(
-                serviceAccountEmail = providerSetting.serviceAccountEmail.trim(),
-                privateKeyPem = StringEscapeUtils.unescapeJson(providerSetting.privateKey.trim()),
-            )
-            request.newBuilder()
-                .addHeader("Authorization", "Bearer $accessToken")
-                .build()
-        } else {
-            request.newBuilder().build()
+        return when {
+            providerSetting.platform != GooglePlatform.AGENT_PLATFORM -> {
+                val key = keyRoulette.next(providerSetting)
+                request.newBuilder()
+                    .header("x-goog-api-key", key)
+                    .build()
+            }
+
+            providerSetting.agentPlatformMode == AgentPlatformMode.STANDARD -> {
+                val accessToken = serviceAccountTokenProvider.fetchAccessToken(
+                    serviceAccountEmail = providerSetting.serviceAccountEmail.trim(),
+                    privateKeyPem = StringEscapeUtils.unescapeJson(providerSetting.privateKey.trim()),
+                )
+                request.newBuilder()
+                    .header("Authorization", "Bearer $accessToken")
+                    .build()
+            }
+
+            else -> {
+                request.newBuilder().build()
+            }
         }
     }
 
@@ -321,14 +334,14 @@ class InteractionsAPI(
             }
         }
 
-        val eventSource = EventSources.createFactory(client.configureClientWithProxy(providerSetting.proxy))
+        val eventSource = client.configureClientWithProxy(providerSetting.proxy)
             .newEventSource(request, listener)
 
         awaitClose {
             if (BuildConfig.DEBUG) Log.i(TAG, "[awaitClose] cancel eventSource")
             eventSource.cancel()
         }
-    }.buffer(Channel.UNLIMITED)
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
     internal fun parseStreamEventData(data: String): JsonObject? {
         if (data.trim() == "[DONE]") return null
@@ -347,13 +360,15 @@ class InteractionsAPI(
             put("stream", true)
         }
 
-        // System instruction
+        val outputsImage = Modality.IMAGE in params.model.outputModalities
+
+        // System instruction (omitted for image-output models per upstream)
         val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
         val systemText = systemMessage?.parts
             ?.filterIsInstance<UIMessagePart.Text>()
             ?.joinToString("\n") { it.text }
             ?.takeIf { it.isNotBlank() }
-        if (systemText != null) {
+        if (systemText != null && !outputsImage) {
             put("system_instruction", systemText)
         }
 
@@ -361,7 +376,7 @@ class InteractionsAPI(
         put("input", buildInputSteps(messages, params.model))
 
         // Generation Config
-        put("generation_config", buildJsonObject {
+        val generationConfig = buildJsonObject {
             if (params.temperature != null) put("temperature", params.temperature)
             if (params.topP != null) put("top_p", params.topP)
             if (params.maxTokens != null) put("max_output_tokens", params.maxTokens)
@@ -372,30 +387,34 @@ class InteractionsAPI(
                 }
                 put("thinking_summaries", "auto")
             }
-        })
+        }
+        if (generationConfig.isNotEmpty()) {
+            put("generation_config", generationConfig)
+        }
+
+        if (outputsImage) {
+            putJsonArray("response_format") {
+                add(buildJsonObject { put("type", "text") })
+                add(buildJsonObject { put("type", "image") })
+            }
+        }
 
         // Flat tools array containing both built-in tools and custom functions
         val hasCustomTools = params.tools.isNotEmpty() && params.model.abilities.contains(ModelAbility.TOOL)
-        val hasBuiltInTools = params.model.tools.isNotEmpty()
-        if (hasCustomTools || hasBuiltInTools) {
+        val builtInTools = params.model.tools.mapNotNull { builtInTool ->
+            when (builtInTool) {
+                BuiltInTools.Search -> "google_search"
+                BuiltInTools.UrlContext -> "url_context"
+                else -> null
+            }
+        }
+        if (hasCustomTools || builtInTools.isNotEmpty()) {
             putJsonArray("tools") {
                 // Built-in tools: { "type": "google_search" }
-                if (hasBuiltInTools) {
-                    params.model.tools.forEach { builtInTool ->
-                        when (builtInTool) {
-                            BuiltInTools.Search -> {
-                                add(buildJsonObject {
-                                    put("type", "google_search")
-                                })
-                            }
-                            BuiltInTools.UrlContext -> {
-                                add(buildJsonObject {
-                                    put("type", "url_context")
-                                })
-                            }
-                            else -> Unit
-                        }
-                    }
+                builtInTools.forEach { type ->
+                    add(buildJsonObject {
+                        put("type", type)
+                    })
                 }
                 // Custom function tools: { "type": "function", "name": ..., "description": ..., "parameters": ... }
                 if (hasCustomTools) {
@@ -404,19 +423,7 @@ class InteractionsAPI(
                             put("type", "function")
                             put("name", tool.name)
                             put("description", tool.description)
-                            put(
-                                "parameters",
-                                json.encodeToJsonElement(tool.parametersOrEmptyObject()).removeElements(
-                                    listOf(
-                                        "const",
-                                        "exclusiveMaximum",
-                                        "exclusiveMinimum",
-                                        "format",
-                                        "additionalProperties",
-                                        "enum"
-                                    )
-                                )
-                            )
+                            put("parameters", json.encodeToJsonElement(tool.parametersOrEmptyObject()))
                         })
                     }
                 }
@@ -443,13 +450,7 @@ class InteractionsAPI(
                                             }
                                         }
                                         is UIMessagePart.Image -> {
-                                            part.encodeBase64(false).onSuccess { base64Data ->
-                                                add(buildJsonObject {
-                                                    put("type", "image")
-                                                    put("data", base64Data.substringAfter("base64,"))
-                                                    put("mime_type", "image/png")
-                                                })
-                                            }
+                                            part.toInteractionImageContent()?.let { add(it) }
                                         }
                                         is UIMessagePart.Video -> {
                                             part.encodeBase64(false).onSuccess { base64Data ->
@@ -485,6 +486,22 @@ class InteractionsAPI(
                             val hasClearedSignatures = message.parts.any {
                                 it.metadataAs<GoogleThoughtMetadata>()?.thoughtSignatureCleared == true
                             }
+                            val toolCallIdByStepKey = mutableMapOf<Pair<String, Int>, String>()
+                            val toolCallArgsByStepKey = mutableMapOf<Pair<String, Int>, JsonObject>()
+                            message.parts.filterIsInstance<UIMessagePart.ToolCall>().forEach { toolCall ->
+                                val callId = toolCall.toolCallId.takeIf { it.isNotBlank() }
+                                val parsedArgs = toolCall.arguments.takeIf { it.isNotBlank() }?.let { raw ->
+                                    runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                                }
+                                toolCall.metadataAs<GoogleThoughtMetadata>()?.interactionSteps.orEmpty()
+                                    .filter { it.step["type"]?.jsonPrimitiveOrNull?.contentOrNull == "function_call" }
+                                    .forEach { interactionStep ->
+                                        val key = interactionStep.turnId to interactionStep.index
+                                        if (callId != null) toolCallIdByStepKey[key] = callId
+                                        if (parsedArgs != null) toolCallArgsByStepKey[key] = parsedArgs
+                                    }
+                            }
+
                             val indexedSteps = message.parts.flatMap {
                                 it.metadataAs<GoogleThoughtMetadata>()?.interactionSteps.orEmpty()
                             }.groupBy { it.turnId to it.index }.values.map { snapshots ->
@@ -492,34 +509,62 @@ class InteractionsAPI(
                             }
                             indexedSteps.groupBy { it.turnId }.values.forEach { turn ->
                                 val skippedCallIds = mutableSetOf<String>()
+                                val candidates = mutableListOf<JsonObject>()
                                 turn.sortedBy { it.index }.forEach { indexedStep ->
-                                    val step = indexedStep.step
+                                    val key = indexedStep.turnId to indexedStep.index
+                                    val step = reconcileFunctionCallStep(
+                                        step = indexedStep.step,
+                                        overrideId = toolCallIdByStepKey[key],
+                                        fallbackArgs = toolCallArgsByStepKey[key],
+                                    )
                                     if (shouldSkipInteractionStep(step, hasClearedSignatures, skippedCallIds)) {
                                         recordSkippedInteractionCallId(step, skippedCallIds)
                                     } else {
-                                        add(step)
+                                        candidates += step
                                     }
                                 }
+                                filterUnpairedServerToolSteps(candidates).forEach { add(it) }
                             }
+
                             val fallbackSkippedCallIds = mutableSetOf<String>()
-                            message.parts.forEach messagePart@ { part ->
+                            val fallbackCandidates = mutableListOf<Pair<Int, JsonObject>>()
+                            message.parts.forEachIndexed { partIndex, part ->
+                                val googleMetadata = part.metadataAs<GoogleThoughtMetadata>()
+                                if (!googleMetadata?.interactionSteps.isNullOrEmpty()) return@forEachIndexed
+                                val interactionStep = googleMetadata?.interactionStep ?: return@forEachIndexed
+                                val reconciled = if (part is UIMessagePart.ToolCall) {
+                                    val parsedArgs = part.arguments.takeIf { it.isNotBlank() }?.let { raw ->
+                                        runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                                    }
+                                    reconcileFunctionCallStep(
+                                        step = interactionStep,
+                                        overrideId = part.toolCallId.takeIf { it.isNotBlank() },
+                                        fallbackArgs = parsedArgs,
+                                    )
+                                } else {
+                                    interactionStep
+                                }
+                                // Interactions 的 thought 与内置工具步骤带有服务端签名，
+                                // 无状态续聊时必须逐字保留，不能按通用消息模型重新拼装；
+                                // 手动清除思考签名后跳过无签名的 thought 与内置服务端工具步骤，避免换渠道校验失败。
+                                if (shouldSkipInteractionStep(
+                                        step = reconciled,
+                                        hasClearedSignatures = hasClearedSignatures || googleMetadata.thoughtSignatureCleared == true,
+                                        skippedCallIds = fallbackSkippedCallIds,
+                                    )
+                                ) {
+                                    recordSkippedInteractionCallId(reconciled, fallbackSkippedCallIds)
+                                } else {
+                                    fallbackCandidates += partIndex to reconciled
+                                }
+                            }
+                            val pairedFallbackByPartIndex = filterUnpairedServerToolEntries(fallbackCandidates).toMap()
+
+                            message.parts.forEachIndexed messagePart@ { partIndex, part ->
                                 val googleMetadata = part.metadataAs<GoogleThoughtMetadata>()
                                 if (!googleMetadata?.interactionSteps.isNullOrEmpty()) return@messagePart
-                                val interactionStep = googleMetadata?.interactionStep
-                                if (interactionStep != null) {
-                                    // Interactions 的 thought 与内置工具步骤带有服务端签名，
-                                    // 无状态续聊时必须逐字保留，不能按通用消息模型重新拼装；
-                                    // 手动清除思考签名后跳过无签名的 thought 与内置服务端工具步骤，避免换渠道校验失败。
-                                    if (shouldSkipInteractionStep(
-                                            step = interactionStep,
-                                            hasClearedSignatures = hasClearedSignatures || googleMetadata.thoughtSignatureCleared == true,
-                                            skippedCallIds = fallbackSkippedCallIds,
-                                        )
-                                    ) {
-                                        recordSkippedInteractionCallId(interactionStep, fallbackSkippedCallIds)
-                                    } else {
-                                        add(interactionStep)
-                                    }
+                                if (googleMetadata?.interactionStep != null) {
+                                    pairedFallbackByPartIndex[partIndex]?.let { add(it) }
                                     return@messagePart
                                 }
 
@@ -553,7 +598,7 @@ class InteractionsAPI(
                                     }
 
                                     is UIMessagePart.Image -> {
-                                        part.toInteractionMediaContent(type = "image", fallbackMimeType = "image/png")
+                                        part.toInteractionImageContent()
                                             ?.let { content -> addModelOutputStep(content) }
                                     }
 
@@ -563,14 +608,20 @@ class InteractionsAPI(
                                     }
 
                                     is UIMessagePart.ToolCall -> {
+                                        val signature = part.metadataAs<GoogleThoughtMetadata>()
+                                            ?.thoughtSignature
+                                            ?.takeIf { it.isNotBlank() }
                                         add(buildJsonObject {
                                             put("type", "function_call")
                                             put("name", part.toolName)
                                             put("id", part.toolCallId.ifBlank { "call_${Uuid.random()}" })
                                             val argsJson = runCatching {
-                                                json.parseToJsonElement(part.arguments)
-                                            }.getOrDefault(buildJsonObject {})
+                                                json.parseToJsonElement(part.arguments.ifBlank { "{}" }) as? JsonObject
+                                            }.getOrNull() ?: buildJsonObject {}
                                             put("arguments", argsJson)
+                                            if (signature != null) {
+                                                put("signature", signature)
+                                            }
                                         })
                                     }
 
@@ -626,11 +677,45 @@ class InteractionsAPI(
         })
     }
 
-    private fun UIMessagePart.Image.toInteractionMediaContent(
-        type: String,
-        fallbackMimeType: String,
-    ): JsonObject? = toInteractionMediaContent(url, type, fallbackMimeType) {
-        encodeBase64(withPrefix = false).getOrNull()
+    private fun UIMessagePart.Image.toInteractionImageContent(): JsonObject? {
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            return buildJsonObject {
+                put("type", "image")
+                put("uri", url)
+            }
+        }
+        val encoded = if (url.startsWith("data:")) {
+            url
+        } else {
+            encodeBase64(withPrefix = true).getOrNull()
+        } ?: return null
+
+        if (encoded.startsWith("http://") || encoded.startsWith("https://")) {
+            return buildJsonObject {
+                put("type", "image")
+                put("uri", encoded)
+            }
+        }
+
+        val data = if (encoded.startsWith("data:")) {
+            encoded.substringAfter("base64,", missingDelimiterValue = "")
+        } else {
+            encoded
+        }
+        if (data.isBlank()) return null
+
+        val mimeType = if (encoded.startsWith("data:")) {
+            encoded.substringAfter("data:")
+                .substringBefore(";", missingDelimiterValue = "image/png")
+                .ifBlank { "image/png" }
+        } else {
+            "image/png"
+        }
+        return buildJsonObject {
+            put("type", "image")
+            put("data", data)
+            put("mime_type", mimeType)
+        }
     }
 
     private fun UIMessagePart.Audio.toInteractionMediaContent(
@@ -733,10 +818,14 @@ class InteractionsAPI(
             ?: usageObj["prompt_tokens"]?.jsonPrimitiveOrNull?.intOrNull
             ?: usageObj["promptTokenCount"]?.jsonPrimitiveOrNull?.intOrNull
             ?: 0
-        val completionTokens = usageObj["total_output_tokens"]?.jsonPrimitiveOrNull?.intOrNull
+        val outputTokens = usageObj["total_output_tokens"]?.jsonPrimitiveOrNull?.intOrNull
             ?: usageObj["completion_tokens"]?.jsonPrimitiveOrNull?.intOrNull
             ?: usageObj["candidatesTokenCount"]?.jsonPrimitiveOrNull?.intOrNull
             ?: 0
+        val thoughtTokens = usageObj["total_thought_tokens"]?.jsonPrimitiveOrNull?.intOrNull
+            ?: usageObj["thoughtsTokenCount"]?.jsonPrimitiveOrNull?.intOrNull
+            ?: 0
+        val completionTokens = outputTokens + thoughtTokens
         val cachedTokens = usageObj["total_cached_tokens"]?.jsonPrimitiveOrNull?.intOrNull
             ?: usageObj["cached_tokens"]?.jsonPrimitiveOrNull?.intOrNull
             ?: usageObj["cachedContentTokenCount"]?.jsonPrimitiveOrNull?.intOrNull
@@ -771,6 +860,71 @@ class InteractionsAPI(
             }
         }
         return false
+    }
+
+    private fun isServerToolCallType(type: String): Boolean =
+        type.endsWith("_call") && type != "function_call"
+
+    private fun isServerToolResultType(type: String): Boolean =
+        type.endsWith("_result") && type != "function_result"
+
+    private fun reconcileFunctionCallStep(
+        step: JsonObject,
+        overrideId: String?,
+        fallbackArgs: JsonObject?,
+    ): JsonObject {
+        if (step["type"]?.jsonPrimitiveOrNull?.contentOrNull != "function_call") return step
+        val existingId = step["id"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+        val existingCallId = step["call_id"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+        val updatedId = (overrideId ?: existingId ?: existingCallId)?.takeIf { it != existingId }
+        val existingArgs = step["arguments"] as? JsonObject
+        val updatedArgs = fallbackArgs?.takeIf { it.isNotEmpty() && (existingArgs == null || existingArgs.isEmpty()) }
+        if (updatedId == null && updatedArgs == null) return step
+        return JsonObject(step.toMutableMap().apply {
+            updatedId?.let { put("id", JsonPrimitive(it)) }
+            updatedArgs?.let { put("arguments", it) }
+        })
+    }
+
+    private fun filterUnpairedServerToolSteps(steps: List<JsonObject>): List<JsonObject> =
+        filterUnpairedServerToolEntries(steps.mapIndexed { idx, step -> idx to step }).map { it.second }
+
+    private fun filterUnpairedServerToolEntries(
+        entries: List<Pair<Int, JsonObject>>,
+    ): List<Pair<Int, JsonObject>> {
+        val callKeys = mutableSetOf<Pair<String, String>>()
+        val resultKeys = mutableSetOf<Pair<String, String>>()
+        entries.forEach { (_, step) ->
+            val type = step["type"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@forEach
+            when {
+                isServerToolCallType(type) -> {
+                    val callId = step["id"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                    if (callId != null) callKeys += (type.removeSuffix("_call") to callId)
+                }
+
+                isServerToolResultType(type) -> {
+                    val callId = step["call_id"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                    if (callId != null) resultKeys += (type.removeSuffix("_result") to callId)
+                }
+            }
+        }
+        val validPairs = callKeys intersect resultKeys
+        return entries.filter { (_, step) ->
+            val type = step["type"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@filter true
+            when {
+                isServerToolCallType(type) -> {
+                    val callId = step["id"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                    callId != null && (type.removeSuffix("_call") to callId) in validPairs
+                }
+
+                isServerToolResultType(type) -> {
+                    val callId = step["call_id"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                    callId != null && (type.removeSuffix("_result") to callId) in validPairs
+                }
+
+                else -> true
+            }
+        }
     }
 
     private fun recordSkippedInteractionCallId(

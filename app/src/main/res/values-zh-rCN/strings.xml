@@ -3011,4 +3011,7 @@
   <string name="media_creation_page_nothing_to_save">选中的项目没有可保存的图片</string>
   <string name="media_creation_page_saved_files">已保存 %1$d 张图片到相册</string>
   <string name="media_creation_page_saved_files_partial">已保存 %1$d 张图片，%2$d 张失败：%3$s</string>
+  <string name="generation_aborted_malformed_tool_call">模型中断了工具调用（%1$s），请重试</string>
+  <string name="generation_blocked_safety">回复已被模型安全策略拦截（%1$s）</string>
+  <string name="generation_blocked_recitation">回复因版权或引用限制被中止（%1$s）</string>
 </resources>

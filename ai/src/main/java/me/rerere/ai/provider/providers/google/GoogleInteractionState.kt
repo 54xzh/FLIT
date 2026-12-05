@@ -32,6 +32,8 @@ internal open class GoogleInteractionState {
     private val createdAt = mutableMapOf<Int, Instant>()
     private val emittedThoughts = mutableMapOf<Int, String>()
     private val argumentFragments = mutableMapOf<Int, String>()
+    private val emittedFunctionArgs = mutableMapOf<Int, String>()
+    private val functionCallIds = mutableMapOf<Int, String>()
     private val emittedContents = mutableMapOf<Int, JsonArray>()
     private data class DisplaySegment(val id: String, val createdAt: Instant)
     private val thoughtSegments = mutableMapOf<Int, DisplaySegment>()
@@ -44,7 +46,14 @@ internal open class GoogleInteractionState {
     private val failedSearches = mutableSetOf<String>()
 
     val currentStepType: String? get() = currentIndex?.let { steps[it]?.string("type") }
-    val currentFunctionCallId: String? get() = currentIndex?.let { steps[it]?.let { step -> step.string("call_id") ?: step.string("id") } }
+    val currentFunctionCallId: String?
+        get() = currentIndex?.let { index ->
+            functionCallIds[index]
+                ?: steps[index]?.let { step ->
+                    step.string("call_id")?.takeIf { it.isNotBlank() }
+                        ?: step.string("id")?.takeIf { it.isNotBlank() }
+                }
+        }
     val currentFunctionName: String? get() = currentIndex?.let { steps[it]?.string("name") }
 
     fun consume(event: JsonObject, eventType: String?): Pair<List<UIMessagePart>, List<UIMessageAnnotation>> {
@@ -57,7 +66,7 @@ internal open class GoogleInteractionState {
             ?: if (payload != null) {
                 payload.string("id")?.let { id -> steps.entries.firstOrNull { it.value.string("id") == id }?.key }
                     ?: ((steps.keys.maxOrNull() ?: -1) + 1)
-            } else currentIndex
+            } else currentIndex ?: if (delta != null) ((steps.keys.maxOrNull() ?: -1) + 1) else null
         if (index != null && (payload != null || delta != null || type == "step.stop")) {
             currentIndex = index
             createdAt.getOrPut(index) { Clock.System.now() }
@@ -103,19 +112,55 @@ internal open class GoogleInteractionState {
                         collectCitations(step["content"])
                     }
                     "function_call" -> {
-                        val args = if (delta != null) {
-                            delta.string("partial_arguments") ?: delta.string("arguments")
-                                ?: (delta["arguments"] as? JsonObject)?.toString().orEmpty()
-                        } else if (payload != null && index !in stopped) {
-                            when (val arguments = step["arguments"]) {
-                                is JsonObject -> arguments.takeIf { it.isNotEmpty() }?.toString().orEmpty()
-                                is JsonPrimitive -> arguments.contentOrNull.orEmpty()
-                                else -> ""
+                        val (callId, updatedStep) = ensureFunctionCallId(index, step)
+                        val emitted = emittedFunctionArgs[index].orEmpty()
+                        val args = when {
+                            delta != null -> {
+                                val stringFragment = delta.string("partial_arguments") ?: delta.string("arguments")
+                                when {
+                                    stringFragment != null -> {
+                                        if (stringFragment.isEmpty() ||
+                                            (emitted.isNotEmpty() && argumentFragments[index] == stringFragment && emitted == stringFragment)
+                                        ) {
+                                            ""
+                                        } else {
+                                            emittedFunctionArgs[index] = emitted + stringFragment
+                                            stringFragment
+                                        }
+                                    }
+
+                                    else -> {
+                                        val objArgs = (delta["arguments"] as? JsonObject)
+                                            ?.takeIf { it.isNotEmpty() }
+                                            ?.toString()
+                                            .orEmpty()
+                                        if (objArgs.isNotEmpty() && emitted.isEmpty()) {
+                                            emittedFunctionArgs[index] = objArgs
+                                            objArgs
+                                        } else ""
+                                    }
+                                }
                             }
-                        } else ""
+
+                            payload != null && emitted.isEmpty() -> {
+                                val initialArgs = when (val arguments = updatedStep["arguments"]) {
+                                    is JsonObject -> arguments.takeIf { it.isNotEmpty() }?.toString().orEmpty()
+                                    is JsonPrimitive -> arguments.contentOrNull
+                                        ?.takeIf { it.isNotBlank() && it != "{}" }
+                                        .orEmpty()
+                                    else -> ""
+                                }
+                                if (initialArgs.isNotEmpty()) {
+                                    emittedFunctionArgs[index] = initialArgs
+                                }
+                                initialArgs
+                            }
+
+                            else -> ""
+                        }
                         parts += UIMessagePart.ToolCall(
-                            toolCallId = step.string("call_id") ?: step.string("id").orEmpty(),
-                            toolName = step.string("name").orEmpty(),
+                            toolCallId = callId,
+                            toolName = updatedStep.string("name").orEmpty(),
                             arguments = args,
                             metadata = metadata(index),
                         )
@@ -154,11 +199,50 @@ internal open class GoogleInteractionState {
         }
     }
 
+    private fun ensureFunctionCallId(index: Int, step: JsonObject): Pair<String, JsonObject> {
+        val resolvedId = functionCallIds[index]
+            ?: step.string("call_id")?.takeIf { it.isNotBlank() }
+            ?: step.string("id")?.takeIf { it.isNotBlank() }
+            ?: "$turnId:tool-$index"
+        functionCallIds[index] = resolvedId
+        val updatedStep = if (step.string("id") != resolvedId) {
+            JsonObject(step + ("id" to JsonPrimitive(resolvedId)))
+        } else {
+            step
+        }
+        if (updatedStep !== step) {
+            steps[index] = updatedStep
+        }
+        return resolvedId to updatedStep
+    }
+
+    private fun inferStepType(delta: JsonObject): String {
+        val deltaType = delta.string("type")
+        return when (deltaType) {
+            "thought_summary", "thought_signature" -> "thought"
+            "arguments_delta" -> "function_call"
+            "text", "image", "audio", "text_annotation_delta" -> "model_output"
+            null -> when {
+                delta.containsKey("partial_arguments") || delta.containsKey("arguments") -> "function_call"
+                delta.containsKey("signature") || delta.containsKey("thought_signature") -> "thought"
+                else -> "model_output"
+            }
+            else -> deltaType
+        }
+    }
+
     private fun applyDelta(index: Int, delta: JsonObject) {
-        var step = steps[index] ?: return
+        // 容忍缺失的 step.start：根据 delta 类型推断 step 类型，避免静默丢弃增量
+        var step = steps[index] ?: buildJsonObject {
+            put("type", inferStepType(delta))
+        }
+        if (step.string("type").isNullOrBlank()) {
+            step = JsonObject(step + ("type" to JsonPrimitive(inferStepType(delta))))
+        }
         when (step.string("type")) {
             "thought" -> {
-                val signature = delta.string("signature") ?: delta.string("thought_signature")
+                val signature = (delta.string("signature") ?: delta.string("thought_signature"))
+                    ?.takeIf { it.isNotBlank() }
                 if (signature != null) step = JsonObject(step + ("signature" to JsonPrimitive(signature)))
                 val summary = delta["content"] ?: delta["summary"] ?: delta["thought_summary"]
                     ?: delta.string("text")?.let { buildJsonObject { put("type", "text"); put("text", it) } }
@@ -177,6 +261,9 @@ internal open class GoogleInteractionState {
                 }
             }
             "model_output" -> {
+                val signature = (delta.string("signature") ?: delta.string("thought_signature"))
+                    ?.takeIf { it.isNotBlank() }
+                if (signature != null) step = JsonObject(step + ("signature" to JsonPrimitive(signature)))
                 val contents = (step["content"] as? JsonArray).orEmpty().toMutableList()
                 val type = delta.string("type") ?: "text"
                 if (type == "text_annotation_delta") {
@@ -206,21 +293,46 @@ internal open class GoogleInteractionState {
                 step = JsonObject(step + ("content" to JsonArray(contents)))
             }
             "function_call" -> {
-                step = mergeObject(step, JsonObject(delta.filterKeys {
-                    it != "type" && it != "arguments" && it != "partial_arguments"
-                }))
+                val nonArgFields = delta.filterKeys {
+                    it != "type" && it != "arguments" && it != "partial_arguments" &&
+                        it != "signature" && it != "thought_signature"
+                }
+                if (nonArgFields.isNotEmpty()) {
+                    step = mergeObject(step, JsonObject(nonArgFields))
+                }
+                val signature = (delta.string("signature") ?: delta.string("thought_signature"))
+                    ?.takeIf { it.isNotBlank() }
+                if (signature != null) {
+                    step = JsonObject(step + ("signature" to JsonPrimitive(signature)))
+                }
                 val fragment = delta.string("partial_arguments") ?: delta.string("arguments")
                 if (fragment != null) {
                     val accumulated = argumentFragments[index].orEmpty() + fragment
                     argumentFragments[index] = accumulated
                     val args = runCatching { json.parseToJsonElement(accumulated) }.getOrNull()
                     if (args is JsonObject) step = JsonObject(step + ("arguments" to args))
-                } else step = mergeObject(step, JsonObject(delta.filterKeys { it != "type" }))
+                } else {
+                    val argsObject = delta["arguments"] as? JsonObject
+                    if (argsObject != null && argsObject.isNotEmpty()) {
+                        val existingArgs = step["arguments"] as? JsonObject
+                        val mergedArgs = if (existingArgs != null) mergeObject(existingArgs, argsObject) else argsObject
+                        step = JsonObject(step + ("arguments" to mergedArgs))
+                    }
+                }
             }
             else -> {
                 val result = delta["result"] as? JsonArray
-                val incoming = JsonObject(delta.filterKeys { it != "type" && it != "result" })
-                step = mergeObject(step, incoming)
+                val incoming = delta.filterKeys {
+                    it != "type" && it != "result" && it != "signature" && it != "thought_signature"
+                }
+                if (incoming.isNotEmpty()) {
+                    step = mergeObject(step, JsonObject(incoming))
+                }
+                val signature = (delta.string("signature") ?: delta.string("thought_signature"))
+                    ?.takeIf { it.isNotBlank() }
+                if (signature != null) {
+                    step = JsonObject(step + ("signature" to JsonPrimitive(signature)))
+                }
                 if (result != null) {
                     val existing = (step["result"] as? JsonArray).orEmpty()
                     step = JsonObject(step + ("result" to JsonArray((existing + result).distinct())))
@@ -295,6 +407,10 @@ internal open class GoogleInteractionState {
             createdAt = related.keys.minOrNull()?.let { createdAt[it] } ?: Clock.System.now(),
             finishedAt = if (failed || complete) Clock.System.now() else null,
             metadata = GoogleThoughtMetadata(
+                thoughtSignature = (step.string("signature") ?: step.string("thought_signature"))?.takeIf { it.isNotBlank() }
+                    ?: related.values.firstNotNullOfOrNull {
+                        (it.string("signature") ?: it.string("thought_signature"))?.takeIf { sig -> sig.isNotBlank() }
+                    },
                 interactionStep = step,
                 interactionSteps = related.map { (idx, raw) -> GoogleInteractionStep(turnId, idx, raw, revisions[idx] ?: 0) },
             ).toMetadata(),
@@ -304,7 +420,7 @@ internal open class GoogleInteractionState {
     private fun metadata(index: Int): JsonObject {
         val step = steps[index] ?: JsonObject(emptyMap())
         return GoogleThoughtMetadata(
-            thoughtSignature = step.string("signature") ?: step.string("thought_signature"),
+            thoughtSignature = (step.string("signature") ?: step.string("thought_signature"))?.takeIf { it.isNotBlank() },
             interactionStep = step,
             interactionSteps = listOf(GoogleInteractionStep(turnId, index, step, revisions[index] ?: 0)),
         ).toMetadata()
@@ -334,9 +450,17 @@ private fun summaryText(element: JsonElement?): String = when (element) {
     else -> ""
 }
 
+private val NON_BLANK_PROTECTED_KEYS = setOf("id", "call_id", "name", "signature", "thought_signature")
+
 private fun mergeObject(old: JsonObject, incoming: JsonObject): JsonObject = JsonObject(old.toMutableMap().apply {
     incoming.forEach { (key, value) ->
         val previous = this[key]
+        if (key in NON_BLANK_PROTECTED_KEYS &&
+            value is JsonPrimitive && value.isString && value.content.isBlank() &&
+            previous is JsonPrimitive && previous.isString && previous.content.isNotBlank()
+        ) {
+            return@forEach
+        }
         this[key] = if (previous is JsonObject && value is JsonObject) mergeObject(previous, value) else value
     }
 })

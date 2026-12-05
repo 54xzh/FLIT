@@ -3078,4 +3078,7 @@
   <string name="media_creation_page_nothing_to_save">所選項目沒有可儲存的圖片</string>
   <string name="media_creation_page_saved_files">已將 %1$d 張圖片儲存至相簿</string>
   <string name="media_creation_page_saved_files_partial">已儲存 %1$d 張圖片，%2$d 張失敗：%3$s</string>
+  <string name="generation_aborted_malformed_tool_call">模型中斷了工具呼叫（%1$s），請重試</string>
+  <string name="generation_blocked_safety">回覆已被模型安全策略攔截（%1$s）</string>
+  <string name="generation_blocked_recitation">回覆因版權或引用限制被中止（%1$s）</string>
 </resources>

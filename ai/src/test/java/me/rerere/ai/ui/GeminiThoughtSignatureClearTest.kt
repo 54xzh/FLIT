@@ -170,12 +170,83 @@ class GeminiThoughtSignatureClearTest {
 
         assertEquals(3, contents.size)
         val modelParts = contents[1].jsonObject["parts"]!!.jsonArray
-        assertEquals(2, modelParts.size)
+        assertEquals(3, modelParts.size)
+        // Reasoning part is replayed without its cleared thoughtSignature
+        assertEquals("Need weather and time", modelParts[0].jsonObject["text"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("true", modelParts[0].jsonObject["thought"]?.jsonPrimitive?.contentOrNull)
+        assertFalse(modelParts[0].jsonObject.containsKey("thoughtSignature"))
         assertEquals(
             GOOGLE_SKIP_THOUGHT_SIGNATURE_VALIDATOR,
-            modelParts[0].jsonObject["thoughtSignature"]?.jsonPrimitive?.contentOrNull,
+            modelParts[1].jsonObject["thoughtSignature"]?.jsonPrimitive?.contentOrNull,
         )
-        assertFalse(modelParts[1].jsonObject.containsKey("thoughtSignature"))
+        assertFalse(modelParts[2].jsonObject.containsKey("thoughtSignature"))
+    }
+
+    @Test
+    fun `clearGeminiThoughtSignatures strips signatures from generateContent server tool parts`() {
+        val provider = GoogleProvider(OkHttpClient())
+        val buildContentsMethod = GoogleProvider::class.java.getDeclaredMethod(
+            "buildContents",
+            List::class.java,
+            Model::class.java,
+        ).apply { isAccessible = true }
+
+        val toolCallPart = buildJsonObject {
+            put("thoughtSignature", "server-call-sig")
+            put("toolCall", buildJsonObject {
+                put("id", "sc_1")
+                put("toolType", "GOOGLE_SEARCH_WEB")
+                put("args", buildJsonObject {
+                    put("queries", buildJsonArray { add(JsonPrimitive("Gemini 3")) })
+                })
+            })
+        }
+        val toolResponsePart = buildJsonObject {
+            put("thoughtSignature", "server-result-sig")
+            put("toolResponse", buildJsonObject {
+                put("id", "sc_1")
+                put("toolType", "GOOGLE_SEARCH_WEB")
+                put("response", buildJsonObject { put("ok", true) })
+            })
+        }
+        val message = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.WebSearch(
+                    callId = "sc_1",
+                    status = WebSearchStatus.Completed,
+                    action = WebSearchAction.Search,
+                    queries = listOf("Gemini 3"),
+                    metadata = GoogleThoughtMetadata(
+                        serverToolProtocol = GOOGLE_GENERATE_CONTENT_SERVER_TOOL_PROTOCOL,
+                        serverToolCall = toolCallPart,
+                        serverToolResult = toolResponsePart,
+                    ).toMetadata(),
+                ),
+                UIMessagePart.Text("Answer after search"),
+            ),
+        )
+
+        assertTrue(message.hasGeminiThoughtSignature())
+        val (cleaned, cleared) = message.clearGeminiThoughtSignatures()
+        assertTrue(cleared)
+        assertFalse(cleaned.hasGeminiThoughtSignature())
+
+        val cleanedSearch = cleaned.parts.filterIsInstance<UIMessagePart.WebSearch>().single()
+        assertEquals(listOf("Gemini 3"), cleanedSearch.queries)
+        val cleanedMeta = cleanedSearch.metadataAs<GoogleThoughtMetadata>()
+        assertEquals(true, cleanedMeta?.thoughtSignatureCleared)
+        assertFalse(cleanedMeta?.serverToolCall?.containsKey("thoughtSignature") == true)
+        assertFalse(cleanedMeta?.serverToolResult?.containsKey("thoughtSignature") == true)
+
+        val contents = buildContentsMethod.invoke(
+            provider,
+            listOf(UIMessage.user("Search"), cleaned),
+            Model(modelId = "gemini-3-pro-preview"),
+        ) as JsonArray
+        val modelParts = contents[1].jsonObject["parts"]!!.jsonArray
+        assertEquals(1, modelParts.size)
+        assertEquals("Answer after search", modelParts.single().jsonObject["text"]?.jsonPrimitive?.contentOrNull)
     }
 
     @Test

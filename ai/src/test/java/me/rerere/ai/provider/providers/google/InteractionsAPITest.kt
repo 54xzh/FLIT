@@ -1,5 +1,6 @@
 package me.rerere.ai.provider.providers.google
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -10,12 +11,17 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.AgentPlatformMode
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.GooglePlatform
+import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.vertex.ServiceAccountTokenProvider
 import me.rerere.ai.ui.GoogleThoughtMetadata
@@ -24,11 +30,15 @@ import me.rerere.ai.ui.WebSearchStatus
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishGoogleSearches
 import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.json
 import me.rerere.ai.util.KeyRoulette
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -810,9 +820,11 @@ class InteractionsAPITest {
             """{"event_type":"step.start","index":0,"step":{"type":"model_output"}}""",
             """{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"先查资料"}}""",
             """{"event_type":"step.start","index":1,"step":{"type":"google_search_call","id":"s1","arguments":{"queries":["资料"]}}}""",
+            """{"event_type":"step.start","index":2,"step":{"type":"google_search_result","call_id":"s1"}}""",
+            """{"event_type":"step.stop","index":2}""",
             """{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"查完整理"}}""",
-            """{"event_type":"step.start","index":2,"step":{"type":"model_output"}}""",
-            """{"event_type":"step.delta","index":2,"delta":{"type":"text","text":"最终回答"}}""",
+            """{"event_type":"step.start","index":3,"step":{"type":"model_output"}}""",
+            """{"event_type":"step.delta","index":3,"delta":{"type":"text","text":"最终回答"}}""",
         )
         val visible = message.parts.filterNot { it is UIMessagePart.Text && it.text.isEmpty() }
         assertEquals("先查资料", (visible[0] as UIMessagePart.Text).text)
@@ -820,8 +832,11 @@ class InteractionsAPITest {
         assertEquals("查完整理", (visible[2] as UIMessagePart.Text).text)
         assertEquals("最终回答", (visible[3] as UIMessagePart.Text).text)
         val replay = interactionsAPI.buildRequestBody(listOf(message), TextGenerationParams(model = Model(modelId = "gemini-4-argon")), true)["input"]?.jsonArray ?: error("Missing input")
-        assertEquals(3, replay.size)
+        assertEquals(4, replay.size)
         assertEquals("先查资料查完整理", replay[0].jsonObject["content"]?.jsonArray?.single()?.jsonObject?.get("text")?.jsonPrimitive?.content)
+        assertEquals("google_search_call", replay[1].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("google_search_result", replay[2].jsonObject["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("最终回答", replay[3].jsonObject["content"]?.jsonArray?.single()?.jsonObject?.get("text")?.jsonPrimitive?.content)
     }
 
     @Test
@@ -837,5 +852,385 @@ class InteractionsAPITest {
         val replay = interactionsAPI.buildRequestBody(listOf(message), TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")), true)["input"]?.jsonArray ?: error("Missing input")
         assertEquals(2, replay.size)
         assertEquals("https://example.com", replay[1].jsonObject["content"]?.jsonArray?.single()?.jsonObject?.get("annotations")?.jsonArray?.single()?.jsonObject?.get("url")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `buildUrl and transformRequest use x-goog-api-key for Gemini API and regional v1 hosts for Vertex`() = runBlocking {
+        val geminiSetting = ProviderSetting.Google(
+            platform = GooglePlatform.GEMINI,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta/",
+            apiKey = "secret-gemini-key",
+        )
+        val geminiUrl = interactionsAPI.buildUrl(geminiSetting)
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/interactions", geminiUrl.toString())
+        assertNull(geminiUrl.queryParameter("key"))
+
+        val authedGeminiRequest = interactionsAPI.transformRequest(
+            providerSetting = geminiSetting,
+            request = Request.Builder().url(geminiUrl).build(),
+        )
+        assertEquals("secret-gemini-key", authedGeminiRequest.header("x-goog-api-key"))
+
+        val vertexBase = ProviderSetting.Google(
+            platform = GooglePlatform.AGENT_PLATFORM,
+            agentPlatformMode = AgentPlatformMode.STANDARD,
+            projectId = "my-project",
+        )
+        assertEquals(
+            "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/interactions",
+            interactionsAPI.buildUrl(vertexBase.copy(location = "global")).toString(),
+        )
+        assertEquals(
+            "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/interactions",
+            interactionsAPI.buildUrl(vertexBase.copy(location = " GLOBAL ")).toString(),
+        )
+        assertEquals(
+            "https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/interactions",
+            interactionsAPI.buildUrl(vertexBase.copy(location = "us")).toString(),
+        )
+        assertEquals(
+            "https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/interactions",
+            interactionsAPI.buildUrl(vertexBase.copy(location = " US ")).toString(),
+        )
+        assertEquals(
+            "https://aiplatform.eu.rep.googleapis.com/v1/projects/my-project/locations/eu/interactions",
+            interactionsAPI.buildUrl(vertexBase.copy(location = "eu")).toString(),
+        )
+
+        val expressSetting = ProviderSetting.Google(
+            platform = GooglePlatform.AGENT_PLATFORM,
+            agentPlatformMode = AgentPlatformMode.EXPRESS,
+            apiKey = "express-key",
+        )
+        val expressUrl = interactionsAPI.buildUrl(expressSetting)
+        assertEquals("express-key", expressUrl.queryParameter("key"))
+
+        assertEquals(setOf("global", "us", "eu"), VERTEX_INTERACTIONS_LOCATIONS)
+        assertFalse("us-central1" in VERTEX_INTERACTIONS_LOCATIONS)
+    }
+
+    @Test
+    fun `buildRequestBody preserves JSON Schema keywords like enum const format and additionalProperties`() {
+        val schema = InputSchema.Obj(
+            properties = buildJsonObject {
+                put("unit", buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray {
+                        add(JsonPrimitive("celsius"))
+                        add(JsonPrimitive("fahrenheit"))
+                    })
+                })
+                put("version", buildJsonObject {
+                    put("const", "v2")
+                })
+                put("date", buildJsonObject {
+                    put("type", "string")
+                    put("format", "date")
+                })
+                put("extra", buildJsonObject {
+                    put("type", "object")
+                    put("additionalProperties", false)
+                })
+            },
+            required = listOf("unit"),
+        )
+        val body = interactionsAPI.buildRequestBody(
+            messages = listOf(UIMessage.user("Weather in Paris")),
+            params = TextGenerationParams(
+                model = Model(modelId = "gemini-3.8-flash", abilities = listOf(ModelAbility.TOOL)),
+                tools = listOf(
+                    Tool(
+                        name = "get_weather",
+                        description = "Get weather",
+                        parameters = { schema },
+                        execute = { it },
+                    )
+                ),
+            ),
+            stream = true,
+        )
+
+        val paramsObj = body["tools"]?.jsonArray?.single()?.jsonObject?.get("parameters")?.jsonObject
+        val properties = paramsObj?.get("properties")?.jsonObject
+        assertEquals(
+            listOf("celsius", "fahrenheit"),
+            properties?.get("unit")?.jsonObject?.get("enum")?.jsonArray?.map { it.jsonPrimitive.content },
+        )
+        assertEquals("v2", properties?.get("version")?.jsonObject?.get("const")?.jsonPrimitive?.contentOrNull)
+        assertEquals("date", properties?.get("date")?.jsonObject?.get("format")?.jsonPrimitive?.contentOrNull)
+        assertEquals(false, properties?.get("extra")?.jsonObject?.get("additionalProperties")?.jsonPrimitive?.booleanOrNull)
+    }
+
+    @Test
+    fun `buildRequestBody omits tools array when model only has non-Google built-in tools`() {
+        val body = interactionsAPI.buildRequestBody(
+            messages = listOf(UIMessage.user("Hi")),
+            params = TextGenerationParams(
+                model = Model(
+                    modelId = "gemini-3.8-flash",
+                    tools = setOf(BuiltInTools.ClaudeWebSearch, BuiltInTools.GrokWebSearch),
+                ),
+            ),
+            stream = true,
+        )
+
+        assertFalse(body.containsKey("tools"))
+    }
+
+    @Test
+    fun `image output model omits system_instruction and requests text and image response_format`() {
+        val body = interactionsAPI.buildRequestBody(
+            messages = listOf(
+                UIMessage(role = MessageRole.SYSTEM, parts = listOf(UIMessagePart.Text("ignored"))),
+                UIMessage.user("Draw a cat"),
+            ),
+            params = TextGenerationParams(
+                model = Model(
+                    modelId = "gemini-3.1-flash-image",
+                    outputModalities = listOf(Modality.TEXT, Modality.IMAGE),
+                ),
+            ),
+            stream = true,
+        )
+
+        assertFalse(body.containsKey("system_instruction"))
+        assertFalse(body.containsKey("generation_config"))
+        assertEquals(
+            listOf("text", "image"),
+            body["response_format"]?.jsonArray?.map { it.jsonObject["type"]?.jsonPrimitive?.contentOrNull },
+        )
+    }
+
+    @Test
+    fun `user image upload preserves actual mime_type and supports http and https URIs`() {
+        val body = interactionsAPI.buildRequestBody(
+            messages = listOf(
+                UIMessage(
+                    role = MessageRole.USER,
+                    parts = listOf(
+                        UIMessagePart.Image("data:image/jpeg;base64,AAAA"),
+                        UIMessagePart.Image("https://example.com/cat.webp"),
+                        UIMessagePart.Image("http://example.com/dog.png"),
+                    ),
+                )
+            ),
+            params = TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")),
+            stream = false,
+        )
+
+        val content = body["input"]?.jsonArray?.single()?.jsonObject?.get("content")?.jsonArray
+            ?: error("Missing content")
+        assertEquals(3, content.size)
+        assertEquals("image/jpeg", content[0].jsonObject["mime_type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("AAAA", content[0].jsonObject["data"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("https://example.com/cat.webp", content[1].jsonObject["uri"]?.jsonPrimitive?.contentOrNull)
+        assertNull(content[1].jsonObject["data"])
+        assertEquals("http://example.com/dog.png", content[2].jsonObject["uri"]?.jsonPrimitive?.contentOrNull)
+        assertNull(content[2].jsonObject["data"])
+    }
+
+    @Test
+    fun `parseUsage includes total_thought_tokens in completionTokens`() {
+        val tracker = InteractionsAPI.StepContextTracker()
+        val chunk = interactionsAPI.parseStreamMessageChunk(
+            jsonData = buildJsonObject {
+                put("event_type", "interaction.completed")
+                put("interaction", buildJsonObject {
+                    put("id", "v1_usage")
+                    put("status", "completed")
+                    put("usage", buildJsonObject {
+                        put("total_input_tokens", 11)
+                        put("total_output_tokens", 90)
+                        put("total_thought_tokens", 245)
+                        put("total_cached_tokens", 2)
+                        put("total_tokens", 346)
+                    })
+                })
+            },
+            eventType = "interaction.completed",
+            modelId = "gemini-3.8-flash",
+            rawResponse = "",
+            stepTracker = tracker,
+        )
+        assertNotNull(chunk?.usage)
+        assertEquals(11, chunk?.usage?.promptTokens)
+        assertEquals(335, chunk?.usage?.completionTokens)
+        assertEquals(2, chunk?.usage?.cachedTokens)
+        assertEquals(346, chunk?.usage?.totalTokens)
+
+        val nonStream = interactionsAPI.parseNonStreamResponse(
+            bodyJson = buildJsonObject {
+                put("id", "int_usage")
+                put("status", "completed")
+                put("steps", buildJsonArray {})
+                put("usage", buildJsonObject {
+                    put("total_input_tokens", 10)
+                    put("total_output_tokens", 5)
+                    put("total_thought_tokens", 3)
+                    put("total_tokens", 18)
+                })
+            },
+            modelId = "gemini-3.8-flash",
+            rawResponse = "",
+        )
+        assertEquals(8, nonStream.usage?.completionTokens)
+    }
+
+    @Test
+    fun `missing step_start does not drop thought text or function_call deltas`() {
+        val message = parseEvents(
+            """{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Thinking without start."}}}""",
+            """{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-no-start"}}""",
+            """{"event_type":"step.stop","index":0}""",
+            """{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Hello without start."}}""",
+            """{"event_type":"step.stop","index":1}""",
+            """{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","name":"get_weather","arguments":"{\"city\":"}}""",
+            """{"event_type":"step.delta","index":2,"delta":{"type":"arguments_delta","arguments":"\"Tokyo\"}","signature":"fc-sig"}}""",
+            """{"event_type":"step.stop","index":2}""",
+        )
+
+        val reasoning = message.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+        assertEquals("Thinking without start.", reasoning.reasoning)
+        assertEquals("sig-no-start", reasoning.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature)
+
+        val text = message.parts.filterIsInstance<UIMessagePart.Text>().filter { it.text.isNotEmpty() }.single()
+        assertEquals("Hello without start.", text.text)
+
+        val call = message.parts.filterIsInstance<UIMessagePart.ToolCall>().single()
+        assertTrue(call.toolCallId.isNotBlank())
+        assertEquals("get_weather", call.toolName)
+        assertEquals("""{"city":"Tokyo"}""", call.arguments)
+        assertEquals("fc-sig", call.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature)
+        val storedStep = call.metadataAs<GoogleThoughtMetadata>()?.interactionSteps?.single()?.step
+        assertEquals(call.toolCallId, storedStep?.get("id")?.jsonPrimitive?.contentOrNull)
+        assertEquals("Tokyo", storedStep?.get("arguments")?.jsonObject?.get("city")?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun `function_call without id gets stable fallback id so streaming arguments_delta do not split and replay matches`() {
+        val message = parseEvents(
+            """{"event_type":"step.start","index":0,"step":{"type":"function_call","name":"search_docs","arguments":{}}}""",
+            """{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"query\":\"kotlin"}}""",
+            """{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":" coroutines\"}"}}""",
+            """{"event_type":"step.stop","index":0}""",
+        )
+
+        val calls = message.parts.filterIsInstance<UIMessagePart.ToolCall>()
+        assertEquals(1, calls.size)
+        val call = calls.single()
+        assertTrue(call.toolCallId.isNotBlank())
+        assertTrue(call.toolCallId.endsWith(":tool-0"))
+        assertEquals("""{"query":"kotlin coroutines"}""", call.arguments)
+
+        val toolResultMessage = UIMessage(
+            role = MessageRole.TOOL,
+            parts = listOf(
+                UIMessagePart.ToolResult(
+                    toolCallId = call.toolCallId,
+                    toolName = call.toolName,
+                    content = JsonPrimitive("ok"),
+                    arguments = buildJsonObject { put("query", "kotlin coroutines") },
+                )
+            ),
+        )
+        val input = interactionsAPI.buildRequestBody(
+            messages = listOf(UIMessage.user("find docs"), message, toolResultMessage),
+            params = TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")),
+            stream = false,
+        )["input"]?.jsonArray ?: error("Missing input")
+
+        val replayedCall = input[1].jsonObject
+        val replayedResult = input[2].jsonObject
+        assertEquals("function_call", replayedCall["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("function_result", replayedResult["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(call.toolCallId, replayedCall["id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(call.toolCallId, replayedResult["call_id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(
+            "kotlin coroutines",
+            replayedCall["arguments"]?.jsonObject?.get("query")?.jsonPrimitive?.contentOrNull,
+        )
+    }
+
+    @Test
+    fun `function_call handles initial non-empty arguments and stop snapshot without duplicating or losing arguments`() {
+        val fromStart = parseEvents(
+            """{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"fc_start","name":"ping","arguments":{"host":"example.com"}}}""",
+            """{"event_type":"step.stop","index":0,"step":{"type":"function_call","id":"fc_start","name":"ping","arguments":{"host":"example.com"},"signature":"sig_start"}}""",
+        )
+        val startCall = fromStart.parts.filterIsInstance<UIMessagePart.ToolCall>().single()
+        assertEquals("""{"host":"example.com"}""", startCall.arguments)
+        assertEquals("sig_start", startCall.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature)
+
+        val fromStopOnly = parseEvents(
+            """{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"fc_stop","name":"ping","arguments":{}}}""",
+            """{"event_type":"step.stop","index":0,"step":{"type":"function_call","id":"fc_stop","name":"ping","arguments":{"host":"delayed.com"}}}""",
+        )
+        val stopCall = fromStopOnly.parts.filterIsInstance<UIMessagePart.ToolCall>().single()
+        assertEquals("""{"host":"delayed.com"}""", stopCall.arguments)
+    }
+
+    @Test
+    fun `unpaired server tool calls and orphan results are not replayed`() {
+        val message = parseEvents(
+            """{"event_type":"step.start","index":0,"step":{"type":"google_search_call","id":"paired","arguments":{"queries":["ok"]},"signature":"sig-call"}}""",
+            """{"event_type":"step.start","index":1,"step":{"type":"google_search_result","call_id":"paired","signature":"sig-res"}}""",
+            """{"event_type":"step.stop","index":1}""",
+            """{"event_type":"step.start","index":2,"step":{"type":"google_search_call","id":"interrupted","arguments":{"queries":["cut off"]}}}""",
+            """{"event_type":"step.start","index":3,"step":{"type":"url_context_call","id":"url_interrupted","arguments":{"urls":["https://example.com"]}}}""",
+            """{"event_type":"step.start","index":4,"step":{"type":"google_search_result","call_id":"missing_call"}}""",
+            """{"event_type":"step.stop","index":4}""",
+            """{"event_type":"step.start","index":5,"step":{"type":"model_output"}}""",
+            """{"event_type":"step.delta","index":5,"delta":{"type":"text","text":"Answer"}}""",
+        )
+
+        val input = interactionsAPI.buildRequestBody(
+            messages = listOf(message),
+            params = TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")),
+            stream = false,
+        )["input"]?.jsonArray ?: error("Missing input")
+
+        assertEquals(
+            listOf("google_search_call", "google_search_result", "model_output"),
+            input.map { it.jsonObject["type"]?.jsonPrimitive?.contentOrNull },
+        )
+        assertEquals("paired", input[0].jsonObject["id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("paired", input[1].jsonObject["call_id"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun `replayed function_call id reconciles with downstream updated ToolCall toolCallId`() {
+        val streamed = parseEvents(
+            """{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"original_id","name":"lookup","arguments":{}}}""",
+            """{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"q\":\"test\"}","signature":"fc-sig"}}""",
+            """{"event_type":"step.stop","index":0}""",
+        )
+        val updatedAssistant = streamed.copy(
+            parts = streamed.parts.map { part ->
+                if (part is UIMessagePart.ToolCall) part.copy(toolCallId = "gen_override_42") else part
+            }
+        )
+        val toolResult = UIMessage(
+            role = MessageRole.TOOL,
+            parts = listOf(
+                UIMessagePart.ToolResult(
+                    toolCallId = "gen_override_42",
+                    toolName = "lookup",
+                    content = JsonPrimitive("done"),
+                    arguments = buildJsonObject { put("q", "test") },
+                )
+            ),
+        )
+
+        val input = interactionsAPI.buildRequestBody(
+            messages = listOf(UIMessage.user("go"), updatedAssistant, toolResult),
+            params = TextGenerationParams(model = Model(modelId = "gemini-3.8-flash")),
+            stream = false,
+        )["input"]?.jsonArray ?: error("Missing input")
+
+        val replayedCall = input[1].jsonObject
+        val replayedResult = input[2].jsonObject
+        assertEquals("gen_override_42", replayedCall["id"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("fc-sig", replayedCall["signature"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("gen_override_42", replayedResult["call_id"]?.jsonPrimitive?.contentOrNull)
     }
 }
