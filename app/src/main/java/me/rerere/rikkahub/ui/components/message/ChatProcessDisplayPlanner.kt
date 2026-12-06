@@ -4,11 +4,13 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isStandaloneInterruptedAppContextMarker
+import me.rerere.ai.ui.stripInterruptedAppContextForDisplay
 import me.rerere.rikkahub.data.model.MessageNode
 
 internal data class ChatProcessDisplayPlan(
     val prefixedProcessPartsByIndex: Map<Int, List<UIMessagePart>> = emptyMap(),
     val prefixedDisplaySegmentsByIndex: Map<Int, List<List<UIMessagePart>>> = emptyMap(),
+    val trailingDisplaySegmentsByIndex: Map<Int, List<List<UIMessagePart>>> = emptyMap(),
     val standaloneProcessSegmentsByIndex: Map<Int, List<List<UIMessagePart>>> = emptyMap(),
     val standaloneAssistantOwnerIndexByIndex: Map<Int, Int> = emptyMap(),
     val visibleTrailingProcessOwnerIndexes: Set<Int> = emptySet(),
@@ -44,7 +46,7 @@ internal fun UIMessage.processDisplayParts(): List<UIMessagePart> {
 internal fun UIMessage.hasRenderableNonProcessParts(): Boolean {
     return parts.any { part ->
         when (part) {
-            is UIMessagePart.Text -> part.text.isNotBlank()
+            is UIMessagePart.Text -> part.text.stripInterruptedAppContextForDisplay().isNotBlank()
             is UIMessagePart.Image -> part.url.isNotBlank()
             is UIMessagePart.Video -> part.url.isNotBlank()
             is UIMessagePart.Audio -> part.url.isNotBlank()
@@ -85,6 +87,7 @@ internal fun planChatProcessDisplay(
 ): ChatProcessDisplayPlan {
     val prefixedProcessPartsByIndex = mutableMapOf<Int, List<UIMessagePart>>()
     val prefixedDisplaySegmentsByIndex = mutableMapOf<Int, List<List<UIMessagePart>>>()
+    val trailingDisplaySegmentsByIndex = mutableMapOf<Int, List<List<UIMessagePart>>>()
     val standaloneProcessSegmentsByIndex = mutableMapOf<Int, List<List<UIMessagePart>>>()
     val standaloneAssistantOwnerIndexByIndex = mutableMapOf<Int, Int>()
     val visibleTrailingProcessOwnerIndexes = linkedSetOf<Int>()
@@ -100,17 +103,60 @@ internal fun planChatProcessDisplay(
         pendingProcessSegments.clear()
     }
 
-    fun flushStandalone(isTrailingProcessGroup: Boolean = false) {
+    fun findPrecedingVisibleAssistantIndex(beforeIndex: Int): Int? {
+        for (i in beforeIndex - 1 downTo 0) {
+            if (i in hiddenNodeIndexes) continue
+            val msg = nodes[i].currentMessage
+            return if (msg.role == MessageRole.ASSISTANT) i else null
+        }
+        return null
+    }
+
+    fun flushStandalone(
+        isTrailingProcessGroup: Boolean = false,
+        forceOwnerVisible: Boolean = false,
+    ) {
         if (pendingNodeIndexes.isEmpty() || pendingProcessParts.isEmpty()) return
         val anchorIndex = pendingNodeIndexes.last()
-        val assistantOwnerIndex = pendingNodeIndexes
-            .asReversed()
-            .firstOrNull { nodes[it].currentMessage.role == MessageRole.ASSISTANT }
+        val assistantOwnerPos = pendingNodeIndexes.indexOfLast {
+            nodes[it].currentMessage.role == MessageRole.ASSISTANT
+        }
+        val assistantOwnerIndex = assistantOwnerPos.takeIf { it >= 0 }?.let { pendingNodeIndexes[it] }
+
+        // 待处理段仅含 TOOL 节点（无 ASSISTANT owner）且紧邻可见助手消息时，
+        // 直接挂到该助手消息的尾部展示段，避免前条消息的 ToolCall 被隐藏且 ToolResult 孤立漂浮。
+        if (assistantOwnerIndex == null) {
+            val precedingAssistantIndex = findPrecedingVisibleAssistantIndex(pendingNodeIndexes.first())
+            if (precedingAssistantIndex != null) {
+                val existingTrailing = trailingDisplaySegmentsByIndex[precedingAssistantIndex].orEmpty()
+                trailingDisplaySegmentsByIndex[precedingAssistantIndex] =
+                    existingTrailing + pendingProcessSegments.toList()
+                hiddenNodeIndexes += pendingNodeIndexes
+                clearPending()
+                return
+            }
+        }
+
         if (
-            keepTrailingProcessOwnerVisible &&
-            isTrailingProcessGroup &&
+            (forceOwnerVisible || (keepTrailingProcessOwnerVisible && isTrailingProcessGroup)) &&
             assistantOwnerIndex != null
         ) {
+            val leadingSegments = pendingProcessSegments.subList(0, assistantOwnerPos).toList()
+            val trailingSegments = pendingProcessSegments.subList(
+                assistantOwnerPos + 1,
+                pendingProcessSegments.size,
+            ).toList()
+            if (leadingSegments.isNotEmpty()) {
+                val existingLeading = prefixedDisplaySegmentsByIndex[assistantOwnerIndex].orEmpty()
+                prefixedDisplaySegmentsByIndex[assistantOwnerIndex] = existingLeading + leadingSegments
+                val existingLeadingParts = prefixedProcessPartsByIndex[assistantOwnerIndex].orEmpty()
+                prefixedProcessPartsByIndex[assistantOwnerIndex] =
+                    existingLeadingParts + leadingSegments.flatten()
+            }
+            if (trailingSegments.isNotEmpty()) {
+                val existingTrailing = trailingDisplaySegmentsByIndex[assistantOwnerIndex].orEmpty()
+                trailingDisplaySegmentsByIndex[assistantOwnerIndex] = existingTrailing + trailingSegments
+            }
             visibleTrailingProcessOwnerIndexes += assistantOwnerIndex
             hiddenNodeIndexes += pendingNodeIndexes.filter { it != assistantOwnerIndex }
             clearPending()
@@ -130,12 +176,29 @@ internal fun planChatProcessDisplay(
         if (message.isStandaloneInterruptedAppContextMarker()) {
             // 标记位于工具过程之后。先收束待处理节点，否则 clearPending 会让
             // 工具调用和工具结果重新作为独立消息卡片渲染，并各自显示工具栏。
-            flushStandalone(isTrailingProcessGroup = true)
+            // 历史已结束的打断轮次始终固定为 owner 可见，避免后续新消息 loading 切换时来回跳变。
+            val hasLaterNonMarkerNode = ((index + 1) until nodes.size).any { laterIndex ->
+                !nodes[laterIndex].currentMessage.isStandaloneInterruptedAppContextMarker()
+            }
+            flushStandalone(
+                isTrailingProcessGroup = true,
+                forceOwnerVisible = hasLaterNonMarkerNode,
+            )
             hiddenNodeIndexes += index
             clearPending()
             return@forEachIndexed
         }
         if (message.isProcessOnlyDisplayMessage()) {
+            if (message.role == MessageRole.ASSISTANT && pendingProcessParts.isNotEmpty()) {
+                val pendingAssistantOwner = pendingNodeIndexes
+                    .asReversed()
+                    .asSequence()
+                    .map { nodes[it].currentMessage }
+                    .firstOrNull { it.role == MessageRole.ASSISTANT }
+                if (pendingAssistantOwner != null && !pendingAssistantOwner.hasSameSpeakerIdentity(message)) {
+                    flushStandalone()
+                }
+            }
             val processParts = message.processDisplayParts()
             pendingNodeIndexes += index
             pendingProcessParts += processParts
@@ -175,7 +238,11 @@ internal fun planChatProcessDisplay(
         if (index in hiddenNodeIndexes) return@forEach
 
         val message = nodes[index].currentMessage
-        if (message.role != MessageRole.ASSISTANT || !message.hasRenderableNonProcessParts()) {
+        val isVisibleTrailingProcessOwner = index in visibleTrailingProcessOwnerIndexes
+        if (
+            message.role != MessageRole.ASSISTANT ||
+            (!message.hasRenderableNonProcessParts() && !isVisibleTrailingProcessOwner)
+        ) {
             pendingAssistantIndex = null
             pendingAssistantMessage = null
             pendingAssistantDisplaySegments = emptyList()
@@ -197,12 +264,16 @@ internal fun planChatProcessDisplay(
 
         pendingAssistantIndex = index
         pendingAssistantMessage = message
-        pendingAssistantDisplaySegments = prefixedDisplaySegmentsByIndex[index].orEmpty() + listOf(message.parts)
+        pendingAssistantDisplaySegments =
+            prefixedDisplaySegmentsByIndex[index].orEmpty() +
+                listOf(message.parts) +
+                trailingDisplaySegmentsByIndex[index].orEmpty()
     }
 
     return ChatProcessDisplayPlan(
         prefixedProcessPartsByIndex = prefixedProcessPartsByIndex,
         prefixedDisplaySegmentsByIndex = prefixedDisplaySegmentsByIndex,
+        trailingDisplaySegmentsByIndex = trailingDisplaySegmentsByIndex,
         standaloneProcessSegmentsByIndex = standaloneProcessSegmentsByIndex,
         standaloneAssistantOwnerIndexByIndex = standaloneAssistantOwnerIndexByIndex,
         visibleTrailingProcessOwnerIndexes = visibleTrailingProcessOwnerIndexes,

@@ -41,16 +41,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -62,6 +70,7 @@ import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.registry.ModelRegistry
@@ -96,17 +105,41 @@ fun ChatMessageReasoning(
 ) {
     var expandState by remember { mutableStateOf(ReasoningCardState.Collapsed) }
     val scrollState = rememberScrollState()
+    val density = LocalDensity.current
+    val previewBottomThresholdPx = with(density) { 12.dp.roundToPx() }
+    val previewReattachMinDownwardDragPx = with(density) { 8.dp.toPx() }
+    var previewUserDetached by remember { mutableStateOf(false) }
+    var isPreviewUserTouching by remember { mutableStateOf(false) }
+    var sawPreviewScrollTowardBottom by remember { mutableStateOf(false) }
+    var accumulatedPreviewDownwardDragPx by remember { mutableStateOf(0f) }
     val settings = LocalSettings.current
     val effectiveDisplay = remember(settings) { settings.getEffectiveDisplaySetting() }
     val loading = reasoning.finishedAt == null
     val isGemini = model != null && ModelRegistry.GEMINI_SERIES.match(model.modelId)
 
-    LaunchedEffect(reasoning.reasoning, loading) {
+    val previewNestedScrollConnection = remember(previewReattachMinDownwardDragPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    if (available.y > 0f) {
+                        previewUserDetached = true
+                        sawPreviewScrollTowardBottom = false
+                        accumulatedPreviewDownwardDragPx = 0f
+                    } else {
+                        accumulatedPreviewDownwardDragPx += -available.y
+                        if (accumulatedPreviewDownwardDragPx >= previewReattachMinDownwardDragPx) {
+                            sawPreviewScrollTowardBottom = true
+                        }
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    LaunchedEffect(loading, effectiveDisplay.autoCloseThinking) {
         if (loading) {
             if (!expandState.expanded) expandState = ReasoningCardState.Preview
-            if (!isGemini) {
-                scrollState.animateScrollTo(scrollState.maxValue)
-            }
         } else {
             if (expandState.expanded) {
                 expandState = if (effectiveDisplay.autoCloseThinking) {
@@ -114,6 +147,60 @@ fun ChatMessageReasoning(
                 } else {
                     ReasoningCardState.Expanded
                 }
+            }
+        }
+    }
+
+    LaunchedEffect(loading, expandState, isGemini) {
+        if (!loading || expandState != ReasoningCardState.Preview || isGemini) {
+            previewUserDetached = false
+            sawPreviewScrollTowardBottom = false
+            accumulatedPreviewDownwardDragPx = 0f
+            return@LaunchedEffect
+        }
+
+        var lastScrollValue = scrollState.value
+        snapshotFlow {
+            Triple(
+                isPreviewUserTouching,
+                scrollState.isScrollInProgress,
+                scrollState.value to scrollState.maxValue,
+            )
+        }.collect { (touching, scrolling, position) ->
+            val (value, max) = position
+            val movedUp = value < lastScrollValue
+            lastScrollValue = value
+
+            if (scrolling && movedUp) {
+                previewUserDetached = true
+                sawPreviewScrollTowardBottom = false
+                accumulatedPreviewDownwardDragPx = 0f
+                return@collect
+            }
+
+            if (!touching && !scrolling) {
+                val atBottom = max != Int.MAX_VALUE && max - value <= previewBottomThresholdPx
+                if (previewUserDetached && sawPreviewScrollTowardBottom && atBottom) {
+                    previewUserDetached = false
+                }
+                sawPreviewScrollTowardBottom = false
+                accumulatedPreviewDownwardDragPx = 0f
+            }
+        }
+    }
+
+    LaunchedEffect(loading, expandState, isGemini) {
+        if (!loading || expandState != ReasoningCardState.Preview || isGemini) return@LaunchedEffect
+
+        snapshotFlow {
+            Triple(
+                scrollState.maxValue,
+                previewUserDetached,
+                isPreviewUserTouching || scrollState.isScrollInProgress,
+            )
+        }.collectLatest { (max, detached, userInteracting) ->
+            if (!detached && !userInteracting && max != Int.MAX_VALUE && scrollState.value < max) {
+                scrollState.animateScrollTo(max)
             }
         }
     }
@@ -297,6 +384,19 @@ fun ChatMessageReasoning(
                                             }
                                         }
                                         .heightIn(max = 100.dp)
+                                        .pointerInput(Unit) {
+                                            try {
+                                                awaitPointerEventScope {
+                                                    while (true) {
+                                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                        isPreviewUserTouching = event.changes.any { it.pressed }
+                                                    }
+                                                }
+                                            } finally {
+                                                isPreviewUserTouching = false
+                                            }
+                                        }
+                                        .nestedScroll(previewNestedScrollConnection)
                                         .verticalScroll(scrollState)
                                 } else {
                                     it

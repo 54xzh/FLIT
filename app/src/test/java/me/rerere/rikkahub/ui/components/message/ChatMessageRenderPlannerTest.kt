@@ -207,4 +207,32 @@ class ChatMessageRenderPlannerTest {
         }
     }
 
+    @Test
+    fun `blank text between reasoning and tool call does not split process group`() {
+        val reasoning = UIMessagePart.Reasoning("先思考")
+        val toolCall = UIMessagePart.ToolCall("call_1", "search_web", "{}")
+
+        val blocksWithEmptyText = buildMessageRenderBlocks(
+            leadingProcessParts = emptyList(),
+            parts = listOf(reasoning, UIMessagePart.Text(""), toolCall),
+        )
+        assertEquals(
+            listOf(MessageRenderBlock.ProcessGroup(listOf(reasoning, toolCall))),
+            blocksWithEmptyText,
+        )
+
+        val blocksWithInterruptedMarkerText = buildMessageRenderBlocks(
+            leadingProcessParts = emptyList(),
+            parts = listOf(
+                reasoning,
+                UIMessagePart.Text("\n\n<app_context>The user stopped the output.</app_context>"),
+                toolCall,
+            ),
+        )
+        assertEquals(
+            listOf(MessageRenderBlock.ProcessGroup(listOf(reasoning, toolCall))),
+            blocksWithInterruptedMarkerText,
+        )
+    }
+
 }

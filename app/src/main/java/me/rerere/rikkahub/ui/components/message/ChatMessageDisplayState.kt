@@ -40,15 +40,20 @@ internal class ChatMessageDisplayState(
 internal fun buildChatMessageDisplayState(
     message: UIMessage,
     leadingDisplaySegments: List<List<UIMessagePart>>,
+    trailingDisplaySegments: List<List<UIMessagePart>> = emptyList(),
     workspaceFileReferenceContext: WorkspaceFileReferenceContext? = null,
 ): ChatMessageDisplayState {
-    val displaySegments = leadingDisplaySegments.filter { it.isNotEmpty() } + listOf(message.parts)
+    val displaySegments = buildList {
+        leadingDisplaySegments.forEach { if (it.isNotEmpty()) add(it) }
+        add(message.parts)
+        trailingDisplaySegments.forEach { if (it.isNotEmpty()) add(it) }
+    }
     val renderBlocks = buildMessageRenderBlocksFromSegments(
         segments = displaySegments,
         workspaceFileReferenceContext = workspaceFileReferenceContext,
         workspaceFileReferenceEntryScope = message.id.toString(),
     )
-    val displayMessage = if (leadingDisplaySegments.isEmpty()) {
+    val displayMessage = if (leadingDisplaySegments.isEmpty() && trailingDisplaySegments.isEmpty()) {
         message
     } else {
         message.copy(parts = displaySegments.flatten())

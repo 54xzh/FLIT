@@ -611,6 +611,35 @@ class MessageTest {
     }
 
     @Test
+    fun `finalizeInterruptedGenerationMessages settles pending tool approval and ask user parts`() {
+        val messages = listOf(
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("帮我操作"))),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.ToolCall("call_1", "sandbox_shell", """{"command":"ls"}"""),
+                    UIMessagePart.ToolApproval("call_1", "sandbox_shell", ToolApprovalState.Pending),
+                    UIMessagePart.AskUser(
+                        toolCallId = "call_2",
+                        question = "继续吗？",
+                        options = listOf("是", "否"),
+                        state = AskUserState.Pending,
+                    ),
+                ),
+            ),
+        )
+
+        val result = messages.finalizeInterruptedGenerationMessages(
+            reason = InterruptedGenerationReason.UserCancelled,
+        )
+        val assistant = result.first { it.role == MessageRole.ASSISTANT }
+        val approval = assistant.parts.filterIsInstance<UIMessagePart.ToolApproval>().single()
+        val askUser = assistant.parts.filterIsInstance<UIMessagePart.AskUser>().single()
+        assertEquals(ToolApprovalState.Rejected, approval.state)
+        assertEquals(AskUserState.Dismissed, askUser.state)
+    }
+
+    @Test
     fun `handleMessageChunk should not include interruption duration when reasoning resumes`() {
         val now = Clock.System.now()
         val firstStart = now - 20.seconds

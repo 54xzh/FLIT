@@ -294,6 +294,8 @@
   <string name="chat_message_tool_call_skill">調用技能 %1$s</string>
   <string name="chat_message_tool_call_result">調用結果</string>
   <string name="chat_message_tool_call_title">工具調用</string>
+  <string name="chat_message_tool_interrupted">已中斷</string>
+  <string name="chat_message_tool_failed">工具調用失敗</string>
   <string name="chat_message_tool_shell_failed">Shell 命令執行失敗</string>
   <string name="chat_message_tool_shell_failed_exit_code">Shell 命令執行失敗（退出碼 %1$d）</string>
   <string name="chat_message_tool_shell_timed_out">Shell 命令執行逾時</string>
@@ -332,6 +334,7 @@
   <string name="chat_message_tool_search_prefix">搜尋: %1$s</string>
   <string name="chat_message_tool_search_results_count">共 %1$d 條結果</string>
   <string name="chat_message_tool_search_web">搜尋網頁: %1$s</string>
+  <string name="chat_message_tool_search_web_generic">搜尋網頁</string>
   <string name="chat_message_tool_run_script">執行腳本 %1$s</string>
   <string name="chat_message_tool_run_script_generic">執行腳本</string>
   <string name="chat_message_tool_run_python_generic">執行 Python</string>

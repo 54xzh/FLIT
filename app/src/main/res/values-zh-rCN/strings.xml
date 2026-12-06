@@ -562,6 +562,8 @@
   <string name="chat_message_tool_call_result">调用结果</string>
   <string name="chat_message_tool_call_skill">调用技能 %1$s</string>
   <string name="chat_message_tool_call_title">工具调用</string>
+  <string name="chat_message_tool_interrupted">已中断</string>
+  <string name="chat_message_tool_failed">工具调用失败</string>
   <string name="chat_message_tool_shell_failed">Shell 命令执行失败</string>
   <string name="chat_message_tool_shell_failed_exit_code">Shell 命令执行失败（退出码 %1$d）</string>
   <string name="chat_message_tool_shell_timed_out">Shell 命令运行超时</string>
@@ -578,6 +580,7 @@
   <string name="chat_message_tool_search_prefix">搜索: %1$s</string>
   <string name="chat_message_tool_search_results_count">共 %1$d 条结果</string>
   <string name="chat_message_tool_search_web">搜索网页: %1$s</string>
+  <string name="chat_message_tool_search_web_generic">搜索网页</string>
   <string name="chat_message_tool_workspace_delete">工作区：删除 %1$s</string>
   <string name="chat_message_tool_workspace_list">工作区：列出 %1$s</string>
   <string name="chat_message_tool_workspace_mkdir">工作区：创建目录 %1$s</string>

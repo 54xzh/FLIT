@@ -802,7 +802,9 @@ fun List<UIMessage>.finalizeInterruptedGenerationMessages(
 ): List<UIMessage> {
     if (isEmpty()) return this
 
-    val messages = map { it.finishReasoning().finishGoogleSearches() }.toMutableList()
+    val messages = map {
+        it.finishReasoning().finishGoogleSearches().finishPendingInteractions()
+    }.toMutableList()
 
     // 1) 占位工具结果: 给没有结果的工具调用补占位 result, 保证工具调用序列合法.
     //    与下方打断标记互不影响, 仅看 "是否已有结果".
@@ -1465,6 +1467,35 @@ fun UIMessage.finishGoogleSearches(): UIMessage = copy(parts = parts.map { part 
         part.copy(status = WebSearchStatus.Failed, finishedAt = Clock.System.now())
     } else part
 })
+
+/** 生成被中断时，收尾仍处于 Pending 的工具审批与追问交互，避免残留可点但失效的控件。 */
+fun UIMessage.finishPendingInteractions(): UIMessage {
+    var changed = false
+    val updatedParts = parts.map { part ->
+        when (part) {
+            is UIMessagePart.ToolApproval -> {
+                if (part.state == ToolApprovalState.Pending) {
+                    changed = true
+                    part.copy(state = ToolApprovalState.Rejected)
+                } else {
+                    part
+                }
+            }
+
+            is UIMessagePart.AskUser -> {
+                if (part.state == AskUserState.Pending) {
+                    changed = true
+                    part.copy(state = AskUserState.Dismissed)
+                } else {
+                    part
+                }
+            }
+
+            else -> part
+        }
+    }
+    return if (changed) copy(parts = updatedParts) else this
+}
 
 fun UIMessage.finishReasoning(): UIMessage {
     return copy(

@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.components.message
 
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.stripInterruptedAppContextForDisplay
 import me.rerere.rikkahub.data.model.WorkspaceFileReferenceContext
 import me.rerere.rikkahub.data.model.workspaceFileReferenceContextOrNull
 import me.rerere.rikkahub.ui.components.richtext.extractWorkspaceFileReferencePaths
@@ -123,7 +124,7 @@ internal fun buildMessageRenderBlocks(
             }
 
             is UIMessagePart.Text -> {
-                if (part.text.isEmpty() && part.metadata?.containsKey("interactionSteps") == true) return@forEach
+                if (part.text.stripInterruptedAppContextForDisplay().isBlank()) return@forEach
                 flushMediaParts()
                 flushProcessParts()
                 val context = part.workspaceFileReferenceContextOrNull() ?: workspaceFileReferenceContext
@@ -218,7 +219,7 @@ private fun UIMessagePart.isDeferredProcessDisplayPart(): Boolean {
 
 private fun UIMessagePart.isRenderableContentPart(): Boolean {
     return when (this) {
-        is UIMessagePart.Text -> text.isNotBlank()
+        is UIMessagePart.Text -> text.stripInterruptedAppContextForDisplay().isNotBlank()
         is UIMessagePart.Image -> url.isNotBlank()
         is UIMessagePart.Video -> url.isNotBlank()
         is UIMessagePart.Audio -> url.isNotBlank()

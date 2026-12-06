@@ -75,8 +75,14 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.platform.LocalDensity
@@ -165,6 +171,8 @@ private const val SendScrollAnimationRetryDelayMs = 40L
 private const val OffscreenStreamingUpdateIntervalMs = 1_000L
 private val ChatListItemSpacing = 4.dp
 private val ScrollBottomBaseHeight = 5.dp
+private val AutoFollowBottomThreshold = 16.dp
+private val AutoFollowReattachMinDownwardDrag = 8.dp
 
 private data class AssistantDisplayIdentity(
     val seatId: Uuid?,
@@ -180,10 +188,15 @@ private data class VisibleMessageNeighbors(
 )
 
 private data class AutoFollowScrollSample(
+    val touching: Boolean,
     val scrolling: Boolean,
     val index: Int,
     val offset: Int,
     val atBottom: Boolean,
+    val canScrollForward: Boolean,
+    val visibleItemsInfo: List<LazyListItemInfo>,
+    val totalItemsCount: Int,
+    val autoFollowState: ChatAutoFollowState,
 )
 
 private data class ToolPreviewContent(
@@ -594,11 +607,15 @@ private fun SharedTransitionScope.ChatListNormal(
     val density = LocalDensity.current
     val listItemSpacingPx = with(density) { ChatListItemSpacing.roundToPx() }
     val bottomMarkerHeightPx = with(density) { ScrollBottomBaseHeight.roundToPx() }
+    val autoFollowBottomThresholdPx = with(density) { AutoFollowBottomThreshold.roundToPx() }
+    val autoFollowReattachMinDownwardDragPx = with(density) { AutoFollowReattachMinDownwardDrag.toPx() }
     val loadingState by rememberUpdatedState(loading)
     val loadingOlderState by rememberUpdatedState(loadingOlderHistory)
     var isRecentScroll by remember { mutableStateOf(false) }
-    var userScrolledAway by remember(conversation.id) { mutableStateOf(false) }
-    var shouldAutoFollowGeneration by remember(conversation.id) { mutableStateOf(false) }
+    var autoFollowState by remember(conversation.id) { mutableStateOf(ChatAutoFollowState()) }
+    var isUserTouching by remember(conversation.id) { mutableStateOf(false) }
+    var sendScrollDetachedByUser by remember(conversation.id) { mutableStateOf(false) }
+    var wasLoadingForSendScroll by remember(conversation.id) { mutableStateOf(loading) }
     var activeSendScrollAnchor by remember(conversation.id) { mutableStateOf<ChatSendScrollAnchor?>(null) }
     var animatedSendScrollRequestId by remember(conversation.id) { mutableStateOf<Long?>(null) }
     var sendScrollAnimationRetryCount by remember(conversation.id) { mutableStateOf(0) }
@@ -830,14 +847,26 @@ private fun SharedTransitionScope.ChatListNormal(
         }
     }
 
-    fun List<LazyListItemInfo>.isCloseToBottom(): Boolean {
-        val lastItem = lastOrNull() ?: return false
-        val lastMessageId = conversationUpdated.messageNodes.lastOrNull()?.id
-        val isBottomItem = lastItem.key == ScrollBottomKey ||
-            lastItem.key == LoadingIndicatorKey ||
-            lastItem.key == lastMessageId
-        if (!isBottomItem) return false
-        return lastItem.offset + lastItem.size <= state.layoutInfo.viewportEndOffset + 32
+    fun clearSendScrollAnchor() {
+        activeSendScrollAnchor = null
+        animatedSendScrollRequestId = null
+        sendScrollAnimationRetryCount = 0
+    }
+
+    fun LazyListState.isCloseToBottom(): Boolean {
+        val layout = layoutInfo
+        val lastItem = layout.visibleItemsInfo.lastOrNull()
+        return isChatListCloseToBottom(
+            totalItemsCount = layout.totalItemsCount,
+            lastVisibleItemIndex = lastItem?.index,
+            lastVisibleItemKey = lastItem?.key,
+            expectedBottomKey = ScrollBottomKey,
+            lastVisibleItemBottomPx = lastItem?.let { it.offset + it.size },
+            viewportEndOffsetPx = layout.viewportEndOffset,
+            afterContentPaddingPx = layout.afterContentPadding,
+            canScrollForward = canScrollForward,
+            thresholdPx = autoFollowBottomThresholdPx,
+        )
     }
 
     LaunchedEffect(sendScrollRequest, conversation.messageNodes) {
@@ -850,6 +879,7 @@ private fun SharedTransitionScope.ChatListNormal(
                 .firstOrNull { it.role == MessageRole.USER }
             ?: return@LaunchedEffect
 
+        sendScrollDetachedByUser = false
         activeSendScrollAnchor = ChatSendScrollAnchor(
             requestId = request.id,
             nodeId = node.id,
@@ -857,6 +887,13 @@ private fun SharedTransitionScope.ChatListNormal(
         animatedSendScrollRequestId = null
         sendScrollAnimationRetryCount = 0
         onSendScrollRequestHandled(request.id)
+    }
+
+    LaunchedEffect(loading, conversation.id) {
+        if (wasLoadingForSendScroll && !loading && activeSendScrollAnchor != null) {
+            clearSendScrollAnchor()
+        }
+        wasLoadingForSendScroll = loading
     }
 
     val sendScrollAnchor = activeSendScrollAnchor
@@ -867,9 +904,7 @@ private fun SharedTransitionScope.ChatListNormal(
 
     LaunchedEffect(sendScrollAnchor?.nodeId, sendScrollAnchorIndex) {
         if (sendScrollAnchor != null && sendScrollAnchorIndex < 0) {
-            activeSendScrollAnchor = null
-            animatedSendScrollRequestId = null
-            sendScrollAnimationRetryCount = 0
+            clearSendScrollAnchor()
         }
     }
 
@@ -958,6 +993,16 @@ private fun SharedTransitionScope.ChatListNormal(
         if (animatedSendScrollRequestId == anchor.requestId) return@LaunchedEffect
 
         repeat(2) { withFrameNanos { } }
+        if (activeSendScrollAnchor?.requestId != anchor.requestId) return@LaunchedEffect
+        if (isUserTouching || state.isScrollInProgress) {
+            sendScrollDetachedByUser = true
+            autoFollowState = ChatAutoFollowState(
+                userScrolledAway = true,
+                shouldAutoFollowGeneration = false,
+            )
+            clearSendScrollAnchor()
+            return@LaunchedEffect
+        }
         if (
             sendScrollTotalItemsCount <= sendScrollAnchorIndex ||
             sendScrollViewportHeightPx <= 0
@@ -966,9 +1011,7 @@ private fun SharedTransitionScope.ChatListNormal(
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                activeSendScrollAnchor = null
-                animatedSendScrollRequestId = null
-                sendScrollAnimationRetryCount = 0
+                clearSendScrollAnchor()
             }
             return@LaunchedEffect
         }
@@ -979,14 +1022,20 @@ private fun SharedTransitionScope.ChatListNormal(
             index = sendScrollAnchorIndex,
             scrollOffset = targetOffset,
         )
+        if (activeSendScrollAnchor?.requestId != anchor.requestId) return@LaunchedEffect
         if (!animated) {
-            if (sendScrollAnimationRetryCount < SendScrollMaxAnimationRetryCount) {
+            if (isUserTouching || state.isScrollInProgress) {
+                sendScrollDetachedByUser = true
+                autoFollowState = ChatAutoFollowState(
+                    userScrolledAway = true,
+                    shouldAutoFollowGeneration = false,
+                )
+                clearSendScrollAnchor()
+            } else if (sendScrollAnimationRetryCount < SendScrollMaxAnimationRetryCount) {
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                activeSendScrollAnchor = null
-                animatedSendScrollRequestId = null
-                sendScrollAnimationRetryCount = 0
+                clearSendScrollAnchor()
             }
             return@LaunchedEffect
         }
@@ -996,9 +1045,7 @@ private fun SharedTransitionScope.ChatListNormal(
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                activeSendScrollAnchor = null
-                animatedSendScrollRequestId = null
-                sendScrollAnimationRetryCount = 0
+                clearSendScrollAnchor()
             }
             return@LaunchedEffect
         }
@@ -1006,13 +1053,18 @@ private fun SharedTransitionScope.ChatListNormal(
         val reachedTarget = state.firstVisibleItemIndex == sendScrollAnchorIndex &&
             abs(state.firstVisibleItemScrollOffset - scrollOffset) <= 2
         if (!reachedTarget) {
-            if (sendScrollAnimationRetryCount < SendScrollMaxAnimationRetryCount) {
+            if (isUserTouching || state.isScrollInProgress) {
+                sendScrollDetachedByUser = true
+                autoFollowState = ChatAutoFollowState(
+                    userScrolledAway = true,
+                    shouldAutoFollowGeneration = false,
+                )
+                clearSendScrollAnchor()
+            } else if (sendScrollAnimationRetryCount < SendScrollMaxAnimationRetryCount) {
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                activeSendScrollAnchor = null
-                animatedSendScrollRequestId = null
-                sendScrollAnimationRetryCount = 0
+                clearSendScrollAnchor()
             }
             return@LaunchedEffect
         }
@@ -1021,22 +1073,25 @@ private fun SharedTransitionScope.ChatListNormal(
         animatedSendScrollRequestId = anchor.requestId
     }
 
-    LaunchedEffect(
-        sendScrollAnchor?.requestId,
-        sendScrollInitialAnimationDone,
-        sendScrollLayout?.replyAreaOverflowing,
-        loading,
-        effectiveDisplay.autoScrollOnMessageGeneration,
-    ) {
-        if (
-            sendScrollAnchor != null &&
-            sendScrollInitialAnimationDone &&
-            sendScrollLayout?.replyAreaOverflowing == true &&
-            loading &&
-            effectiveDisplay.autoScrollOnMessageGeneration
-        ) {
-            userScrolledAway = false
-            shouldAutoFollowGeneration = true
+    val autoFollowNestedScrollConnection = remember(state, conversation.id, autoFollowReattachMinDownwardDragPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    if (available.y > 0f && activeSendScrollAnchor != null) {
+                        sendScrollDetachedByUser = true
+                        clearSendScrollAnchor()
+                    } else if (available.y < 0f && activeSendScrollAnchor != null) {
+                        clearSendScrollAnchor()
+                    }
+                    if (loadingState) {
+                        autoFollowState = autoFollowState.onUserScrollInput(
+                            deltaY = available.y,
+                            minDownwardDragToReattachPx = autoFollowReattachMinDownwardDragPx,
+                        )
+                    }
+                }
+                return Offset.Zero
+            }
         }
     }
 
@@ -1059,20 +1114,45 @@ private fun SharedTransitionScope.ChatListNormal(
 
         LaunchedEffect(loading, effectiveDisplay.autoScrollOnMessageGeneration, conversation.id, sendScrollLocksBottom) {
             if (sendScrollLocksBottom) {
-                userScrolledAway = true
-                shouldAutoFollowGeneration = false
+                autoFollowState = ChatAutoFollowState(
+                    userScrolledAway = true,
+                    shouldAutoFollowGeneration = false,
+                )
                 return@LaunchedEffect
             }
 
             if (!loading || !effectiveDisplay.autoScrollOnMessageGeneration) {
-                userScrolledAway = false
-                shouldAutoFollowGeneration = false
+                autoFollowState = ChatAutoFollowState()
+                sendScrollDetachedByUser = false
                 return@LaunchedEffect
             }
 
-            val atBottom = state.layoutInfo.visibleItemsInfo.isCloseToBottom()
-            userScrolledAway = !atBottom
-            shouldAutoFollowGeneration = atBottom
+            if (sendScrollDetachedByUser) {
+                sendScrollDetachedByUser = false
+                autoFollowState = ChatAutoFollowState(
+                    userScrolledAway = true,
+                    shouldAutoFollowGeneration = false,
+                )
+                return@LaunchedEffect
+            }
+
+            val handingOffFromSendScroll = activeSendScrollAnchor != null &&
+                sendScrollInitialAnimationDone &&
+                sendScrollLayout?.replyAreaOverflowing == true
+            if (handingOffFromSendScroll) {
+                clearSendScrollAnchor()
+                autoFollowState = ChatAutoFollowState(
+                    userScrolledAway = false,
+                    shouldAutoFollowGeneration = true,
+                )
+                return@LaunchedEffect
+            }
+
+            val atBottom = state.isCloseToBottom()
+            autoFollowState = ChatAutoFollowState(
+                userScrolledAway = !atBottom,
+                shouldAutoFollowGeneration = atBottom,
+            )
         }
 
         LaunchedEffect(state, effectiveDisplay.autoScrollOnMessageGeneration, sendScrollLocksBottom) {
@@ -1081,54 +1161,46 @@ private fun SharedTransitionScope.ChatListNormal(
             var lastIndex = state.firstVisibleItemIndex
             var lastOffset = state.firstVisibleItemScrollOffset
             snapshotFlow {
-                val currentIndex = state.firstVisibleItemIndex
-                val currentOffset = state.firstVisibleItemScrollOffset
-                val atBottom = state.layoutInfo.visibleItemsInfo.isCloseToBottom()
+                val layout = state.layoutInfo
                 AutoFollowScrollSample(
+                    touching = isUserTouching,
                     scrolling = state.isScrollInProgress,
-                    index = currentIndex,
-                    offset = currentOffset,
-                    atBottom = atBottom,
+                    index = state.firstVisibleItemIndex,
+                    offset = state.firstVisibleItemScrollOffset,
+                    atBottom = state.isCloseToBottom(),
+                    canScrollForward = state.canScrollForward,
+                    visibleItemsInfo = layout.visibleItemsInfo,
+                    totalItemsCount = layout.totalItemsCount,
+                    autoFollowState = autoFollowState,
                 )
             }.collect { sample ->
-                if (!loadingState) return@collect
-
-                val movingAwayFromBottom = sample.index < lastIndex ||
+                val movedAwayFromBottom = sample.index < lastIndex ||
                     (sample.index == lastIndex && sample.offset < lastOffset)
                 lastIndex = sample.index
                 lastOffset = sample.offset
 
-                when {
-                    sample.scrolling && movingAwayFromBottom -> {
-                        userScrolledAway = true
-                        shouldAutoFollowGeneration = false
-                    }
+                if (!loadingState) return@collect
 
-                    sample.atBottom -> {
-                        userScrolledAway = false
-                        shouldAutoFollowGeneration = true
-                    }
-
-                    sample.scrolling -> {
-                        userScrolledAway = true
-                        shouldAutoFollowGeneration = false
-                    }
+                val nextState = sample.autoFollowState.onScrollObserved(
+                    isTouching = sample.touching,
+                    isScrollInProgress = sample.scrolling,
+                    movedAwayFromBottom = movedAwayFromBottom,
+                    isAtBottom = sample.atBottom,
+                )
+                if (nextState != autoFollowState) {
+                    autoFollowState = nextState
                 }
-            }
-        }
 
-        LaunchedEffect(state, effectiveDisplay.autoScrollOnMessageGeneration, sendScrollLocksBottom) {
-            if (!effectiveDisplay.autoScrollOnMessageGeneration || sendScrollLocksBottom) return@LaunchedEffect
-
-            snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
                 if (
-                    !state.isScrollInProgress &&
-                    loadingState &&
-                    shouldAutoFollowGeneration &&
-                    !userScrolledAway &&
-                    visibleItemsInfo.isNotEmpty()
+                    nextState.shouldRequestAutoFollowScroll(
+                        loading = true,
+                        isTouching = sample.touching,
+                        isScrollInProgress = sample.scrolling,
+                        canScrollForward = sample.canScrollForward,
+                        hasVisibleItems = sample.visibleItemsInfo.isNotEmpty(),
+                    )
                 ) {
-                    val targetIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                    val targetIndex = (sample.totalItemsCount - 1).coerceAtLeast(0)
                     state.requestScrollToItem(targetIndex)
                 }
             }
@@ -1171,6 +1243,19 @@ private fun SharedTransitionScope.ChatListNormal(
                     sharedContentState = rememberSharedContentState(key = "conversation_list"),
                     animatedVisibilityScope = animatedVisibilityScope
                 )
+                .pointerInput(conversation.id) {
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                isUserTouching = event.changes.any { it.pressed }
+                            }
+                        }
+                    } finally {
+                        isUserTouching = false
+                    }
+                }
+                .nestedScroll(autoFollowNestedScrollConnection)
                 .fillMaxSize(),
         ) {
             itemsIndexed(
@@ -1198,6 +1283,11 @@ private fun SharedTransitionScope.ChatListNormal(
                             .prefixedDisplaySegmentsByIndex[index]
                             .orEmpty()
                     )
+                    val trailingDisplaySegments = rememberStableValue(
+                        processDisplayPlan
+                            .trailingDisplaySegmentsByIndex[index]
+                            .orEmpty()
+                    )
                     val hideMessageCard = index in processDisplayPlan.hiddenNodeIndexes
                     val isSelected by remember(node.id) {
                         derivedStateOf { selectedItems.contains(node.id) }
@@ -1218,7 +1308,10 @@ private fun SharedTransitionScope.ChatListNormal(
                         message.role == MessageRole.ASSISTANT &&
                         groupChatTemplateForConversation == null
                     val hiddenToolCallIds = rememberStableValue(
-                        if (index in processDisplayPlan.visibleTrailingProcessOwnerIndexes) {
+                        if (
+                            index in processDisplayPlan.visibleTrailingProcessOwnerIndexes ||
+                            trailingDisplaySegments.isNotEmpty()
+                        ) {
                             emptySet()
                         } else {
                             conversation.messageNodes
@@ -1357,6 +1450,7 @@ private fun SharedTransitionScope.ChatListNormal(
                                 showInlineTokenUsage = showInlineTokenUsage,
                                 hiddenToolCallIds = hiddenToolCallIds,
                                 leadingProcessParts = prefixedDisplaySegments,
+                                trailingProcessParts = trailingDisplaySegments,
                                 reasoningBodyStates = reasoningBodyStates,
                                 onOpenToolPreview = openToolPreview,
                                 conversationId = conversation.id,
@@ -1593,7 +1687,43 @@ private fun SharedTransitionScope.ChatListNormal(
                 show = isRecentScroll && !state.isScrollInProgress && effectiveDisplay.showMessageJumper && !captureProgress,
                 onLeft = effectiveDisplay.messageJumperOnLeft,
                 scope = scope,
-                state = state
+                state = state,
+                onJumpAwayFromBottom = {
+                    if (activeSendScrollAnchor != null) {
+                        sendScrollDetachedByUser = true
+                        clearSendScrollAnchor()
+                    }
+                    if (loadingState) {
+                        autoFollowState = ChatAutoFollowState(
+                            userScrolledAway = true,
+                            shouldAutoFollowGeneration = false,
+                        )
+                    }
+                },
+                onJumpTowardBottomStart = {
+                    if (activeSendScrollAnchor != null) {
+                        clearSendScrollAnchor()
+                    }
+                },
+                onJumpStepDownCompleted = {
+                    if (loadingState && !isUserTouching && state.isCloseToBottom()) {
+                        autoFollowState = ChatAutoFollowState(
+                            userScrolledAway = false,
+                            shouldAutoFollowGeneration = true,
+                        )
+                    }
+                },
+                onJumpToBottomCompleted = {
+                    if (activeSendScrollAnchor != null) {
+                        clearSendScrollAnchor()
+                    }
+                    if (loadingState && !isUserTouching) {
+                        autoFollowState = ChatAutoFollowState(
+                            userScrolledAway = false,
+                            shouldAutoFollowGeneration = true,
+                        )
+                    }
+                },
             )
 
             AnimatedVisibility(
@@ -1910,7 +2040,11 @@ private fun BoxScope.MessageJumper(
     show: Boolean,
     onLeft: Boolean,
     scope: CoroutineScope,
-    state: LazyListState
+    state: LazyListState,
+    onJumpAwayFromBottom: () -> Unit = {},
+    onJumpTowardBottomStart: () -> Unit = {},
+    onJumpStepDownCompleted: () -> Unit = {},
+    onJumpToBottomCompleted: () -> Unit = {},
 ) {
     AnimatedVisibility(
         visible = show,
@@ -1928,6 +2062,7 @@ private fun BoxScope.MessageJumper(
         ) {
             Surface(
                 onClick = {
+                    onJumpAwayFromBottom()
                     scope.launch {
                         state.animateScrollToItem(0)
                     }
@@ -1947,6 +2082,7 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    onJumpAwayFromBottom()
                     scope.launch {
                         state.animateScrollToItem(
                             (state.firstVisibleItemIndex - 1).fastCoerceAtLeast(
@@ -1970,8 +2106,17 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    onJumpTowardBottomStart()
                     scope.launch {
-                        state.animateScrollToItem(state.firstVisibleItemIndex + 1)
+                        val maxIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                        val targetIndex = (state.firstVisibleItemIndex + 1).coerceAtMost(maxIndex)
+                        val completed = state.tryAnimateSendScrollToItem(
+                            index = targetIndex,
+                            scrollOffset = 0,
+                        )
+                        if (completed) {
+                            onJumpStepDownCompleted()
+                        }
                     }
                 },
                 shape = CircleShape,
@@ -1988,8 +2133,16 @@ private fun BoxScope.MessageJumper(
             }
             Surface(
                 onClick = {
+                    onJumpTowardBottomStart()
                     scope.launch {
-                        state.animateScrollToItem(state.layoutInfo.totalItemsCount - 1)
+                        val targetIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                        val completed = state.tryAnimateSendScrollToItem(
+                            index = targetIndex,
+                            scrollOffset = 0,
+                        )
+                        if (completed) {
+                            onJumpToBottomCompleted()
+                        }
                     }
                 },
                 shape = CircleShape,

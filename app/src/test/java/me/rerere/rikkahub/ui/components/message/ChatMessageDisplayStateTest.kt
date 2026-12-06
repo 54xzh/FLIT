@@ -1,12 +1,16 @@
 package me.rerere.rikkahub.ui.components.message
 
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.WebSearchStatus
 import me.rerere.rikkahub.data.model.WorkspaceFileReferenceContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -110,5 +114,75 @@ class ChatMessageDisplayStateTest {
         val textBlocks = state.renderBlocks.filterIsInstance<MessageRenderBlock.TextBlock>()
         assertEquals("第一段正文", textBlocks[0].part.text)
         assertEquals("第二段正文", textBlocks[1].part.text)
+    }
+
+    @Test
+    fun `build display state merges leading and trailing process segments into one process group`() {
+        val reasoning = UIMessagePart.Reasoning("第一步思考")
+        val call1 = UIMessagePart.ToolCall("call_1", "search_web", """{"query":"a"}""")
+        val result1 = UIMessagePart.ToolResult("call_1", "search_web", JsonPrimitive("ok"), JsonPrimitive("{}"))
+        val call2 = UIMessagePart.ToolCall("call_2", "workspace_read_file", "{}")
+        val result2 = UIMessagePart.ToolResult("call_2", "workspace_read_file", JsonPrimitive("interrupted"), JsonPrimitive("{}"))
+
+        val state = buildChatMessageDisplayState(
+            message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call2)),
+            leadingDisplaySegments = listOf(listOf(reasoning, call1), listOf(result1)),
+            trailingDisplaySegments = listOf(listOf(result2)),
+        )
+
+        assertEquals(1, state.renderBlocks.size)
+        val group = state.renderBlocks.single() as MessageRenderBlock.ProcessGroup
+        assertEquals(listOf(reasoning, call1, result1, call2, result2), group.parts)
+    }
+
+    @Test
+    fun `hasVisibleMessageContent treats tool and process-only assistant messages as visible`() {
+        val toolCallOnly = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.ToolCall("call_1", "search_web", "{}")),
+        )
+        val toolCallState = buildChatMessageDisplayState(toolCallOnly, emptyList())
+        assertTrue(hasVisibleMessageContent(toolCallState.message.parts, toolCallState.renderBlocks))
+        assertFalse(
+            hasVisibleMessageContent(
+                toolCallState.message.parts,
+                toolCallState.renderBlocks,
+                hiddenToolCallIds = setOf("call_1"),
+            )
+        )
+
+        val webSearchOnly = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.WebSearch(callId = "ws_1", status = WebSearchStatus.Failed)),
+        )
+        val webSearchState = buildChatMessageDisplayState(webSearchOnly, emptyList())
+        assertTrue(hasVisibleMessageContent(webSearchState.message.parts, webSearchState.renderBlocks))
+
+        val emptyAssistant = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("")),
+        )
+        val emptyState = buildChatMessageDisplayState(emptyAssistant, emptyList())
+        assertFalse(hasVisibleMessageContent(emptyState.message.parts, emptyState.renderBlocks))
+    }
+
+    @Test
+    fun `extractToolResultStatusSubtitle recognizes interrupted and error payloads safely`() {
+        val interrupted = buildJsonObject {
+            put("status", "interrupted")
+            put("reason", "user_cancelled")
+        }
+        assertEquals(ToolResultStatusSubtitle.Interrupted, extractToolResultStatusSubtitle(interrupted))
+
+        val failed = buildJsonObject {
+            put("error", "Tool call arguments are not valid JSON\nstack trace")
+        }
+        assertEquals(
+            ToolResultStatusSubtitle.Error("Tool call arguments are not valid JSON"),
+            extractToolResultStatusSubtitle(failed),
+        )
+
+        assertNull(extractToolResultStatusSubtitle(JsonPrimitive("plain")))
+        assertNull(extractToolResultStatusSubtitle(buildJsonObject { put("ok", true) }))
     }
 }

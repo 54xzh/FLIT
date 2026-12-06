@@ -64,10 +64,14 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -77,12 +81,10 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.AskUserState
@@ -507,6 +509,36 @@ private fun CompactReasoningTimelineItem(
     val haptics = rememberPremiumHaptics(enabled = settings.displaySetting.enableUIHaptics)
     val loading = reasoning.finishedAt == null
     val scrollState = rememberScrollState()
+    var reasoningPreviewDetached by remember(stateKey) { mutableStateOf(false) }
+    val reasoningPreviewNestedScroll = remember(stateKey, scrollState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    if (available.y > 0f) {
+                        reasoningPreviewDetached = true
+                    } else if (available.y < 0f && !scrollState.canScrollForward) {
+                        reasoningPreviewDetached = false
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    if (consumed.y > 0f || available.y > 0f) {
+                        reasoningPreviewDetached = true
+                    } else if ((consumed.y < 0f || available.y < 0f) && !scrollState.canScrollForward) {
+                        reasoningPreviewDetached = false
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     val defaultBodyState = if (loading) {
         ReasoningBodyState.Preview
     } else {
@@ -555,14 +587,25 @@ private fun CompactReasoningTimelineItem(
 
     val isGemini = model != null && ModelRegistry.GEMINI_SERIES.match(model.modelId)
 
+    LaunchedEffect(loading, bodyState) {
+        if (!loading || bodyState != ReasoningBodyState.Preview) {
+            reasoningPreviewDetached = false
+        }
+    }
+
     // 用滚动范围变化驱动自动跟底，而不是拿思维链全文当 key：
-    // 后者每个流式分块都会重启协程，动画永不收敛
-    LaunchedEffect(loading, bodyState, isGemini) {
-        if (loading && bodyState == ReasoningBodyState.Preview && !isGemini) {
+    // 后者每个流式分块都会重启协程，动画永不收敛；用户手动上滑后暂停跟底，滑回底部再恢复
+    LaunchedEffect(loading, bodyState, isGemini, reasoningPreviewDetached) {
+        if (loading && bodyState == ReasoningBodyState.Preview && !isGemini && !reasoningPreviewDetached) {
             snapshotFlow { scrollState.maxValue }
                 .collectLatest { max ->
                     // 首次布局前 maxValue 是 Int.MAX_VALUE 占位值，跳过
-                    if (max != Int.MAX_VALUE && scrollState.value < max) {
+                    if (
+                        max != Int.MAX_VALUE &&
+                        !scrollState.isScrollInProgress &&
+                        !reasoningPreviewDetached &&
+                        scrollState.value < max
+                    ) {
                         scrollState.animateScrollTo(max)
                     }
                 }
@@ -664,6 +707,7 @@ private fun CompactReasoningTimelineItem(
                                         Modifier
                                             .heightIn(max = 88.dp)
                                             .clipToBounds()
+                                            .nestedScroll(reasoningPreviewNestedScroll)
                                             .verticalScroll(scrollState)
                                     } else {
                                         Modifier
@@ -1274,19 +1318,43 @@ private fun ProcessStepRow(
     }
 }
 
+internal sealed interface ToolResultStatusSubtitle {
+    data object Interrupted : ToolResultStatusSubtitle
+    data class Error(val detail: String?) : ToolResultStatusSubtitle
+}
+
+internal fun extractToolResultStatusSubtitle(content: JsonElement?): ToolResultStatusSubtitle? {
+    val obj = content?.jsonObjectOrNull ?: return null
+    val status = obj["status"]?.jsonPrimitiveOrNull?.contentOrNull?.trim()
+    if (status.equals("interrupted", ignoreCase = true)) {
+        return ToolResultStatusSubtitle.Interrupted
+    }
+    if ("error" in obj) {
+        val rawError = obj["error"]?.jsonPrimitiveOrNull?.contentOrNull
+        val firstLine = rawError
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.firstOrNull { it.isNotEmpty() }
+            ?.take(120)
+        return ToolResultStatusSubtitle.Error(firstLine)
+    }
+    return null
+}
+
 @Composable
 private fun toolTimelineTitle(
     toolName: String,
     arguments: JsonElement,
 ): String {
+    val argsObj = arguments.jsonObjectOrNull
     val skillNameOrId = if (toolName == "read_skill_file") {
-        arguments.jsonObject["skill_name"]?.jsonPrimitiveOrNull?.contentOrNull
-            ?: arguments.jsonObject["skill_id"]?.jsonPrimitiveOrNull?.contentOrNull
+        argsObj?.get("skill_name")?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: argsObj?.get("skill_id")?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
     } else {
         null
     }
     val scriptName = if (toolName == "run_skill_script") {
-        arguments.jsonObject["path"]?.jsonPrimitiveOrNull?.contentOrNull
+        argsObj?.get("path")?.jsonPrimitiveOrNull?.contentOrNull
             ?.replace('\\', '/')
             ?.substringAfterLast('/')
             ?.takeIf { it.isNotBlank() }
@@ -1299,36 +1367,65 @@ private fun toolTimelineTitle(
         "edit_memory" -> stringResource(R.string.chat_message_tool_edit_memory)
         "delete_memory" -> stringResource(R.string.chat_message_tool_delete_memory)
         "search_agent" -> stringResource(R.string.chat_message_tool_search_agent)
-        "search_web" -> stringResource(
-            R.string.chat_message_tool_search_web,
-            arguments.jsonObject["query"]?.jsonPrimitiveOrNull?.contentOrNull ?: ""
-        )
+        "search_web" -> {
+            val query = argsObj?.get("query")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (query.isBlank()) {
+                stringResource(R.string.chat_message_tool_search_web_generic)
+            } else {
+                stringResource(R.string.chat_message_tool_search_web, query)
+            }
+        }
         "scrape_web" -> stringResource(R.string.chat_message_tool_scrape_web)
-        "workspace_list" -> stringResource(
-            R.string.chat_message_tool_workspace_list,
-            arguments.jsonObject["path"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/"
-        )
-        "workspace_read_file" -> stringResource(
-            R.string.chat_message_tool_workspace_read_file,
-            arguments.jsonObject["path"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/"
-        )
-        "workspace_write_file" -> stringResource(
-            R.string.chat_message_tool_workspace_write_file,
-            arguments.jsonObject["path"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/"
-        )
-        "workspace_mkdir" -> stringResource(
-            R.string.chat_message_tool_workspace_mkdir,
-            arguments.jsonObject["path"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/"
-        )
-        "workspace_delete" -> stringResource(
-            R.string.chat_message_tool_workspace_delete,
-            arguments.jsonObject["path"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/"
-        )
-        "workspace_rename" -> stringResource(
-            R.string.chat_message_tool_workspace_rename,
-            arguments.jsonObject["from"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/",
-            arguments.jsonObject["to"]?.jsonPrimitiveOrNull?.contentOrNull?.ifBlank { "/" } ?: "/"
-        )
+        "workspace_list" -> {
+            val path = argsObj?.get("path")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (path.isBlank()) {
+                stringResource(R.string.tool_approval_workspace_list)
+            } else {
+                stringResource(R.string.chat_message_tool_workspace_list, path)
+            }
+        }
+        "workspace_read_file" -> {
+            val path = argsObj?.get("path")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (path.isBlank()) {
+                stringResource(R.string.tool_approval_workspace_read_file)
+            } else {
+                stringResource(R.string.chat_message_tool_workspace_read_file, path)
+            }
+        }
+        "workspace_write_file" -> {
+            val path = argsObj?.get("path")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (path.isBlank()) {
+                stringResource(R.string.tool_approval_workspace_write_file)
+            } else {
+                stringResource(R.string.chat_message_tool_workspace_write_file, path)
+            }
+        }
+        "workspace_mkdir" -> {
+            val path = argsObj?.get("path")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (path.isBlank()) {
+                stringResource(R.string.tool_approval_workspace_mkdir)
+            } else {
+                stringResource(R.string.chat_message_tool_workspace_mkdir, path)
+            }
+        }
+        "workspace_delete" -> {
+            val path = argsObj?.get("path")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (path.isBlank()) {
+                stringResource(R.string.tool_approval_workspace_delete)
+            } else {
+                stringResource(R.string.chat_message_tool_workspace_delete, path)
+            }
+        }
+        "workspace_rename" -> {
+            val from = argsObj?.get("from")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            val to = argsObj?.get("to")?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+            if (from.isBlank() || to.isBlank()) {
+                stringResource(R.string.tool_approval_workspace_rename)
+            } else {
+                stringResource(R.string.chat_message_tool_workspace_rename, from, to)
+            }
+        }
+        "sandbox_shell" -> stringResource(R.string.tool_approval_sandbox_shell)
         "read_skill_file" -> {
             val name = skillNameOrId.orEmpty()
             if (name.isBlank()) {
@@ -1347,7 +1444,14 @@ private fun toolTimelineTitle(
         }
         "eval_python" -> stringResource(R.string.chat_message_tool_run_python_generic)
         "ask_user" -> stringResource(R.string.ask_user_answer_title)
-        else -> stringResource(R.string.chat_message_tool_call_generic, toolName)
+        else -> {
+            val trimmedName = toolName.trim()
+            if (trimmedName.isBlank()) {
+                stringResource(R.string.chat_message_tool_call_title)
+            } else {
+                stringResource(R.string.chat_message_tool_call_generic, trimmedName)
+            }
+        }
     }
 }
 
@@ -1360,32 +1464,39 @@ private fun toolTimelineSubtitle(
     progress: SearchAgentProgress? = null,
 ): String? {
     val isRunning = loading && content == null
-    return when (toolName) {
+    val argsObj = arguments.jsonObjectOrNull
+    val contentObj = content?.jsonObjectOrNull
+    val statusSubtitle = if (!isRunning) extractToolResultStatusSubtitle(content) else null
+    if (statusSubtitle is ToolResultStatusSubtitle.Interrupted) {
+        return stringResource(R.string.chat_message_tool_interrupted)
+    }
+
+    val primarySubtitle = when (toolName) {
         // search_agent：执行中读 store 最新步骤动作；完成读 summary；出错读 error
         "search_agent" -> if (isRunning) {
             progress?.let { liveSearchAgentSubtitle(it) }
                 ?: stringResource(R.string.notification_live_update_tool_call)
         } else {
-            content?.jsonObject?.get("summary")?.jsonPrimitiveOrNull?.contentOrNull
-                ?: content?.jsonObject?.get("notes")?.jsonArray?.firstOrNull()
+            contentObj?.get("summary")?.jsonPrimitiveOrNull?.contentOrNull
+                ?: (contentObj?.get("notes") as? JsonArray)?.firstOrNull()
                     ?.jsonPrimitiveOrNull?.contentOrNull
                 ?: progress?.let { liveSearchAgentSubtitle(it) }
         }
 
         "create_memory", "edit_memory" -> {
-            content?.jsonObject?.get("content")?.jsonPrimitiveOrNull?.contentOrNull
+            contentObj?.get("content")?.jsonPrimitiveOrNull?.contentOrNull
         }
 
         "search_web" -> {
-            content?.jsonObject?.get("answer")?.jsonPrimitiveOrNull?.contentOrNull
-                ?: content?.jsonObject?.get("items")?.jsonArray?.size
+            contentObj?.get("answer")?.jsonPrimitiveOrNull?.contentOrNull
+                ?: (contentObj?.get("items") as? JsonArray)?.size
                     ?.takeIf { it > 0 }
                     ?.let { stringResource(R.string.chat_message_tool_search_results_count, it) }
         }
 
         "scrape_web" -> {
-            arguments.jsonObject["url"]?.jsonPrimitiveOrNull?.contentOrNull
-                ?: arguments.jsonObject["urls"]?.jsonArray
+            argsObj?.get("url")?.jsonPrimitiveOrNull?.contentOrNull
+                ?: (argsObj?.get("urls") as? JsonArray)
                     ?.firstOrNull()
                     ?.jsonPrimitiveOrNull
                     ?.contentOrNull
@@ -1407,16 +1518,15 @@ private fun toolTimelineSubtitle(
         }
 
         "ask_user" -> {
-            val singleAnswer = runCatching {
-                content?.jsonObject?.get("answer")?.jsonPrimitiveOrNull?.contentOrNull
-            }.getOrNull()
+            val singleAnswer = contentObj?.get("answer")?.jsonPrimitiveOrNull?.contentOrNull
             if (singleAnswer != null) {
                 singleAnswer
             } else {
-                val answers = content?.jsonObject?.get("answers")?.jsonArray
+                val answers = contentObj?.get("answers") as? JsonArray
                 if (answers != null && answers.isNotEmpty()) {
-                    answers.mapNotNull { it.jsonObjectOrNull?.get("answer")?.jsonPrimitiveOrNull?.contentOrNull }.joinToString(", ")
-                } else if (content != null) {
+                    answers.mapNotNull { it.jsonObjectOrNull?.get("answer")?.jsonPrimitiveOrNull?.contentOrNull }
+                        .joinToString(", ")
+                } else if (content != null && statusSubtitle == null) {
                     stringResource(R.string.ask_user_no_reply)
                 } else {
                     null
@@ -1425,6 +1535,13 @@ private fun toolTimelineSubtitle(
         }
 
         else -> if (isRunning) stringResource(R.string.notification_live_update_tool_call) else null
+    }
+
+    if (!primarySubtitle.isNullOrBlank()) return primarySubtitle
+    return when (statusSubtitle) {
+        is ToolResultStatusSubtitle.Error ->
+            statusSubtitle.detail ?: stringResource(R.string.chat_message_tool_failed)
+        else -> null
     }
 }
 
@@ -1491,8 +1608,8 @@ private fun CompactAskUserTimelineItem(
         }
     }
 
-    val subtitle = if (isMultiQuestion) {
-        "${multiQuestions!!.first().question}… (+${multiQuestions.size - 1})"
+    val subtitle = if (isMultiQuestion && multiQuestions != null) {
+        "${multiQuestions.first().question}… (+${multiQuestions.size - 1})"
     } else {
         askUser.question
     }

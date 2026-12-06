@@ -454,6 +454,8 @@
     <string name="chat_message_tool_call_skill">Calling skill %1$s</string>
     <string name="chat_message_tool_call_result">Result</string>
     <string name="chat_message_tool_call_title">Tool Call</string>
+    <string name="chat_message_tool_interrupted">Interrupted</string>
+    <string name="chat_message_tool_failed">Tool call failed</string>
     <string name="chat_message_tool_shell_failed">Shell command failed</string>
     <string name="chat_message_tool_shell_failed_exit_code">Shell command failed (exit code %1$d)</string>
     <string name="chat_message_tool_shell_timed_out">Shell command timed out</string>
@@ -492,6 +494,7 @@
     <string name="chat_message_tool_search_prefix">Searching: %1$s</string>
     <string name="chat_message_tool_search_results_count">%1$d results</string>
     <string name="chat_message_tool_search_web">Search Web: %1$s</string>
+    <string name="chat_message_tool_search_web_generic">Search Web</string>
     <string name="chat_message_tool_run_script">Run script %1$s</string>
     <string name="chat_message_tool_run_script_generic">Run script</string>
     <string name="chat_message_tool_run_python_generic">Run Python</string>

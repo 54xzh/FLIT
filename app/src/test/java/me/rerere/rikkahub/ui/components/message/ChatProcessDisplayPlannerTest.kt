@@ -139,6 +139,7 @@ class ChatProcessDisplayPlannerTest {
         assertEquals(setOf(2), plan.hiddenNodeIndexes)
         assertEquals(setOf(1), plan.visibleTrailingProcessOwnerIndexes)
         assertTrue(plan.standaloneProcessSegmentsByIndex.isEmpty())
+        assertEquals(1, plan.trailingDisplaySegmentsByIndex[1]?.flatten()?.size)
     }
 
     @Test
@@ -388,5 +389,208 @@ class ChatProcessDisplayPlannerTest {
         )
 
         assertEquals(setOf(1, 2, 3), findCurrentGenerationNodeIndexes(nodes))
+    }
+
+    @Test
+    fun `preserves earlier steps and trailing tool result when multi-step tool call stops`() {
+        val modelId = Uuid.random()
+        val nodes = listOf(
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("帮我排查"))).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(
+                    UIMessagePart.Reasoning("第一步思考"),
+                    UIMessagePart.ToolCall("call_1", "search_web", """{"query":"a"}"""),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.TOOL,
+                parts = listOf(
+                    UIMessagePart.ToolResult(
+                        toolCallId = "call_1",
+                        toolName = "search_web",
+                        content = JsonPrimitive("ok"),
+                        arguments = JsonPrimitive("""{"query":"a"}"""),
+                    ),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(
+                    UIMessagePart.ToolCall("call_2", "workspace_read_file", "{}"),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.TOOL,
+                parts = listOf(
+                    UIMessagePart.ToolResult(
+                        toolCallId = "call_2",
+                        toolName = "workspace_read_file",
+                        content = JsonPrimitive("interrupted"),
+                        arguments = JsonPrimitive("{}"),
+                    ),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text("<app_context>The user stopped the output.</app_context>")),
+            ).toMessageNode(),
+        )
+
+        val plan = planChatProcessDisplay(
+            nodes = nodes,
+            keepTrailingProcessOwnerVisible = true,
+        )
+
+        assertEquals(setOf(3), plan.visibleTrailingProcessOwnerIndexes)
+        assertEquals(setOf(1, 2, 4, 5), plan.hiddenNodeIndexes)
+        assertEquals(listOf(2, 1), plan.prefixedDisplaySegmentsByIndex[3]?.map { it.size })
+        assertEquals(listOf(1), plan.trailingDisplaySegmentsByIndex[3]?.map { it.size })
+        assertTrue(plan.standaloneProcessSegmentsByIndex.isEmpty())
+    }
+
+    @Test
+    fun `attaches orphan trailing tool result to preceding assistant message with text`() {
+        val modelId = Uuid.random()
+        val nodes = listOf(
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("查一下"))).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(
+                    UIMessagePart.Text("我先查一下"),
+                    UIMessagePart.ToolCall("call_1", "search_web", """{"query":"x"}"""),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.TOOL,
+                parts = listOf(
+                    UIMessagePart.ToolResult(
+                        toolCallId = "call_1",
+                        toolName = "search_web",
+                        content = JsonPrimitive("interrupted"),
+                        arguments = JsonPrimitive("{}"),
+                    ),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text("<app_context>The user stopped the output.</app_context>")),
+            ).toMessageNode(),
+        )
+
+        val plan = planChatProcessDisplay(
+            nodes = nodes,
+            keepTrailingProcessOwnerVisible = true,
+        )
+
+        assertEquals(setOf(2, 3), plan.hiddenNodeIndexes)
+        assertEquals(listOf(1), plan.trailingDisplaySegmentsByIndex[1]?.map { it.size })
+        assertTrue(plan.standaloneProcessSegmentsByIndex.isEmpty())
+    }
+
+    @Test
+    fun `merges preceding assistant with text into trailing tool owner on multi-step interruption`() {
+        val modelId = Uuid.random()
+        val nodes = listOf(
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("查一下"))).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(
+                    UIMessagePart.Text("我先查一下"),
+                    UIMessagePart.ToolCall("call_1", "search_web", """{"query":"x"}"""),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.TOOL,
+                parts = listOf(
+                    UIMessagePart.ToolResult(
+                        toolCallId = "call_1",
+                        toolName = "search_web",
+                        content = JsonPrimitive("ok"),
+                        arguments = JsonPrimitive("{}"),
+                    ),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(
+                    UIMessagePart.ToolCall("call_2", "workspace_read_file", "{}"),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.TOOL,
+                parts = listOf(
+                    UIMessagePart.ToolResult(
+                        toolCallId = "call_2",
+                        toolName = "workspace_read_file",
+                        content = JsonPrimitive("interrupted"),
+                        arguments = JsonPrimitive("{}"),
+                    ),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text("<app_context>The user stopped the output.</app_context>")),
+            ).toMessageNode(),
+        )
+
+        val plan = planChatProcessDisplay(
+            nodes = nodes,
+            keepTrailingProcessOwnerVisible = true,
+        )
+
+        assertEquals(setOf(3), plan.visibleTrailingProcessOwnerIndexes)
+        assertEquals(setOf(1, 2, 4, 5), plan.hiddenNodeIndexes)
+        assertEquals(listOf(2, 1), plan.prefixedDisplaySegmentsByIndex[3]?.map { it.size })
+        assertEquals(listOf(1), plan.trailingDisplaySegmentsByIndex[3]?.map { it.size })
+        assertTrue(plan.standaloneProcessSegmentsByIndex.isEmpty())
+    }
+
+    @Test
+    fun `keeps historical interrupted turn stable across loading toggles`() {
+        val modelId = Uuid.random()
+        val nodes = listOf(
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("第一轮"))).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(UIMessagePart.ToolCall("call_1", "search_web", "{}")),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.TOOL,
+                parts = listOf(
+                    UIMessagePart.ToolResult(
+                        toolCallId = "call_1",
+                        toolName = "search_web",
+                        content = JsonPrimitive("interrupted"),
+                        arguments = JsonPrimitive("{}"),
+                    ),
+                ),
+            ).toMessageNode(),
+            UIMessage(
+                role = MessageRole.USER,
+                parts = listOf(UIMessagePart.Text("<app_context>The user stopped the output.</app_context>")),
+            ).toMessageNode(),
+            UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("第二轮"))).toMessageNode(),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                modelId = modelId,
+                parts = listOf(UIMessagePart.Text("正在回答")),
+            ).toMessageNode(),
+        )
+
+        val whileLoading = planChatProcessDisplay(nodes, keepTrailingProcessOwnerVisible = false)
+        val afterLoading = planChatProcessDisplay(nodes, keepTrailingProcessOwnerVisible = true)
+
+        assertEquals(whileLoading, afterLoading)
+        assertEquals(setOf(1), whileLoading.visibleTrailingProcessOwnerIndexes)
+        assertEquals(setOf(2, 3), whileLoading.hiddenNodeIndexes)
+        assertEquals(listOf(1), whileLoading.trailingDisplaySegmentsByIndex[1]?.map { it.size })
+        assertTrue(whileLoading.standaloneProcessSegmentsByIndex.isEmpty())
     }
 }

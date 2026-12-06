@@ -232,7 +232,48 @@ private fun hasGlyphInConfiguredFont(context: android.content.Context, config: F
 private data class StreamingMessageDisplayInput(
     val message: UIMessage,
     val leadingProcessParts: List<List<UIMessagePart>>,
+    val trailingProcessParts: List<List<UIMessagePart>>,
 )
+
+internal fun hasVisibleMessageContent(
+    parts: List<UIMessagePart>,
+    renderBlocks: List<MessageRenderBlock>,
+    hiddenToolCallIds: Set<String> = emptySet(),
+): Boolean {
+    if (!parts.isEmptyUIMessage()) return true
+    return renderBlocks.any { block ->
+        when (block) {
+            is MessageRenderBlock.ProcessGroup -> {
+                val toolApprovalIds = block.parts
+                    .filterIsInstance<UIMessagePart.ToolApproval>()
+                    .mapTo(hashSetOf()) { it.toolCallId }
+                val resolvedToolCallIds = hiddenToolCallIds + block.parts
+                    .filterIsInstance<UIMessagePart.ToolResult>()
+                    .mapNotNull { it.toolCallId.takeIf(String::isNotBlank) }
+                block.parts.any { part ->
+                    when (part) {
+                        is UIMessagePart.ToolCall -> !(
+                            part.toolCallId.isNotBlank() &&
+                                part.toolCallId in resolvedToolCallIds &&
+                                part.toolCallId !in toolApprovalIds
+                            )
+                        else -> part.isProcessDisplayPart()
+                    }
+                }
+            }
+
+            is MessageRenderBlock.TextBlock ->
+                block.part.text.stripInterruptedAppContextForDisplay().isNotBlank()
+
+            is MessageRenderBlock.ImageGroup -> block.parts.any { it.url.isNotBlank() }
+            is MessageRenderBlock.VideoGroup -> block.parts.any { it.url.isNotBlank() }
+            is MessageRenderBlock.AudioGroup -> block.parts.any { it.url.isNotBlank() }
+            is MessageRenderBlock.DocumentGroup -> block.parts.any { it.url.isNotBlank() }
+            is MessageRenderBlock.QuotedFollowUpBlock -> block.part.text.isNotBlank()
+            is MessageRenderBlock.WorkspaceFileReferenceGroup -> false
+        }
+    }
+}
 
 @Composable
 private fun MarkdownFontDebugInfo(role: MessageRole) {
@@ -266,6 +307,7 @@ internal fun ChatMessage(
     showInlineTokenUsage: Boolean = true,
     hiddenToolCallIds: Set<String> = emptySet(),
     leadingProcessParts: List<List<UIMessagePart>> = emptyList(),
+    trailingProcessParts: List<List<UIMessagePart>> = emptyList(),
     reasoningBodyStates: SnapshotStateMap<String, ReasoningBodyState>? = null,
     onOpenToolPreview: (toolCallId: String, toolName: String, hasResult: Boolean) -> Unit = { _, _, _ -> },
     conversationId: Uuid? = null,
@@ -300,6 +342,7 @@ internal fun ChatMessage(
         value = StreamingMessageDisplayInput(
             message = rawMessage,
             leadingProcessParts = leadingProcessParts,
+            trailingProcessParts = trailingProcessParts,
         ),
         intervalMs = streamingContentUpdateIntervalMs,
         key = rawMessage.id,
@@ -307,11 +350,13 @@ internal fun ChatMessage(
     val displayState = remember(
         displayInput.message,
         displayInput.leadingProcessParts,
+        displayInput.trailingProcessParts,
         workspaceFileReferenceContext,
     ) {
         buildChatMessageDisplayState(
             message = displayInput.message,
             leadingDisplaySegments = displayInput.leadingProcessParts,
+            trailingDisplaySegments = displayInput.trailingProcessParts,
             workspaceFileReferenceContext = workspaceFileReferenceContext,
         )
     }
@@ -381,9 +426,16 @@ internal fun ChatMessage(
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        val shouldShowMessageHeader = !message.parts.isEmptyUIMessage() && when (message.role) {
-            MessageRole.ASSISTANT -> showAssistantHeader
-            MessageRole.USER -> true
+        val hasVisibleContent = remember(message.parts, displayState.renderBlocks, hiddenToolCallIds) {
+            hasVisibleMessageContent(
+                parts = message.parts,
+                renderBlocks = displayState.renderBlocks,
+                hiddenToolCallIds = hiddenToolCallIds,
+            )
+        }
+        val shouldShowMessageHeader = when (message.role) {
+            MessageRole.ASSISTANT -> showAssistantHeader && hasVisibleContent
+            MessageRole.USER -> !message.parts.isEmptyUIMessage()
             else -> false
         }
         if (shouldShowMessageHeader) {
