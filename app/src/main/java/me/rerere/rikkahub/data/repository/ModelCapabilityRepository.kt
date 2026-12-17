@@ -18,7 +18,7 @@ import me.rerere.ai.registry.RemoteModelCapability
 import me.rerere.ai.registry.RemoteModelCapabilityCache
 import me.rerere.ai.registry.RemoteModelNameResolver
 import me.rerere.ai.registry.RemoteModelCapabilityResolver
-import me.rerere.ai.registry.ModelRegistry
+import me.rerere.ai.provider.withAutomaticCapabilities
 import me.rerere.common.http.await
 import me.rerere.rikkahub.data.datastore.ModelCapabilityStore
 import me.rerere.rikkahub.utils.JsonInstant
@@ -30,6 +30,36 @@ private const val TAG = "ModelCapabilityRepo"
 private const val OPENROUTER_PROVIDER_ID = "openrouter"
 private const val MODELS_DEV_API_URL = "https://models.dev/api.json"
 private const val REFRESH_INTERVAL_MILLIS = 24L * 60L * 60L * 1000L
+
+internal fun Model.explicitDisplayNameOrNull(): String? =
+    displayName.trim().takeIf { it.isNotEmpty() && it != modelId.trim() }
+
+internal fun Model.withFetchedMetadata(fetched: Model): Model {
+    if (modelId != fetched.modelId) return this
+    fun String?.fillMissing(value: String?) =
+        if (isNullOrBlank() && !value.isNullOrBlank()) value else this
+
+    val syncCapabilities = capabilitySource == ModelCapabilitySource.AUTO &&
+        (gatewayCapabilities != null || fetched.gatewayCapabilities != null)
+    val updated = when {
+        !syncCapabilities -> this
+        fetched.capabilitySource == ModelCapabilitySource.AUTO -> copy(
+            gatewayCapabilities = fetched.gatewayCapabilities,
+            inputModalities = fetched.inputModalities,
+            outputModalities = fetched.outputModalities,
+            abilities = fetched.abilities,
+        )
+        else -> copy(gatewayCapabilities = null).withAutomaticCapabilities()
+    }
+    return updated.copy(
+        ownedBy = fetched.ownedBy,
+        channelLabel = fetched.channelLabel,
+        displayName = if (explicitDisplayNameOrNull() != null) displayName
+            else fetched.explicitDisplayNameOrNull() ?: displayName,
+        iconUrl = iconUrl.fillMissing(fetched.iconUrl),
+        providerSlug = providerSlug.fillMissing(fetched.providerSlug),
+    )
+}
 
 class ModelCapabilityRepository(
     private val client: OkHttpClient,
@@ -81,19 +111,8 @@ class ModelCapabilityRepository(
         }
     }
 
-    fun applyCapability(model: Model, capability: RemoteModelCapability): Model {
-        return model.copy(
-            inputModalities = capability.inputModalities,
-            outputModalities = capability.outputModalities,
-            abilities = capability.abilities,
-            capabilitySource = ModelCapabilitySource.AUTO,
-        )
-    }
-
-    suspend fun applyOpenRouterCapability(model: Model): Model {
-        val capability = resolveOpenRouterCapability(model.modelId) ?: return model.withRegistryCapabilities()
-        return applyCapability(model, capability)
-    }
+    suspend fun applyOpenRouterCapability(model: Model): Model =
+        model.withAutomaticCapabilities(resolveOpenRouterCapability(model.modelId))
 
     suspend fun applyCapabilitiesForProvider(model: Model, provider: ProviderSetting): Model {
         return if (provider.canUseRemoteModelCapabilityDefaults()) {
@@ -108,7 +127,8 @@ class ModelCapabilityRepository(
         if (!provider.canUseRemoteModelCapabilityDefaults()) {
             return withCapabilities
         }
-        val displayName = resolveDisplayNameForProvider(withCapabilities.modelId, provider)
+        val displayName = withCapabilities.explicitDisplayNameOrNull()
+            ?: resolveDisplayNameForProvider(withCapabilities.modelId, provider)
             ?: withCapabilities.modelId
         return withCapabilities.copy(displayName = displayName)
     }
@@ -122,7 +142,7 @@ class ModelCapabilityRepository(
                 model
             } else {
                 resolver.resolve(model.modelId).capabilityOrNull
-                    ?.let { applyCapability(model, it) }
+                    ?.let { model.withAutomaticCapabilities(it) }
                     ?: model
             }
         }
@@ -174,20 +194,10 @@ fun ProviderSetting.canUseRemoteModelCapabilityDefaults(): Boolean {
     return this is ProviderSetting.OpenAI
 }
 
-fun Model.withRegistryCapabilities(): Model {
-    val inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId)
-    val outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(modelId)
-    val abilities = ModelRegistry.MODEL_ABILITIES.getData(modelId)
-    return copy(
-        inputModalities = inputModalities,
-        outputModalities = outputModalities,
-        abilities = abilities,
-        capabilitySource = ModelCapabilitySource.AUTO,
-    )
-}
+fun Model.withRegistryCapabilities(): Model = withAutomaticCapabilities()
 
 fun Model.markCapabilitiesManual(): Model {
-    return copy(capabilitySource = ModelCapabilitySource.MANUAL)
+    return copy(capabilitySource = ModelCapabilitySource.MANUAL, gatewayCapabilities = null)
 }
 
 fun Model.withSafeChatDefaults(): Model {

@@ -45,6 +45,9 @@ data class Model(
     val imageGenCapabilities: ImageGenCapabilities? = null,
     val quota: ModelQuota? = null,
     val capabilitySource: ModelCapabilitySource = ModelCapabilitySource.MANUAL,
+    val gatewayCapabilities: GatewayCapabilities? = null,
+    val ownedBy: String? = null,
+    val channelLabel: String? = null,
 )
 
 // 图片生成模型的能力描述: 支持哪些宽高比/分辨率档位/质量档

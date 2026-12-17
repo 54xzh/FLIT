@@ -974,6 +974,7 @@ private fun ModelItem(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        ModelOwnerTag(model)
                         ModelTypeTag(model = model)
 
                         ModelModalityTag(model = model)
@@ -1065,6 +1066,7 @@ private fun ModelItem(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
+                            ModelOwnerTag(model)
                             ModelTypeTag(model = model)
 
                             ModelModalityTag(model = model)
@@ -1096,6 +1098,14 @@ fun ModelTypeTag(model: Model) {
                 }
             )
         )
+    }
+}
+
+@Composable
+fun ModelOwnerTag(model: Model) {
+    val owner = (model.channelLabel ?: model.ownedBy)?.takeIf { it.isNotBlank() } ?: return
+    Tag(type = TagType.INFO) {
+        Text(text = owner, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

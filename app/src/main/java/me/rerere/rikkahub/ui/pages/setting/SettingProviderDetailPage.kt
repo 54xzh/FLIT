@@ -146,6 +146,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.codex.CodexAuthService
 import me.rerere.rikkahub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkahub.ui.components.ai.ModelModalityTag
+import me.rerere.rikkahub.ui.components.ai.ModelOwnerTag
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.ai.ModelTypeTag
 import me.rerere.rikkahub.ui.components.ai.ProviderBalanceText
@@ -182,6 +183,8 @@ import me.rerere.rikkahub.data.model.Tag as DataTag
 import me.rerere.rikkahub.ui.components.ui.FormItem
 import me.rerere.rikkahub.data.repository.ModelQuotaRepository
 import me.rerere.rikkahub.data.repository.ModelCapabilityRepository
+import me.rerere.rikkahub.data.repository.explicitDisplayNameOrNull
+import me.rerere.rikkahub.data.repository.withFetchedMetadata
 import me.rerere.rikkahub.data.repository.QuotaUsageResult
 import me.rerere.rikkahub.data.repository.canUseRemoteModelCapabilityDefaults
 import me.rerere.rikkahub.data.repository.markCapabilitiesManual
@@ -2801,34 +2804,13 @@ private fun ModelList(
         }
     }
     
-    // Sync icon data from fresh API response to existing saved models
     LaunchedEffect(modelList) {
         if (modelList.isEmpty()) return@LaunchedEffect
-        
-        var needsUpdate = false
-        val updatedModels = providerSetting.models.map { savedModel ->
-            // Find matching model from fresh API data
-            val freshModel = modelList.find { it.modelId == savedModel.modelId }
-            if (freshModel != null) {
-                // Update icon data if fresh model has data that saved model lacks
-                val shouldUpdateIcon = savedModel.iconUrl.isNullOrBlank() && !freshModel.iconUrl.isNullOrBlank()
-                val shouldUpdateSlug = savedModel.providerSlug.isNullOrBlank() && !freshModel.providerSlug.isNullOrBlank()
-                
-                if (shouldUpdateIcon || shouldUpdateSlug) {
-                    needsUpdate = true
-                    savedModel.copy(
-                        iconUrl = if (shouldUpdateIcon) freshModel.iconUrl else savedModel.iconUrl,
-                        providerSlug = if (shouldUpdateSlug) freshModel.providerSlug else savedModel.providerSlug
-                    )
-                } else {
-                    savedModel
-                }
-            } else {
-                savedModel
-            }
+        val fetchedById = modelList.associateBy { it.modelId }
+        val updatedModels = providerSetting.models.map { saved ->
+            fetchedById[saved.modelId]?.let { saved.withFetchedMetadata(it) } ?: saved
         }
-        
-        if (needsUpdate) {
+        if (updatedModels != providerSetting.models) {
             onUpdateProvider(providerSetting.copyProvider(models = updatedModels).ensureVisibleQuotaGroups())
         }
     }
@@ -2842,7 +2824,7 @@ private fun ModelList(
 
     fun scheduleGeneratedNameIfNeeded(model: Model) {
         scope.launch {
-            if (model.hasExplicitDisplayName()) {
+            if (model.explicitDisplayNameOrNull() != null) {
                 return@launch
             }
             val remoteDisplayName = modelCapabilityRepository.resolveDisplayNameForProvider(
@@ -3033,10 +3015,29 @@ private fun ModelList(
     }
 }
 
-private fun Model.hasExplicitDisplayName(): Boolean {
-    val modelId = modelId.trim()
-    val displayName = displayName.trim()
-    return displayName.isNotBlank() && displayName != modelId
+@Composable
+private fun ModelPickerDetails(model: Model) {
+    val name = model.explicitDisplayNameOrNull()
+    Text(text = name ?: model.modelId, style = MaterialTheme.typography.titleSmall)
+    if (name != null) {
+        Text(
+            text = model.modelId,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    val modelMeta = remember(model) {
+        if (model.capabilitySource == ModelCapabilitySource.AUTO) model
+        else model.withRegistryCapabilities()
+    }
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        ModelOwnerTag(model)
+        ModelModalityTag(model = modelMeta)
+        ModelAbilityTag(model = modelMeta)
+    }
 }
 
 @Composable
@@ -3120,6 +3121,11 @@ private fun ModelSettingsForm(
                     providerSlug
                 } else {
                     model.providerSlug
+                },
+                channelLabel = originalModel?.takeIf { it.modelId == id }?.channelLabel,
+                ownedBy = originalModel?.takeIf { it.modelId == id }?.ownedBy,
+                gatewayCapabilities = originalModel?.gatewayCapabilities?.takeIf {
+                    id == originalModel.modelId && model.capabilitySource == ModelCapabilitySource.AUTO
                 },
                 iconUrl = if (id == originalModel?.modelId) originalModel.iconUrl else null,
             ).let { updated ->
@@ -3721,24 +3727,7 @@ private fun ModelPickerFab(
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text(
-                                        text = model.modelId,
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        val modelMeta = remember(model) {
-                                            if (model.capabilitySource == ModelCapabilitySource.AUTO) {
-                                                model
-                                            } else {
-                                                model.withRegistryCapabilities()
-                                            }
-                                        }
-                                        ModelModalityTag(model = modelMeta)
-                                        ModelAbilityTag(model = modelMeta)
-                                    }
+                                    ModelPickerDetails(model)
                                 }
                                 IconButton(
                                     onClick = {
@@ -4060,29 +4049,7 @@ private fun ModelPicker(
                                     ),
                                     modifier = Modifier.weight(1f),
                                 ) {
-                                    Text(
-                                        text = it.modelId,
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        val modelMeta = remember(it) {
-                                            if (it.capabilitySource == ModelCapabilitySource.AUTO) {
-                                                it
-                                            } else {
-                                                it.withRegistryCapabilities()
-                                            }
-                                        }
-                                        ModelModalityTag(
-                                            model = modelMeta,
-                                        )
-                                        ModelAbilityTag(
-                                            model = modelMeta,
-                                        )
-                                    }
+                                    ModelPickerDetails(it)
                                 }
                                 IconButton(
                                     onClick = {
@@ -4569,6 +4536,7 @@ private fun ModelCard(
                             )
                         }
                     }
+                    ModelOwnerTag(model)
                     ModelTypeTag(model = model)
                     ModelModalityTag(model = model)
                     ModelAbilityTag(model = model)

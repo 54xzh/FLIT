@@ -20,7 +20,10 @@ import me.rerere.ai.provider.DecisionParams
 import me.rerere.ai.provider.DecisionResult
 import me.rerere.ai.provider.ImageEditParams
 import me.rerere.ai.provider.ImageGenerationParams
-import me.rerere.ai.provider.ModelCapabilitySource
+import me.rerere.ai.provider.withAutomaticCapabilities
+import me.rerere.ai.provider.providers.openai.gatewayCapabilities
+import me.rerere.ai.provider.providers.openai.modelListRequest
+import me.rerere.ai.provider.providers.openai.channelLabel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
@@ -107,12 +110,7 @@ class OpenAIProvider(
         providerSetting: ProviderSetting.OpenAI,
         forceEmbeddingType: Boolean = false
     ): List<Model> {
-        val request = Request.Builder()
-            .url(url)
-            .addHeader("Authorization", "Bearer $key")
-            .get()
-            .build()
-
+        val request = modelListRequest(url, key)
         val response = client.configureClientWithProxy(providerSetting.proxy).newCall(request).await()
         if (!response.isSuccessful) {
             // Don't fail completely if embedding endpoint fails, just return empty
@@ -166,6 +164,9 @@ class OpenAIProvider(
                 type = if (isEmbedding) me.rerere.ai.provider.ModelType.EMBEDDING else me.rerere.ai.provider.ModelType.CHAT,
                 outputModalities = listOf(me.rerere.ai.provider.Modality.TEXT),
                 iconUrl = iconUrl,
+                channelLabel = modelObj.channelLabel(),
+                ownedBy = (modelObj["owned_by"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() },
                 providerSlug = providerSlug
             ).withDetectedDecisionType()
 
@@ -173,16 +174,9 @@ class OpenAIProvider(
                 baseModel
             } else {
                 val capability = openRouterModelCapabilityProvider?.resolve(id)
-                if (capability == null) {
-                    baseModel
-                } else {
-                    baseModel.copy(
-                        inputModalities = capability.inputModalities,
-                        outputModalities = capability.outputModalities,
-                        abilities = capability.abilities,
-                        capabilitySource = ModelCapabilitySource.AUTO,
-                    )
-                }
+                val gateway = if (isEmbedding) null else modelObj.gatewayCapabilities()
+                if (capability == null && gateway == null) baseModel
+                else baseModel.copy(gatewayCapabilities = gateway).withAutomaticCapabilities(capability)
             }
         }
     }
