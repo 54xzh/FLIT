@@ -60,6 +60,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.Icons
@@ -88,6 +90,7 @@ import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.nav.OneUITopAppBar
 import me.rerere.rikkahub.ui.components.ui.FormItem
+import me.rerere.rikkahub.ui.components.ui.HapticSwitch
 import me.rerere.rikkahub.ui.hooks.HapticPattern
 import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
 import me.rerere.rikkahub.ui.theme.AppShapes
@@ -1061,6 +1064,23 @@ private fun DefaultLiveModelSetting(
                         }
                     }
                 }
+
+                HorizontalDivider()
+
+                val spacingLabel = stringResource(R.string.setting_model_page_duplex_clean_spaces)
+                FormItem(
+                    label = { Text(spacingLabel) },
+                    description = { Text(stringResource(R.string.setting_model_page_duplex_clean_spaces_desc)) },
+                    tail = {
+                        HapticSwitch(
+                            checked = settings.duplexCleanChineseSpaces,
+                            onCheckedChange = { enabled ->
+                                vm.updateSettings { it.copy(duplexCleanChineseSpaces = enabled) }
+                            },
+                            modifier = Modifier.semantics { contentDescription = spacingLabel }
+                        )
+                    }
+                )
 
                 HorizontalDivider()
 

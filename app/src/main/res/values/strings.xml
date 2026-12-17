@@ -1404,6 +1404,8 @@
     <string name="setting_model_page_live_voice_default">Default (Auto)</string>
     <string name="setting_model_page_live_voice_custom_label">Custom voice name</string>
     <string name="setting_model_page_live_voice_custom_placeholder">e.g. Puck, Aoede, or any preset name</string>
+    <string name="setting_model_page_duplex_clean_spaces">Remove extra spaces in Chinese transcripts</string>
+    <string name="setting_model_page_duplex_clean_spaces_desc">Applies to both speakers in new Gemini Live Duplex 1 calls. Keeps spaces between English words.</string>
     <string name="setting_model_page_live_voice_prompt">Extra Voice Prompt</string>
     <string name="setting_model_page_live_voice_prompt_desc">Appended to system instructions during Live voice calls to guide natural spoken responses. Clear it to disable.</string>
     <string name="setting_model_page_live_voice_prompt_placeholder">Leave blank to disable extra voice prompt</string>

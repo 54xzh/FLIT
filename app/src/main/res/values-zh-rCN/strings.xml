@@ -1873,6 +1873,8 @@
   <string name="setting_model_page_live_voice_default">默认（自动）</string>
   <string name="setting_model_page_live_voice_custom_label">自定义音色名称</string>
   <string name="setting_model_page_live_voice_custom_placeholder">例如 Puck、Aoede 或其他预设音色名</string>
+  <string name="setting_model_page_duplex_clean_spaces">清理中文转写中的多余空格</string>
+  <string name="setting_model_page_duplex_clean_spaces_desc">仅对新发起的 Gemini Live Duplex 1 通话生效。清理双方的转写文本，保留英文单词间的空格。</string>
   <string name="setting_model_page_live_voice_prompt">语音额外提示词</string>
   <string name="setting_model_page_live_voice_prompt_desc">在实时语音通话时附加到系统提示词中，用于引导更自然的口语表达；清空即可停用。</string>
   <string name="setting_model_page_live_voice_prompt_placeholder">留空则不附加额外语音提示词</string>

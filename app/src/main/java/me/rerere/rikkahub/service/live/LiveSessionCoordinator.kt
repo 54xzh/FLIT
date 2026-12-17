@@ -514,9 +514,10 @@ class LiveSessionCoordinator(
         val videoFrameSource: LiveVideoFrameSource?,
         val toolBridge: LiveToolBridge?,
         val initialHistoryTurns: List<UIMessage>,
+        cleanChineseSpaces: Boolean,
         val sessionScope: CoroutineScope,
     ) {
-        val transcriptAggregator = LiveTranscriptAggregator()
+        val transcriptAggregator = LiveTranscriptAggregator(cleanChineseSpaces)
         val playbackChannel = Channel<PlaybackEnvelope>(
             capacity = LiveAudioConfig.DEFAULT_PLAYBACK_QUEUE_CAPACITY,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -724,6 +725,7 @@ class LiveSessionCoordinator(
                 videoFrameSource = videoFrameSource,
                 toolBridge = toolBridge,
                 initialHistoryTurns = initialHistoryTurns,
+                cleanChineseSpaces = liveSession.isDuplex && settings.duplexCleanChineseSpaces,
                 sessionScope = sessionScope,
             )
             activeSession = created

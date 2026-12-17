@@ -295,6 +295,7 @@ class LiveSessionCoordinatorTest {
         temporaryConversation: Boolean = false,
         promptContextProvider: LivePromptContextProvider = LivePromptContextProvider.NoOp,
         liveVoicePromptOverride: String? = null,
+        duplexCleanChineseSpaces: Boolean? = null,
     ): Fixture {
         val transport = FakeTransport()
         val liveClient = GeminiLiveClient(
@@ -318,11 +319,10 @@ class LiveSessionCoordinatorTest {
             liveModelId = liveModel.id,
             liveVoiceName = "Aoede",
         )
-        val settings = if (liveVoicePromptOverride != null) {
-            baseSettings.copy(liveVoicePrompt = liveVoicePromptOverride)
-        } else {
-            baseSettings
-        }
+        val settings = baseSettings.copy(
+            liveVoicePrompt = liveVoicePromptOverride ?: baseSettings.liveVoicePrompt,
+            duplexCleanChineseSpaces = duplexCleanChineseSpaces ?: baseSettings.duplexCleanChineseSpaces,
+        )
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val coordinator = LiveSessionCoordinator(
             coordinatorScope = scope,
@@ -353,6 +353,39 @@ class LiveSessionCoordinatorTest {
         val store: FakeConversationStore,
         val platform: FakePlatformController,
     )
+
+    @Test
+    fun `only Duplex cleans Chinese spacing by default and the switch restores original spacing`() = runBlocking {
+        suspend fun checkSpacing(modelId: String, enabled: Boolean?, expected: String) {
+            val model = Model(modelId = modelId, type = ModelType.LIVE)
+            val provider = ProviderSetting.Google(apiKey = "k1", models = listOf(model))
+            val assistant = Assistant(id = Uuid.random(), name = "Voice")
+            val conversation = Conversation(assistantId = assistant.id, messageNodes = emptyList())
+            val fixture = createTestFixture(
+                conversation, assistant, model, provider, duplexCleanChineseSpaces = enabled,
+            )
+            try {
+                val start = async { fixture.coordinator.startSession(conversation.id) }
+                awaitCondition { fixture.transport.connections.firstOrNull()?.sentFrames?.isNotEmpty() == true }
+                val conn = fixture.transport.connections.single()
+                conn.simulateMessage("""{"event_type":"interaction.created","interaction_id":"test"}""")
+                assertTrue(start.await())
+                conn.simulateMessage("""{"event_type":"output.transcript.start","transcript_id":"u","source":"user"}""")
+                conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"u","text":"你 好 Live 1"}""")
+                awaitCondition { fixture.coordinator.state.value.liveUserTranscript == expected }
+                conn.simulateMessage("""{"event_type":"output.transcript.stop","transcript_id":"u"}""")
+                awaitCondition { fixture.store.current(conversation.id)?.currentMessages?.size == 1 }
+                val message = requireNotNull(fixture.store.current(conversation.id)).currentMessages.single()
+                assertEquals(expected, (message.parts.single() as UIMessagePart.Text).text)
+            } finally {
+                fixture.coordinator.stopSession()
+                fixture.scope.cancel()
+            }
+        }
+        checkSpacing("gemini-live-duplex-1", null, "你好 Live 1")
+        checkSpacing("gemini-live-duplex-1", false, "你 好 Live 1")
+        checkSpacing("gemini-live-1", true, "你 好 Live 1")
+    }
 
     @Test
     fun `Duplex seeds history once keeps muted audio silent and preserves overlapping turns`() = runBlocking {

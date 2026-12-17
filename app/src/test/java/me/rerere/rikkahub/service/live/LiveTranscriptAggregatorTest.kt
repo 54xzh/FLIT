@@ -11,6 +11,27 @@ import org.junit.Test
 class LiveTranscriptAggregatorTest {
 
     @Test
+    fun `Duplex cleans Chinese spaces across chunks without rewriting punctuation`() {
+        val aggregator = LiveTranscriptAggregator(cleanChineseSpaces = true)
+        val raw = "我 这边 看不到 具体 时间 呢, 你 看 一眼 手机 或者 电脑 就 知道了. 现在 是 几点 了 呀, 你 在忙 着 什么 事 呢?"
+        val expected = "我这边看不到具体时间呢,你看一眼手机或者电脑就知道了.现在是几点了呀,你在忙着什么事呢?"
+        aggregator.onTranscript(Transcript("m", MessageRole.ASSISTANT, "", false))
+        for (char in raw) aggregator.onTranscript(Transcript("m", null, char.toString(), false))
+        assertEquals(expected, aggregator.snapshot().liveAssistantTranscript)
+        assertEquals(expected, aggregator.onTranscript(Transcript("m", null, "", true)).single().text)
+    }
+
+    @Test
+    fun `Duplex preserves mixed text and line breaks when flushing unfinished transcripts`() {
+        val aggregator = LiveTranscriptAggregator(cleanChineseSpaces = true)
+        val raw = "請　問   你 用 Gemini Live 1 嗎 ？ 好 的\nHello, 世界 你好 123 45"
+        val expected = "請問你用 Gemini Live 1 嗎？好的\nHello, 世界你好 123 45"
+        aggregator.onTranscript(Transcript("u", MessageRole.USER, raw, false))
+        assertEquals(expected, aggregator.snapshot().liveUserTranscript)
+        assertEquals(expected, aggregator.flushAll().single().text)
+    }
+
+    @Test
     fun `Live 1 interruption keeps the next user transcript open`() {
         val aggregator = LiveTranscriptAggregator()
         aggregator.onTranscript(Transcript("m", MessageRole.ASSISTANT, "First", false))

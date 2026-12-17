@@ -32,7 +32,7 @@ data class LiveTranscriptSnapshot(
  * - Buffers are cleared upon finalization so duplicate turns are never emitted on repeated
  *   completion/flush calls.
  */
-class LiveTranscriptAggregator {
+class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) {
     private val lock = Any()
     private val userBuffer = StringBuilder()
     private val assistantBuffer = StringBuilder()
@@ -54,7 +54,11 @@ class LiveTranscriptAggregator {
             Transcript(role).also { transcripts[event.id] = it }
         }
         if (stream.finished) return@synchronized emptyList()
-        stream.text.append(event.text)
+        if (cleanChineseSpaces) {
+            stream.text.appendWithChineseSpacing(event.text)
+        } else {
+            stream.text.append(event.text)
+        }
         stream.finished = event.finished
         if (event.finished) drainTranscriptsLocked() else emptyList()
     }
@@ -224,3 +228,29 @@ class LiveTranscriptAggregator {
         )
     }
 }
+
+// A run of spaces can span several deltas. Decide what to keep only when the next
+// character arrives, so subtitles, saved messages and reconnect history agree.
+private fun StringBuilder.appendWithChineseSpacing(delta: String) {
+    delta.forEachIndexed { index, next ->
+        if (!next.isWordSpace() && lastOrNull()?.isWordSpace() == true) {
+            var start = length - 1
+            while (start > 0 && this[start - 1].isWordSpace()) start--
+            if (start > 0 && shouldJoinChinese(start, delta, index)) setLength(start)
+        }
+        append(next)
+    }
+}
+
+private fun StringBuilder.shouldJoinChinese(start: Int, delta: String, index: Int): Boolean {
+    val rightHan = Character.isIdeographic(delta.codePointAt(index))
+    if (Character.isIdeographic(codePointBefore(start))) {
+        return rightHan || delta[index] in SENTENCE_PUNCTUATION
+    }
+    return rightHan && start >= 2 && this[start - 1] in SENTENCE_PUNCTUATION &&
+        Character.isIdeographic(codePointBefore(start - 1))
+}
+
+private const val SENTENCE_PUNCTUATION = "，。！？、；：,.!?;:"
+
+private fun Char.isWordSpace() = this == ' ' || this == '\u3000' || this == '\u00A0'

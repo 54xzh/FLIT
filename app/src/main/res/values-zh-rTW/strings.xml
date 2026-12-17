@@ -1104,6 +1104,8 @@
   <string name="setting_model_page_live_voice_default">預設（自動）</string>
   <string name="setting_model_page_live_voice_custom_label">自訂音色名稱</string>
   <string name="setting_model_page_live_voice_custom_placeholder">例如 Puck、Aoede 或其他預設音色名</string>
+  <string name="setting_model_page_duplex_clean_spaces">移除中文轉寫中的多餘空格</string>
+  <string name="setting_model_page_duplex_clean_spaces_desc">僅適用於新撥打的 Gemini Live Duplex 1 通話。移除雙方轉寫文字中的多餘空格，保留英文單字間的空格。</string>
   <string name="setting_model_page_live_voice_prompt">語音額外提示詞</string>
   <string name="setting_model_page_live_voice_prompt_desc">在即時語音通話時附加到系統提示詞中，用於引導更自然的口語表達；清空即可停用。</string>
   <string name="setting_model_page_live_voice_prompt_placeholder">留空則不附加額外語音提示詞</string>

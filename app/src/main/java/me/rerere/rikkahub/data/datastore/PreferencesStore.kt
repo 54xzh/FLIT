@@ -287,6 +287,7 @@ class SettingsStore(
         val LIVE_MODEL = stringPreferencesKey("live_model")
         val LIVE_VOICE_NAME = stringPreferencesKey("live_voice_name")
         val LIVE_VOICE_PROMPT = stringPreferencesKey("live_voice_prompt")
+        val DUPLEX_CLEAN_CHINESE_SPACES = booleanPreferencesKey("duplex_clean_chinese_spaces")
 
         // 提供商
         val PROVIDERS = stringPreferencesKey("providers")
@@ -569,6 +570,7 @@ class SettingsStore(
                 liveModelId = preferences[LIVE_MODEL]?.let { runCatching { Uuid.parse(it) }.getOrNull() },
                 liveVoiceName = preferences[LIVE_VOICE_NAME]?.takeIf { it.isNotBlank() },
                 liveVoicePrompt = preferences[LIVE_VOICE_PROMPT] ?: DEFAULT_LIVE_VOICE_PROMPT,
+                duplexCleanChineseSpaces = preferences[DUPLEX_CLEAN_CHINESE_SPACES] ?: true,
                 assistantId = assistantId,
                 writeGeneration = preferences[SETTINGS_WRITE_GENERATION] ?: 0L,
                 chatTarget = preferences[CHAT_TARGET]?.let { raw ->
@@ -1054,6 +1056,7 @@ class SettingsStore(
                     preferences[LIVE_VOICE_NAME] = it
                 } ?: preferences.remove(LIVE_VOICE_NAME)
                 preferences[LIVE_VOICE_PROMPT] = finalSettingsToSave.liveVoicePrompt
+                preferences[DUPLEX_CLEAN_CHINESE_SPACES] = finalSettingsToSave.duplexCleanChineseSpaces
 
                 preferences[PROVIDERS] = JsonInstant.encodeToString(finalSettingsToSave.providers)
 
@@ -1345,6 +1348,7 @@ data class Settings(
     val liveModelId: Uuid? = null,
     val liveVoiceName: String? = null,
     val liveVoicePrompt: String = DEFAULT_LIVE_VOICE_PROMPT,
+    val duplexCleanChineseSpaces: Boolean = true,
     val assistantId: Uuid = DEFAULT_ASSISTANT_ID,
     val chatTarget: ChatTarget = ChatTarget.Assistant(DEFAULT_ASSISTANT_ID),
     val providers: List<ProviderSetting> = DEFAULT_PROVIDERS,
