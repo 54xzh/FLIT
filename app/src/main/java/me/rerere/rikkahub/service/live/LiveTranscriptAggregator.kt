@@ -2,15 +2,14 @@ package me.rerere.rikkahub.service.live
 
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.providers.google.live.GeminiLiveEvent
+import kotlin.uuid.Uuid
 
-/**
- * A completed conversational turn extracted from streaming Gemini Live transcriptions,
- * ready to be persisted into a [me.rerere.rikkahub.data.model.Conversation].
- */
-data class FinalizedLiveTurn(
+/** The same ID follows a spoken turn from its first draft into the saved chat. */
+data class LiveTranscriptTurn(
     val role: MessageRole,
     val text: String,
     val interrupted: Boolean = false,
+    val id: Uuid = Uuid.random(),
 )
 
 /**
@@ -19,11 +18,12 @@ data class FinalizedLiveTurn(
 data class LiveTranscriptSnapshot(
     val liveUserTranscript: String = "",
     val liveAssistantTranscript: String = "",
+    val drafts: List<LiveTranscriptTurn> = emptyList(),
 )
 
 /**
  * Pure, thread-safe state machine accumulating streaming `InputTranscription` and
- * `OutputTranscription` deltas into live subtitles and ordered [FinalizedLiveTurn] items.
+ * `OutputTranscription` deltas into live subtitles and ordered [LiveTranscriptTurn] items.
  *
  * Guarantees:
  * - User utterance is finalized before assistant utterance on [onTurnComplete], [onInterrupted], and [flushAll].
@@ -34,13 +34,17 @@ data class LiveTranscriptSnapshot(
  */
 class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) {
     private val lock = Any()
+    private var userId = Uuid.random()
+    private var assistantId = Uuid.random()
     private val userBuffer = StringBuilder()
     private val assistantBuffer = StringBuilder()
     private val assistantTextFallbackBuffer = StringBuilder()
     private var hasOutputTranscriptionInTurn: Boolean = false
 
     private class Transcript(val role: MessageRole) {
+        val id = Uuid.random()
         val text = StringBuilder()
+        var interim = ""
         var finished = false
         var interrupted = false
     }
@@ -48,25 +52,28 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
     // Keep start order when one speaker interjects and finishes before the other.
     private val transcripts = linkedMapOf<String, Transcript>()
 
-    fun onTranscript(event: GeminiLiveEvent.Transcript): List<FinalizedLiveTurn> = synchronized(lock) {
+    fun onTranscript(event: GeminiLiveEvent.Transcript): List<LiveTranscriptTurn> = synchronized(lock) {
         val stream = transcripts[event.id] ?: run {
             val role = event.role ?: return@synchronized emptyList()
             Transcript(role).also { transcripts[event.id] = it }
         }
         if (stream.finished) return@synchronized emptyList()
-        if (cleanChineseSpaces) {
-            stream.text.appendWithChineseSpacing(event.text)
-        } else {
-            stream.text.append(event.text)
-        }
+        // Interim hypotheses replace one another. Only confirmed text may enter history.
+        stream.interim = if (event.interim) event.text else ""
+        if (!event.interim) stream.text.appendTranscript(event.text)
         stream.finished = event.finished
         if (event.finished) drainTranscriptsLocked() else emptyList()
     }
 
+    private fun StringBuilder.appendTranscript(text: String) {
+        if (cleanChineseSpaces) appendWithChineseSpacing(text) else append(text)
+    }
+
     // Live 1 can begin transcribing the next user utterance before the interruption arrives.
-    fun interruptModelTranscripts(): List<FinalizedLiveTurn> = synchronized(lock) {
+    fun interruptModelTranscripts(): List<LiveTranscriptTurn> = synchronized(lock) {
         for (stream in transcripts.values) {
             if (stream.role == MessageRole.ASSISTANT && !stream.finished) {
+                stream.interim = ""
                 stream.interrupted = true
                 stream.finished = true
             }
@@ -82,7 +89,7 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
             val text = stream.text.toString().trim()
             if (text.isNotEmpty()) {
                 val partial = interrupted && !stream.finished && stream.role == MessageRole.ASSISTANT
-                add(FinalizedLiveTurn(stream.role, text, stream.interrupted || partial))
+                add(LiveTranscriptTurn(stream.role, text, stream.interrupted || partial, stream.id))
             }
             iterator.remove()
         }
@@ -122,15 +129,18 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
      * Clears `userBuffer` atomically so subsequent [onTurnComplete], [onInterrupted], or [flushAll]
      * calls never emit a duplicate user turn.
      */
-    fun finalizePendingUserTurn(): FinalizedLiveTurn? = synchronized(lock) {
+    fun finalizePendingUserTurn(): LiveTranscriptTurn? = synchronized(lock) {
         if (userBuffer.isEmpty()) return@synchronized null
         val userText = userBuffer.toString().trim()
+        val id = userId
+        userId = Uuid.random()
         userBuffer.setLength(0)
         if (userText.isEmpty()) {
             null
         } else {
-            FinalizedLiveTurn(
+            LiveTranscriptTurn(
                 role = MessageRole.USER,
+                id = id,
                 text = userText,
                 interrupted = false,
             )
@@ -140,7 +150,7 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
     /**
      * Finalizes the current turn on `GeminiLiveEvent.TurnComplete` (user first, then assistant).
      */
-    fun onTurnComplete(): List<FinalizedLiveTurn> = synchronized(lock) {
+    fun onTurnComplete(): List<LiveTranscriptTurn> = synchronized(lock) {
         finalizeLocked(assistantInterrupted = false)
     }
 
@@ -148,7 +158,7 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
      * Finalizes the current turn on barge-in (`GeminiLiveEvent.Interrupted`).
      * Any spoken assistant text accumulated so far is preserved with `interrupted = true`.
      */
-    fun onInterrupted(): List<FinalizedLiveTurn> = synchronized(lock) {
+    fun onInterrupted(): List<LiveTranscriptTurn> = synchronized(lock) {
         finalizeLocked(assistantInterrupted = true)
     }
 
@@ -156,7 +166,7 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
      * Flushes any trailing un-finalized user/assistant utterances on session teardown so no
      * spoken content is lost.
      */
-    fun flushAll(): List<FinalizedLiveTurn> = synchronized(lock) {
+    fun flushAll(): List<LiveTranscriptTurn> = synchronized(lock) {
         finalizeLocked(assistantInterrupted = false)
     }
 
@@ -168,14 +178,15 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
         clearBuffersLocked()
     }
 
-    private fun finalizeLocked(assistantInterrupted: Boolean): List<FinalizedLiveTurn> {
-        val finalized = ArrayList<FinalizedLiveTurn>(2)
+    private fun finalizeLocked(assistantInterrupted: Boolean): List<LiveTranscriptTurn> {
+        val finalized = ArrayList<LiveTranscriptTurn>(2)
 
         val userText = userBuffer.toString().trim()
         if (userText.isNotEmpty()) {
             finalized.add(
-                FinalizedLiveTurn(
+                LiveTranscriptTurn(
                     role = MessageRole.USER,
+                    id = userId,
                     text = userText,
                     interrupted = false,
                 )
@@ -190,8 +201,9 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
         val assistantText = effectiveAssistantRaw.trim()
         if (assistantText.isNotEmpty()) {
             finalized.add(
-                FinalizedLiveTurn(
+                LiveTranscriptTurn(
                     role = MessageRole.ASSISTANT,
+                    id = assistantId,
                     text = assistantText,
                     interrupted = assistantInterrupted,
                 )
@@ -205,6 +217,8 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
 
     private fun clearBuffersLocked() {
         transcripts.clear()
+        userId = Uuid.random()
+        assistantId = Uuid.random()
         userBuffer.setLength(0)
         assistantBuffer.setLength(0)
         assistantTextFallbackBuffer.setLength(0)
@@ -213,19 +227,28 @@ class LiveTranscriptAggregator(private val cleanChineseSpaces: Boolean = false) 
 
     private fun snapshotLocked(): LiveTranscriptSnapshot {
         if (transcripts.isNotEmpty()) {
-            fun latest(role: MessageRole) = transcripts.values.lastOrNull { it.role == role && !it.finished }
-                ?.text?.toString()?.trim().orEmpty()
-            return LiveTranscriptSnapshot(latest(MessageRole.USER), latest(MessageRole.ASSISTANT))
+            // A finished interjection still belongs on screen while the earlier speaker continues.
+            val drafts = transcripts.values.mapNotNull { stream ->
+                val text = if (stream.interim.isEmpty()) stream.text.toString() else buildString {
+                    append(stream.text)
+                    appendTranscript(stream.interim)
+                }
+                text.trim().takeIf { it.isNotEmpty() }?.let { LiveTranscriptTurn(stream.role, it, id = stream.id) }
+            }
+            fun latest(role: MessageRole) = drafts.lastOrNull { it.role == role }?.text.orEmpty()
+            return LiveTranscriptSnapshot(latest(MessageRole.USER), latest(MessageRole.ASSISTANT), drafts)
         }
         val assistantLive = if (hasOutputTranscriptionInTurn) {
             assistantBuffer.toString().trim()
         } else {
             assistantTextFallbackBuffer.toString().trim()
         }
-        return LiveTranscriptSnapshot(
-            liveUserTranscript = userBuffer.toString().trim(),
-            liveAssistantTranscript = assistantLive,
-        )
+        val userLive = userBuffer.toString().trim()
+        val drafts = buildList {
+            if (userLive.isNotEmpty()) add(LiveTranscriptTurn(MessageRole.USER, userLive, id = userId))
+            if (assistantLive.isNotEmpty()) add(LiveTranscriptTurn(MessageRole.ASSISTANT, assistantLive, id = assistantId))
+        }
+        return LiveTranscriptSnapshot(userLive, assistantLive, drafts)
     }
 }
 

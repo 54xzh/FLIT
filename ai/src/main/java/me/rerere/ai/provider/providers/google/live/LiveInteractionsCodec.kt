@@ -164,9 +164,12 @@ internal object LiveInteractionsCodec {
                         else -> null
                     }
                     val delta = type == "output.transcript.delta"
-                    if (delta && root.str("transcription_type") == "interim") return@buildList
                     add(GeminiLiveEvent.Transcript(
-                        id, role, if (delta) root.str("text").orEmpty() else "", type == "output.transcript.stop",
+                        id = id,
+                        role = role,
+                        text = if (delta) root.str("text").orEmpty() else "",
+                        finished = type == "output.transcript.stop",
+                        interim = delta && root.str("transcription_type") == "interim",
                     ))
                 }
                 "function_call" -> {

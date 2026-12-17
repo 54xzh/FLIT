@@ -11,6 +11,35 @@ import org.junit.Test
 class LiveTranscriptAggregatorTest {
 
     @Test
+    fun `interim hypotheses replace only the tentative suffix and never enter history`() {
+        val aggregator = LiveTranscriptAggregator(cleanChineseSpaces = true)
+        aggregator.onTranscript(Transcript("u", MessageRole.USER, "我", false))
+        val id = aggregator.snapshot().drafts.single().id
+        aggregator.onTranscript(Transcript("u", null, " 在", false, interim = true))
+        assertEquals("我在", aggregator.snapshot().liveUserTranscript)
+        aggregator.onTranscript(Transcript("u", null, " 去", false, interim = true))
+        assertEquals("我去", aggregator.snapshot().liveUserTranscript)
+        aggregator.onTranscript(Transcript("u", null, " 要", false))
+        assertEquals("我要", aggregator.snapshot().liveUserTranscript)
+        aggregator.onTranscript(Transcript("u", null, " 出门", false, interim = true))
+        assertEquals(listOf(LiveTranscriptTurn(MessageRole.USER, "我要", id = id)), aggregator.flushAll())
+    }
+
+    @Test
+    fun `finished interjection remains in start order while the first speaker continues`() {
+        val aggregator = LiveTranscriptAggregator()
+        aggregator.onTranscript(Transcript("m", MessageRole.ASSISTANT, "Hello", false))
+        aggregator.onTranscript(Transcript("u", MessageRole.USER, "Yes", false))
+        val first = aggregator.snapshot().drafts
+        assertTrue(aggregator.onTranscript(Transcript("u", null, "", true)).isEmpty())
+        assertEquals(first, aggregator.snapshot().drafts)
+        aggregator.onTranscript(Transcript("m", null, " there", false))
+        val completed = aggregator.onTranscript(Transcript("m", null, "", true))
+        assertEquals(listOf(first.first().copy(text = "Hello there"), first.last()), completed)
+        assertTrue(aggregator.snapshot().drafts.isEmpty())
+    }
+
+    @Test
     fun `Duplex cleans Chinese spaces across chunks without rewriting punctuation`() {
         val aggregator = LiveTranscriptAggregator(cleanChineseSpaces = true)
         val raw = "我 这边 看不到 具体 时间 呢, 你 看 一眼 手机 或者 电脑 就 知道了. 现在 是 几点 了 呀, 你 在忙 着 什么 事 呢?"
@@ -36,14 +65,15 @@ class LiveTranscriptAggregatorTest {
         val aggregator = LiveTranscriptAggregator()
         aggregator.onTranscript(Transcript("m", MessageRole.ASSISTANT, "First", false))
         aggregator.onTranscript(Transcript("u", MessageRole.USER, "Wait", false))
+        val drafts = aggregator.snapshot().drafts
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "First", interrupted = true)),
+            listOf(LiveTranscriptTurn(MessageRole.ASSISTANT, "First", interrupted = true, id = drafts.first().id)),
             aggregator.interruptModelTranscripts(),
         )
         assertTrue(aggregator.onTranscript(Transcript("m", null, "", true)).isEmpty())
         assertEquals("Wait", aggregator.snapshot().liveUserTranscript)
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.USER, "Wait a moment")),
+            listOf(LiveTranscriptTurn(MessageRole.USER, "Wait a moment", id = drafts.last().id)),
             aggregator.onTranscript(Transcript("u", null, " a moment", true)),
         )
         assertTrue(aggregator.flushAll().isEmpty())
@@ -69,8 +99,8 @@ class LiveTranscriptAggregatorTest {
 
         val finalized = aggregator.onTurnComplete()
         assertEquals(2, finalized.size)
-        assertEquals(FinalizedLiveTurn(MessageRole.USER, "Hello Gemini", interrupted = false), finalized[0])
-        assertEquals(FinalizedLiveTurn(MessageRole.ASSISTANT, "Hi there!", interrupted = false), finalized[1])
+        assertEquals(LiveTranscriptTurn(MessageRole.USER, "Hello Gemini", id = s1.drafts.single().id), finalized[0])
+        assertEquals(LiveTranscriptTurn(MessageRole.ASSISTANT, "Hi there!", id = s3.drafts.last().id), finalized[1])
 
         // Buffers must be empty after finalization
         val after = aggregator.snapshot()
@@ -110,10 +140,10 @@ class LiveTranscriptAggregatorTest {
         aggregator.onOutputTranscription("  ")
         assertTrue(aggregator.onTurnComplete().isEmpty())
 
-        aggregator.onInputTranscription("Trailing question before hangup")
+        val trailingId = aggregator.onInputTranscription("Trailing question before hangup").drafts.single().id
         val flushed = aggregator.flushAll()
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.USER, "Trailing question before hangup", interrupted = false)),
+            listOf(LiveTranscriptTurn(MessageRole.USER, "Trailing question before hangup", interrupted = false, id = trailingId)),
             flushed,
         )
         assertTrue(aggregator.flushAll().isEmpty())
@@ -123,21 +153,21 @@ class LiveTranscriptAggregatorTest {
     fun `textDelta fallback is used only when no outputTranscription is received`() {
         val aggregator = LiveTranscriptAggregator()
 
-        aggregator.onTextDeltaFallback("Fallback reply")
+        val fallbackId = aggregator.onTextDeltaFallback("Fallback reply").drafts.single().id
         assertEquals("Fallback reply", aggregator.snapshot().liveAssistantTranscript)
         val fallbackTurns = aggregator.onTurnComplete()
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Fallback reply", interrupted = false)),
+            listOf(LiveTranscriptTurn(MessageRole.ASSISTANT, "Fallback reply", interrupted = false, id = fallbackId)),
             fallbackTurns,
         )
 
         // When outputTranscription arrives in the same turn, fallback text is ignored (no duplication)
         aggregator.onTextDeltaFallback("Should be shadowed")
-        aggregator.onOutputTranscription("Authoritative spoken transcript")
+        val spokenId = aggregator.onOutputTranscription("Authoritative spoken transcript").drafts.single().id
         assertEquals("Authoritative spoken transcript", aggregator.snapshot().liveAssistantTranscript)
         val spokenTurns = aggregator.onTurnComplete()
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Authoritative spoken transcript", interrupted = false)),
+            listOf(LiveTranscriptTurn(MessageRole.ASSISTANT, "Authoritative spoken transcript", interrupted = false, id = spokenId)),
             spokenTurns,
         )
     }
@@ -152,32 +182,32 @@ class LiveTranscriptAggregatorTest {
         assertNull(aggregator.finalizePendingUserTurn())
 
         // Non-blank user buffer is finalized atomically and cleared
-        aggregator.onInputTranscription("Hey Gemini")
+        val userId = aggregator.onInputTranscription("Hey Gemini").drafts.single().id
         aggregator.onInputTranscription(", summarize this.")
         val committedUser = aggregator.finalizePendingUserTurn()
         assertEquals(
-            FinalizedLiveTurn(MessageRole.USER, "Hey Gemini, summarize this.", interrupted = false),
+            LiveTranscriptTurn(MessageRole.USER, "Hey Gemini, summarize this.", interrupted = false, id = userId),
             committedUser,
         )
         assertEquals("", aggregator.snapshot().liveUserTranscript)
         assertNull(aggregator.finalizePendingUserTurn())
 
         // Assistant response arrives and completes -> only assistant turn is emitted
-        aggregator.onOutputTranscription("Sure thing!")
+        val answerId = aggregator.onOutputTranscription("Sure thing!").drafts.single().id
         val onComplete = aggregator.onTurnComplete()
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Sure thing!", interrupted = false)),
+            listOf(LiveTranscriptTurn(MessageRole.ASSISTANT, "Sure thing!", interrupted = false, id = answerId)),
             onComplete,
         )
 
         // Same guarantee on barge-in (onInterrupted)
-        aggregator.onInputTranscription("Tell me more")
+        val secondUserId = aggregator.onInputTranscription("Tell me more").drafts.single().id
         val committedUser2 = aggregator.finalizePendingUserTurn()
-        assertEquals(FinalizedLiveTurn(MessageRole.USER, "Tell me more", interrupted = false), committedUser2)
-        aggregator.onOutputTranscription("Here is part one")
+        assertEquals(LiveTranscriptTurn(MessageRole.USER, "Tell me more", interrupted = false, id = secondUserId), committedUser2)
+        val partialId = aggregator.onOutputTranscription("Here is part one").drafts.single().id
         val onBargeIn = aggregator.onInterrupted()
         assertEquals(
-            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "Here is part one", interrupted = true)),
+            listOf(LiveTranscriptTurn(MessageRole.ASSISTANT, "Here is part one", interrupted = true, id = partialId)),
             onBargeIn,
         )
         assertTrue(aggregator.flushAll().isEmpty())

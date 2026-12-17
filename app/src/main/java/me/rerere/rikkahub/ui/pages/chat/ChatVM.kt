@@ -54,6 +54,7 @@ import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.ChatTarget
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.Project
 import me.rerere.rikkahub.data.model.id
 import me.rerere.rikkahub.data.model.inheritForkStateFrom
@@ -589,6 +590,15 @@ class ChatVM(
 
     // Gemini Live 实时语音会话状态（音频电平与实时字幕高频更新，仅在 LiveCallOverlay 内订阅）
     val liveSessionState: StateFlow<LiveSessionState> = liveSessionCoordinator.state
+
+    // Only the voice call's own chat displays drafts. Audio level changes never refresh the list.
+    val liveTranscriptNodes: Flow<List<MessageNode>> = liveSessionState
+        .map { state ->
+            if (state.conversationId != _conversationId) emptyList()
+            else if (state.savingTranscripts.isEmpty()) state.transcriptDrafts
+            else state.savingTranscripts + state.transcriptDrafts
+        }
+        .distinctUntilChanged()
 
     // 粗粒度会话状态快照（仅状态或所属会话切换时发射，避免高频音频电平导致 ChatList 重组）
     val isLiveCallActiveForCurrentConversation: StateFlow<Boolean> = liveSessionCoordinator.state

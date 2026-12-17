@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.service.live
 
+import me.rerere.rikkahub.data.model.MessageNode
 import kotlin.uuid.Uuid
 
 /**
@@ -29,6 +30,8 @@ data class LiveSessionState(
     val outputLevel: Float = 0f,
     val liveUserTranscript: String = "",
     val liveAssistantTranscript: String = "",
+    val transcriptDrafts: List<MessageNode> = emptyList(),
+    val savingTranscripts: List<MessageNode> = emptyList(),
     val errorMessage: String? = null,
     val connectedAtMillis: Long? = null,
     val canResume: Boolean = false,

@@ -676,6 +676,8 @@ private fun ChatPageContent(
     val isLiveCallRunning = liveCallOverlayStatus.first == LiveCallStatus.Connecting ||
         liveCallOverlayStatus.first == LiveCallStatus.Active ||
         liveCallOverlayStatus.first == LiveCallStatus.Reconnecting
+    val showLiveTranscripts = liveCallOverlayStatus.second == conversation.id &&
+        (isLiveCallRunning || liveCallOverlayStatus.first == LiveCallStatus.Ending)
     var livePanelPreference by rememberSaveable(conversation.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(liveCallOverlayStatus.first) {
         if (liveCallOverlayStatus.first == LiveCallStatus.Idle) {
@@ -1345,6 +1347,7 @@ private fun ChatPageContent(
                     conversation = conversation,
                     conversationInitialized = conversationInitialized,
                     state = chatListState,
+                    liveTranscripts = if (showLiveTranscripts) vm.liveTranscriptNodes else null,
                     loading = loadingJob != null,
                     previewMode = previewMode,
                     settings = setting,
@@ -1561,6 +1564,7 @@ private fun ChatPageContent(
                 }
 
                 val overlayState = remember(
+                    showLiveTranscripts,
                     conversationInitialized,
                     isTemporaryChat,
                     hasUserSentMessages,
@@ -1572,7 +1576,7 @@ private fun ChatPageContent(
                     assistantForConversation?.enableWelcomePhrases,
                 ) {
                     when {
-                        !conversationInitialized -> EmptyChatOverlay.None
+                        !conversationInitialized || showLiveTranscripts -> EmptyChatOverlay.None
                         isTemporaryChat && !hasUserSentMessages && !hasAnyPresetMessages -> EmptyChatOverlay.Temporary
                         isGroupChatTemplate && !isTemporaryChat && isEmptyConversation -> EmptyChatOverlay.GroupMembers
                         activeProject != null &&

@@ -419,6 +419,9 @@ class LiveSessionCoordinatorTest {
 
             conn.simulateMessage("""{"event_type":"output.transcript.start","transcript_id":"a","source":"user"}""")
             conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"a","text":"bad","transcription_type":"interim"}""")
+            awaitCondition { fixture.coordinator.state.value.liveUserTranscript == "bad" }
+            val userDraft = fixture.coordinator.state.value.transcriptDrafts.single()
+            assertEquals(0, fixture.store.saveCount.get())
             conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"a","text":"Hello"}""")
             conn.simulateMessage("""{"event_type":"output.audio.append","data":"AQI="}""")
             conn.simulateMessage("""{"event_type":"output.transcript.start","transcript_id":"b","source":"model"}""")
@@ -427,12 +430,16 @@ class LiveSessionCoordinatorTest {
                 val state = fixture.coordinator.state.value
                 state.liveUserTranscript == "Hello" && state.liveAssistantTranscript == "Hi"
             }
+            val drafts = fixture.coordinator.state.value.transcriptDrafts
+            assertEquals(userDraft.id, drafts.first().id)
+            assertEquals(listOf(MessageRole.USER, MessageRole.ASSISTANT), drafts.map { it.role })
             conn.simulateMessage("""{"event_type":"output.transcript.stop","transcript_id":"b"}""")
             conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"a","text":" there"}""")
             conn.simulateMessage("""{"event_type":"output.transcript.stop","transcript_id":"a"}""")
             awaitCondition { fixture.store.current(conversation.id)?.currentMessages?.size == 3 }
             fixture.coordinator.stopSession()
             val messages = requireNotNull(fixture.store.current(conversation.id)).currentMessages
+            assertEquals(drafts.map { it.id }, messages.drop(1).map { it.id })
             assertEquals(listOf("Earlier", "Hello there", "Hi"), messages.map { (it.parts.single() as UIMessagePart.Text).text })
             assertEquals(MessageRole.ASSISTANT, messages.last().role)
             assertTrue(conn.sentFrames.last().contains("interaction.complete"))

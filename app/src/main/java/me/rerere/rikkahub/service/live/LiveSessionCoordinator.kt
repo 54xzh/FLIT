@@ -63,7 +63,6 @@ import me.rerere.rikkahub.data.datastore.getEffectiveLiveVoiceName
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
-import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemorySummaryRepository
 import me.rerere.rikkahub.data.repository.MemorySummaryTarget
@@ -531,7 +530,7 @@ class LiveSessionCoordinator(
         val playbackGeneration = AtomicLong(0L)
         val hasCompletedInitialSetup = AtomicBoolean(false)
         val audioReadyDeferred = CompletableDeferred<Unit>()
-        val persistenceChannel = Channel<List<FinalizedLiveTurn>>(capacity = Channel.UNLIMITED)
+        val persistenceChannel = Channel<List<MessageNode>>(capacity = Channel.UNLIMITED)
         @Volatile
         var persistenceWorkerJob: Job? = null
         val toolJobsLock = Any()
@@ -794,16 +793,8 @@ class LiveSessionCoordinator(
         val active = activeSession ?: return false
         val sent = active.liveSession.sendText(trimmed)
         if (sent) {
-            enqueueTurnPersistence(
-                active = active,
-                turns = listOf(
-                    FinalizedLiveTurn(
-                        role = MessageRole.USER,
-                        text = trimmed,
-                        interrupted = false,
-                    )
-                ),
-            )
+            val turn = LiveTranscriptTurn(MessageRole.USER, trimmed)
+            enqueueTurnPersistence(active, listOf(turn.toNode(active.modelId)))
         }
         return sent
     }
@@ -876,16 +867,22 @@ class LiveSessionCoordinator(
     private fun startSessionCollectors(active: ActiveLiveSession) {
         // 0. Single-worker FIFO persistence pipeline (runs on coordinatorScope so sessionScope cancel never drops saves)
         active.persistenceWorkerJob = coordinatorScope.launch(ioDispatcher) {
-            for (turns in active.persistenceChannel) {
+            for (nodes in active.persistenceChannel) {
                 withContext(NonCancellable) {
                     runCatching {
                         persistTurns(
                             conversationId = active.conversationId,
-                            modelId = active.modelId,
-                            turns = turns,
+                            nodes = nodes,
                         )
                     }.onFailure {
                         Log.w(TAG, "Failed to persist Live turns: ${it.message}", it)
+                    }
+                    _state.update { current ->
+                        if (!isCurrentSession(active)) current else current.copy(
+                            savingTranscripts = current.savingTranscripts.filterNot { pending ->
+                                nodes.any { it.id == pending.id }
+                            }
+                        )
                     }
                 }
             }
@@ -1074,7 +1071,9 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveEvent.AudioChunk -> {
-                if (!active.liveSession.usesLiveInteractions) commitPendingUserTurnIfNeeded(active)
+                if (!active.liveSession.usesLiveInteractions) {
+                    active.transcriptAggregator.finalizePendingUserTurn()?.let { updateLiveSubtitles(active, listOf(it)) }
+                }
                 val gen = active.playbackGeneration.get()
                 active.playbackChannel.trySend(
                     PlaybackEnvelope(generation = gen, pcm24k = event.pcmData)
@@ -1099,14 +1098,12 @@ class LiveSessionCoordinator(
                 } else {
                     active.transcriptAggregator.onInterrupted()
                 }
-                updateLiveSubtitles(active)
-                enqueueTurnPersistence(active, finalizedTurns)
+                updateLiveSubtitles(active, finalizedTurns)
             }
 
             is GeminiLiveEvent.Transcript -> {
                 val turns = active.transcriptAggregator.onTranscript(event)
-                updateLiveSubtitles(active)
-                enqueueTurnPersistence(active, turns)
+                updateLiveSubtitles(active, turns)
             }
 
             is GeminiLiveEvent.InputTranscription -> {
@@ -1115,18 +1112,16 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveEvent.OutputTranscription -> {
-                commitPendingUserTurnIfNeeded(active, refreshSubtitles = false)
+                val user = active.transcriptAggregator.finalizePendingUserTurn()
                 active.transcriptAggregator.onOutputTranscription(event.text, event.finished)
-                updateLiveSubtitles(active)
+                updateLiveSubtitles(active, listOfNotNull(user))
             }
 
             is GeminiLiveEvent.TextDelta -> {
                 if (!event.isThought) {
-                    if (event.text.isNotBlank()) {
-                        commitPendingUserTurnIfNeeded(active, refreshSubtitles = false)
-                    }
+                    val user = if (event.text.isNotBlank()) active.transcriptAggregator.finalizePendingUserTurn() else null
                     active.transcriptAggregator.onTextDeltaFallback(event.text)
-                    updateLiveSubtitles(active)
+                    updateLiveSubtitles(active, listOfNotNull(user))
                 }
             }
 
@@ -1134,8 +1129,7 @@ class LiveSessionCoordinator(
                 // Interactions transcripts finish independently, even across an idle status update.
                 if (active.liveSession.usesLiveInteractions) return
                 val finalizedTurns = active.transcriptAggregator.onTurnComplete()
-                updateLiveSubtitles(active)
-                enqueueTurnPersistence(active, finalizedTurns)
+                updateLiveSubtitles(active, finalizedTurns)
             }
 
             is GeminiLiveEvent.SessionResumptionUpdate -> {
@@ -1293,92 +1287,61 @@ class LiveSessionCoordinator(
         runCatching { active.toolBridge?.onToolCallsCancelled(ids) }
     }
 
-    private fun commitPendingUserTurnIfNeeded(
-        active: ActiveLiveSession,
-        refreshSubtitles: Boolean = true,
-    ) {
-        val pendingUserTurn = active.transcriptAggregator.finalizePendingUserTurn() ?: return
-        if (refreshSubtitles) {
-            updateLiveSubtitles(active)
-        }
-        enqueueTurnPersistence(active, listOf(pendingUserTurn))
+    private fun LiveTranscriptTurn.toNode(modelId: Uuid): MessageNode {
+        val message = UIMessage(
+            id = id,
+            role = role,
+            parts = listOf(UIMessagePart.Text(text)),
+            modelId = modelId.takeIf { role == MessageRole.ASSISTANT },
+        )
+        return MessageNode(id = id, messages = listOf(message))
     }
 
-    private fun updateLiveSubtitles(active: ActiveLiveSession) {
+    private fun updateLiveSubtitles(
+        active: ActiveLiveSession,
+        finalized: List<LiveTranscriptTurn> = emptyList(),
+    ) {
         val snap = active.transcriptAggregator.snapshot()
+        val drafts = snap.drafts.map { it.toNode(active.modelId) }
+        val completed = finalized.map { it.toNode(active.modelId) }
+        // Keep each bubble visible while the FIFO worker hands it to the conversation.
         _state.update { current ->
-            if (!isCurrentSession(active)) {
-                current
-            } else {
-                current.copy(
-                    liveUserTranscript = snap.liveUserTranscript,
-                    liveAssistantTranscript = snap.liveAssistantTranscript,
-                )
-            }
+            if (!isCurrentSession(active)) current else current.copy(
+                liveUserTranscript = snap.liveUserTranscript,
+                liveAssistantTranscript = snap.liveAssistantTranscript,
+                transcriptDrafts = drafts,
+                savingTranscripts = if (completed.isEmpty()) current.savingTranscripts
+                    else current.savingTranscripts + completed,
+            )
         }
+        if (completed.isNotEmpty()) enqueueTurnPersistence(active, completed)
     }
 
     private fun enqueueTurnPersistence(
         active: ActiveLiveSession,
-        turns: List<FinalizedLiveTurn>,
+        nodes: List<MessageNode>,
     ) {
-        if (turns.isEmpty()) return
-        val messages = turns.map { turn ->
-            UIMessage(role = turn.role, parts = listOf(UIMessagePart.Text(turn.text)))
-        }
+        val messages = nodes.map { it.currentMessage }
         active.history = LiveContextBridge.limitHistory(active.history + messages)
         active.liveSession.updateRecoveryHistory(active.history)
-        val result = active.persistenceChannel.trySend(turns)
+        val result = active.persistenceChannel.trySend(nodes)
         if (result.isFailure) {
-            Log.w(TAG, "Persistence channel already closed; dropping ${turns.size} late turn(s)")
+            Log.w(TAG, "Persistence channel already closed; dropping ${nodes.size} late turn(s)")
         }
     }
 
     private suspend fun persistTurns(
         conversationId: Uuid,
-        modelId: Uuid,
-        turns: List<FinalizedLiveTurn>,
+        nodes: List<MessageNode>,
     ) {
-        if (turns.isEmpty()) return
+        if (nodes.isEmpty()) return
         persistenceMutex.withLock {
             withContext(ioDispatcher) {
                 val current = conversationStore.loadConversation(conversationId)
                     ?: return@withContext
 
-                val appendedNodes = ArrayList<MessageNode>(turns.size)
-                var firstUserText: String? = null
-                var hasUserTurn = false
-
-                for (turn in turns) {
-                    val cleaned = turn.text.trim()
-                    if (cleaned.isEmpty()) continue
-                    val message = when (turn.role) {
-                        MessageRole.USER -> {
-                            hasUserTurn = true
-                            if (firstUserText == null) {
-                                firstUserText = cleaned
-                            }
-                            UIMessage(
-                                role = MessageRole.USER,
-                                parts = listOf(UIMessagePart.Text(cleaned)),
-                            )
-                        }
-
-                        MessageRole.ASSISTANT -> {
-                            UIMessage(
-                                role = MessageRole.ASSISTANT,
-                                parts = listOf(UIMessagePart.Text(cleaned)),
-                                modelId = modelId,
-                            )
-                        }
-
-                        else -> continue
-                    }
-                    appendedNodes.add(message.toMessageNode())
-                }
-
-                if (appendedNodes.isEmpty()) return@withContext
-
+                val firstUserText = nodes.firstOrNull { it.role == MessageRole.USER }
+                    ?.currentMessage?.parts?.filterIsInstance<UIMessagePart.Text>()?.firstOrNull()?.text
                 val updatedTitle = if (current.title.isBlank() && firstUserText != null) {
                     LiveContextBridge.buildFallbackTitle(firstUserText)
                 } else {
@@ -1386,11 +1349,11 @@ class LiveSessionCoordinator(
                 }
                 val updated = current.copy(
                     title = updatedTitle,
-                    messageNodes = current.messageNodes + appendedNodes,
+                    messageNodes = current.messageNodes + nodes,
                     updateAt = Instant.now(),
                 )
                 conversationStore.saveConversation(conversationId, updated)
-                if (hasUserTurn) {
+                if (firstUserText != null) {
                     runCatching { conversationStore.recordDailyActivity() }
                 }
             }
@@ -1450,7 +1413,7 @@ class LiveSessionCoordinator(
         withContext(NonCancellable) {
             val trailingTurns = active.transcriptAggregator.flushAll()
             if (trailingTurns.isNotEmpty()) {
-                active.persistenceChannel.trySend(trailingTurns)
+                active.persistenceChannel.trySend(trailingTurns.map { it.toNode(active.modelId) })
             }
             active.persistenceChannel.close()
             runCatching { active.persistenceWorkerJob?.join() }

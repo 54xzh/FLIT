@@ -138,6 +138,7 @@ sealed class GeminiLiveEvent {
         val role: MessageRole?,
         val text: String,
         val finished: Boolean,
+        val interim: Boolean = false,
     ) : GeminiLiveEvent()
 
     data object Completed : GeminiLiveEvent()

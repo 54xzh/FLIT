@@ -105,6 +105,8 @@ import androidx.compose.material.icons.rounded.KeyboardDoubleArrowDown
 import androidx.compose.material.icons.rounded.KeyboardDoubleArrowUp
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -389,6 +391,7 @@ internal fun ChatList(
     conversationInitialized: Boolean,
     state: LazyListState,
     loading: Boolean,
+    liveTranscripts: Flow<List<MessageNode>>?,
     previewMode: Boolean,
     settings: Settings,
     activeProject: Project? = null,
@@ -466,6 +469,7 @@ internal fun ChatList(
                         conversation = conversation,
                         state = state,
                         loading = loading,
+                        liveTranscripts = liveTranscripts,
                         settings = settings,
                         activeProject = activeProject,
                         recentlyRestoredNodeIds = recentlyRestoredNodeIds,
@@ -580,6 +584,7 @@ private fun SharedTransitionScope.ChatListNormal(
     innerPadding: PaddingValues,
     conversation: Conversation,
     state: LazyListState,
+    liveTranscripts: Flow<List<MessageNode>>?,
     loading: Boolean,
     settings: Settings,
     activeProject: Project? = null,
@@ -609,6 +614,14 @@ private fun SharedTransitionScope.ChatListNormal(
     val bottomMarkerHeightPx = with(density) { ScrollBottomBaseHeight.roundToPx() }
     val autoFollowBottomThresholdPx = with(density) { AutoFollowBottomThreshold.roundToPx() }
     val autoFollowReattachMinDownwardDragPx = with(density) { AutoFollowReattachMinDownwardDrag.toPx() }
+    val liveNodes = liveTranscripts?.collectAsStateWithLifecycle(initialValue = emptyList())?.value.orEmpty()
+    // Only the rendered list contains drafts. History, selection, exports and read positions
+    // still use the saved conversation.
+    val displayNodes = remember(conversation.messageNodes, liveNodes) {
+        appendLiveTranscripts(conversation.messageNodes, liveNodes)
+    }
+    val streaming = loading || liveTranscripts != null
+    val streamingState by rememberUpdatedState(streaming)
     val loadingState by rememberUpdatedState(loading)
     val loadingOlderState by rememberUpdatedState(loadingOlderHistory)
     var isRecentScroll by remember { mutableStateOf(false) }
@@ -709,18 +722,18 @@ private fun SharedTransitionScope.ChatListNormal(
             activeToolPreviewSnapshot = activeToolPreviewContent
         }
     }
-    val visibleMessageNeighbors = remember(conversation.messageNodes, processDisplayPlan.hiddenNodeIndexes) {
-        val previousVisibleIndexByIndex = IntArray(conversation.messageNodes.size) { -1 }
-        val nextVisibleIndexByIndex = IntArray(conversation.messageNodes.size) { -1 }
+    val visibleMessageNeighbors = remember(displayNodes.size, processDisplayPlan.hiddenNodeIndexes) {
+        val previousVisibleIndexByIndex = IntArray(displayNodes.size) { -1 }
+        val nextVisibleIndexByIndex = IntArray(displayNodes.size) { -1 }
         var lastVisibleIndex = -1
-        conversation.messageNodes.indices.forEach { index ->
+        displayNodes.indices.forEach { index ->
             previousVisibleIndexByIndex[index] = lastVisibleIndex
             if (index !in processDisplayPlan.hiddenNodeIndexes) {
                 lastVisibleIndex = index
             }
         }
         var nextVisibleIndex = -1
-        conversation.messageNodes.indices.reversed().forEach { index ->
+        displayNodes.indices.reversed().forEach { index ->
             nextVisibleIndexByIndex[index] = nextVisibleIndex
             if (index !in processDisplayPlan.hiddenNodeIndexes) {
                 nextVisibleIndex = index
@@ -1083,7 +1096,7 @@ private fun SharedTransitionScope.ChatListNormal(
                     } else if (available.y < 0f && activeSendScrollAnchor != null) {
                         clearSendScrollAnchor()
                     }
-                    if (loadingState) {
+                    if (streamingState) {
                         autoFollowState = autoFollowState.onUserScrollInput(
                             deltaY = available.y,
                             minDownwardDragToReattachPx = autoFollowReattachMinDownwardDragPx,
@@ -1112,7 +1125,7 @@ private fun SharedTransitionScope.ChatListNormal(
     ) {
         // Empty chat state removed - assistant icon now shown in TopBar
 
-        LaunchedEffect(loading, effectiveDisplay.autoScrollOnMessageGeneration, conversation.id, sendScrollLocksBottom) {
+        LaunchedEffect(streaming, effectiveDisplay.autoScrollOnMessageGeneration, conversation.id, sendScrollLocksBottom) {
             if (sendScrollLocksBottom) {
                 autoFollowState = ChatAutoFollowState(
                     userScrolledAway = true,
@@ -1121,7 +1134,7 @@ private fun SharedTransitionScope.ChatListNormal(
                 return@LaunchedEffect
             }
 
-            if (!loading || !effectiveDisplay.autoScrollOnMessageGeneration) {
+            if (!streaming || !effectiveDisplay.autoScrollOnMessageGeneration) {
                 autoFollowState = ChatAutoFollowState()
                 sendScrollDetachedByUser = false
                 return@LaunchedEffect
@@ -1155,7 +1168,7 @@ private fun SharedTransitionScope.ChatListNormal(
             )
         }
 
-        LaunchedEffect(state, effectiveDisplay.autoScrollOnMessageGeneration, sendScrollLocksBottom) {
+        LaunchedEffect(state, streaming, effectiveDisplay.autoScrollOnMessageGeneration, sendScrollLocksBottom) {
             if (!effectiveDisplay.autoScrollOnMessageGeneration || sendScrollLocksBottom) return@LaunchedEffect
 
             var lastIndex = state.firstVisibleItemIndex
@@ -1179,7 +1192,7 @@ private fun SharedTransitionScope.ChatListNormal(
                 lastIndex = sample.index
                 lastOffset = sample.offset
 
-                if (!loadingState) return@collect
+                if (!streamingState) return@collect
 
                 val nextState = sample.autoFollowState.onScrollObserved(
                     isTouching = sample.touching,
@@ -1259,7 +1272,7 @@ private fun SharedTransitionScope.ChatListNormal(
                 .fillMaxSize(),
         ) {
             itemsIndexed(
-                items = conversation.messageNodes,
+                items = displayNodes,
                 key = { index, item -> item.id },
             ) { index, node ->
                 Column(
@@ -1268,6 +1281,7 @@ private fun SharedTransitionScope.ChatListNormal(
                     }
                 ) {
                     val message = node.currentMessage
+                    val isLiveDraft = index >= conversation.messageNodes.size
                     // 展示计划每 tick 全量重建，这里按内容相等复用旧实例，
                     // 让未变化消息的集合参数在引用比较下保持稳定
                     val standaloneProcessSegments = rememberStableValue(
@@ -1294,17 +1308,17 @@ private fun SharedTransitionScope.ChatListNormal(
                     }
                     val previousVisibleMessage = visibleMessageNeighbors.previousVisibleIndexByIndex[index]
                         .takeIf { it >= 0 }
-                        ?.let { conversation.messageNodes[it].currentMessage }
+                        ?.let { displayNodes[it].currentMessage }
                     val nextVisibleMessage = visibleMessageNeighbors.nextVisibleIndexByIndex[index]
                         .takeIf { it >= 0 }
-                        ?.let { conversation.messageNodes[it].currentMessage }
+                        ?.let { displayNodes[it].currentMessage }
                     val previousMessage = previousVisibleMessage
-                    val isLast = index == conversation.messageNodes.lastIndex
+                    val isLast = index == displayNodes.lastIndex
                     // 工具调用和工具结果会占用多个节点；本轮生成中的助手节点不能
                     // 因为后面追加了 TOOL 节点，就被误判为已经完成并显示工具栏。
-                    val messageLoading = loading && index in currentGenerationNodeIndexes
+                    val messageLoading = isLiveDraft || (loading && index in currentGenerationNodeIndexes)
                     val streamingContentUpdateIntervalMs = if (isLast) streamingTailContentUpdateIntervalMs else 0L
-                    val canContinue = isLast &&
+                    val canContinue = !isLiveDraft && isLast &&
                         message.role == MessageRole.ASSISTANT &&
                         groupChatTemplateForConversation == null
                     val hiddenToolCallIds = rememberStableValue(
@@ -1440,7 +1454,7 @@ private fun SharedTransitionScope.ChatListNormal(
                                     selectedItems.remove(node.id)
                                 }
                             },
-                            enabled = selecting,
+                            enabled = selecting && !isLiveDraft,
                         ) {
                             ChatMessage(
                                 node = node,
@@ -1693,7 +1707,7 @@ private fun SharedTransitionScope.ChatListNormal(
                         sendScrollDetachedByUser = true
                         clearSendScrollAnchor()
                     }
-                    if (loadingState) {
+                    if (streamingState) {
                         autoFollowState = ChatAutoFollowState(
                             userScrolledAway = true,
                             shouldAutoFollowGeneration = false,
@@ -1706,7 +1720,7 @@ private fun SharedTransitionScope.ChatListNormal(
                     }
                 },
                 onJumpStepDownCompleted = {
-                    if (loadingState && !isUserTouching && state.isCloseToBottom()) {
+                    if (streamingState && !isUserTouching && state.isCloseToBottom()) {
                         autoFollowState = ChatAutoFollowState(
                             userScrolledAway = false,
                             shouldAutoFollowGeneration = true,
@@ -1717,7 +1731,7 @@ private fun SharedTransitionScope.ChatListNormal(
                     if (activeSendScrollAnchor != null) {
                         clearSendScrollAnchor()
                     }
-                    if (loadingState && !isUserTouching) {
+                    if (streamingState && !isUserTouching) {
                         autoFollowState = ChatAutoFollowState(
                             userScrolledAway = false,
                             shouldAutoFollowGeneration = true,
