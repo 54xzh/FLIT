@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.service.live
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -12,7 +14,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +39,7 @@ import me.rerere.ai.provider.isGeminiLiveModel
 import me.rerere.ai.provider.providers.google.live.GeminiLiveClient
 import me.rerere.ai.provider.providers.google.live.GeminiLiveConfig
 import me.rerere.ai.provider.providers.google.live.GeminiLiveConnectionState
+import me.rerere.ai.provider.providers.google.live.GeminiLiveErrorCode
 import me.rerere.ai.provider.providers.google.live.GeminiLiveEvent
 import me.rerere.ai.provider.providers.google.live.GeminiLiveProtocolCodec
 import me.rerere.ai.provider.providers.google.live.GeminiLiveSession
@@ -138,6 +147,9 @@ class ChatServiceLiveConversationStore(
  */
 interface LiveCallPlatformController {
     val actions: SharedFlow<LiveCallServiceAction>
+    val networkAvailable: Flow<Unit> get() = emptyFlow()
+    val audioRecoveryError: String get() = "Repeated live audio device failure"
+    val reconnectError: String get() = "Could not reconnect"
 
     fun hasRecordAudioPermission(): Boolean
 
@@ -163,6 +175,29 @@ class AndroidLiveCallPlatformController(
     context: Context,
 ) : LiveCallPlatformController {
     private val appContext = context.applicationContext
+
+    override val audioRecoveryError: String get() = appContext.getString(R.string.live_call_audio_recovery_error)
+    override val reconnectError: String get() = appContext.getString(R.string.live_call_reconnect_error)
+
+    override val networkAvailable: Flow<Unit> = callbackFlow {
+        val manager = appContext.getSystemService(ConnectivityManager::class.java) ?: run {
+            close()
+            return@callbackFlow
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                trySend(Unit)
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback)
+        } catch (e: RuntimeException) {
+            Log.w("LiveNetwork", "Cannot monitor default network", e)
+            close()
+            return@callbackFlow
+        }
+        awaitClose { runCatching { manager.unregisterNetworkCallback(callback) } }
+    }
 
     override val actions: SharedFlow<LiveCallServiceAction>
         get() = LiveCallForegroundService.actions
@@ -478,7 +513,16 @@ class LiveSessionCoordinator(
         val sessionScope: CoroutineScope,
     ) {
         val transcriptAggregator = LiveTranscriptAggregator()
-        val playbackChannel = Channel<PlaybackEnvelope>(capacity = Channel.UNLIMITED)
+        val playbackChannel = Channel<PlaybackEnvelope>(
+            capacity = LiveAudioConfig.DEFAULT_PLAYBACK_QUEUE_CAPACITY,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        var history = initialHistoryTurns
+
+        init {
+            liveSession.updateRecoveryHistory(history)
+        }
+
         val playbackGeneration = AtomicLong(0L)
         val hasCompletedInitialSetup = AtomicBoolean(false)
         val audioReadyDeferred = CompletableDeferred<Unit>()
@@ -886,6 +930,12 @@ class LiveSessionCoordinator(
             }
         }
 
+        active.sessionScope.launch(ioDispatcher) {
+            platformController.networkAvailable.collect {
+                if (isCurrentSession(active)) active.liveSession.onNetworkAvailable()
+            }
+        }
+
         // 3. Notification actions (Mute toggle & Hang up)
         active.sessionScope.launch(ioDispatcher, start = CoroutineStart.UNDISPATCHED) {
             platformController.actions.collect { action ->
@@ -958,6 +1008,8 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveConnectionState.Reconnecting -> {
+                Log.i(TAG, "Live reconnect attempt=${connState.attempt}, reason=${connState.reason}, " +
+                    "resumable=${active.liveSession.currentResumptionHandle != null}")
                 _state.update { current ->
                     if (!isCurrentSession(active)) {
                         current
@@ -979,7 +1031,11 @@ class LiveSessionCoordinator(
                     teardownIfCurrent(
                         target = active,
                         targetStatus = LiveCallStatus.Error,
-                        errorMessage = connState.error.message ?: "Gemini Live connection error",
+                        errorMessage = if (connState.code == GeminiLiveErrorCode.RECONNECT_EXHAUSTED) {
+                            platformController.reconnectError
+                        } else {
+                            connState.error.message ?: "Gemini Live connection error"
+                        },
                         reason = "Connection error",
                     )
                 }
@@ -1015,7 +1071,13 @@ class LiveSessionCoordinator(
                 )
             }
 
-            is GeminiLiveEvent.Interrupted -> {
+            GeminiLiveEvent.SessionReplaced,
+            GeminiLiveEvent.Interrupted -> {
+                if (event == GeminiLiveEvent.SessionReplaced) {
+                    active.cancelAllToolJobs()
+                    _state.update { if (isCurrentSession(active)) it.copy(canResume = false) else it }
+                    Log.i(TAG, "Live connected with recent history after session replacement")
+                }
                 // Immediate barge-in: advance generation, drop queued audio, flush AudioTrack
                 active.playbackGeneration.incrementAndGet()
                 active.drainPlaybackChannel()
@@ -1090,16 +1152,36 @@ class LiveSessionCoordinator(
             }
         }
 
-        // Start full-duplex audio engine (or restart if it was not running on reconnect)
-        if (isInitialSetup || !audioEngine.state.value.isRunning) {
+        // One owner for hardware recovery, independent of socket reconnects.
+        if (isInitialSetup) {
             active.sessionScope.launch(ioDispatcher) {
                 try {
-                    audioEngine.start { pcm16k ->
-                        if (isCurrentSession(active)) {
-                            active.liveSession.sendAudio(pcm16k)
+                    var failures = 0
+                    while (isCurrentSession(active)) {
+                        val startedAt = System.nanoTime()
+                        try {
+                            lifecycleMutex.withLock {
+                                if (!isCurrentSession(active)) return@launch
+                                audioEngine.start { pcm16k ->
+                                    if (isCurrentSession(active)) active.liveSession.sendAudio(pcm16k)
+                                }
+                            }
+                            active.audioReadyDeferred.complete(Unit)
+                            audioEngine.state.first { !it.isRunning }
+                            if (!isCurrentSession(active)) return@launch
+                            if (System.nanoTime() - startedAt >= 30_000_000_000L) failures = 0
+                        } catch (e: LiveAudioInitializationException) {
+                            if (failures == 0) throw e
+                            Log.w(TAG, "Live audio device still unavailable", e)
                         }
+                        if (++failures > 3) {
+                            throw LiveAudioInitializationException(platformController.audioRecoveryError)
+                        }
+                        Log.w(TAG, "Live audio stopped unexpectedly, restarting (attempt=$failures)")
+                        active.playbackGeneration.incrementAndGet()
+                        active.drainPlaybackChannel()
+                        delay(200L * failures)
                     }
-                    active.audioReadyDeferred.complete(Unit)
                 } catch (ce: CancellationException) {
                     active.audioReadyDeferred.cancel(ce)
                     throw ce
@@ -1217,6 +1299,11 @@ class LiveSessionCoordinator(
         turns: List<FinalizedLiveTurn>,
     ) {
         if (turns.isEmpty()) return
+        val messages = turns.map { turn ->
+            UIMessage(role = turn.role, parts = listOf(UIMessagePart.Text(turn.text)))
+        }
+        active.history = LiveContextBridge.limitHistory(active.history + messages)
+        active.liveSession.updateRecoveryHistory(active.history)
         val result = active.persistenceChannel.trySend(turns)
         if (result.isFailure) {
             Log.w(TAG, "Persistence channel already closed; dropping ${turns.size} late turn(s)")

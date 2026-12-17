@@ -126,10 +126,17 @@ class LiveSessionCoordinatorTest {
 
         override suspend fun start(onAudioCaptured: suspend (ByteArray) -> Unit) {
             startCount.incrementAndGet()
-            startFailure?.let { throw it }
+            startFailure?.let {
+                startFailure = null
+                throw it
+            }
             captureCallback = onAudioCaptured
             _state.update { it.copy(isRunning = true) }
             startedDeferred.complete(Unit)
+        }
+
+        fun simulateHardwareFailure() {
+            _state.update { it.copy(isRunning = false) }
         }
 
         suspend fun emitCapturedAudio(pcm16k: ByteArray) {
@@ -478,8 +485,22 @@ class LiveSessionCoordinatorTest {
                 (afterBargeIn.currentMessages[5].parts[0] as UIMessagePart.Text).text,
             )
 
+            fixture.audioEngine.startFailure = LiveAudioInitializationException("Device still busy")
+            fixture.audioEngine.simulateHardwareFailure()
+            awaitCondition { fixture.audioEngine.startCount.get() == 3 && fixture.audioEngine.state.value.isRunning }
+            assertEquals(1, fixture.transport.connections.size)
+            conn.listener.onClosed(conn, 1006, "network lost")
+            awaitCondition { fixture.transport.connections.size == 2 }
+            val replacement = fixture.transport.connections.last()
+            awaitCondition { replacement.sentFrames.isNotEmpty() }
+            replacement.simulateMessage("""{"setupComplete":{}}""")
+            awaitCondition { fixture.coordinator.state.value.status == LiveCallStatus.Active }
+            assertTrue(replacement.sentFrames[1].contains("Quantum mechanics starts with"))
+            assertTrue(replacement.sentFrames[1].contains("Prior user context"))
+            assertEquals(3, fixture.audioEngine.startCount.get())
+
             // Trailing partial utterance is flushed on stopSession
-            conn.simulateMessage("""{"serverContent":{"inputTranscription":{"text":"Goodbye!"}}}""")
+            replacement.simulateMessage("""{"serverContent":{"inputTranscription":{"text":"Goodbye!"}}}""")
             awaitCondition { fixture.coordinator.state.value.liveUserTranscript == "Goodbye!" }
 
             fixture.coordinator.stopSession()

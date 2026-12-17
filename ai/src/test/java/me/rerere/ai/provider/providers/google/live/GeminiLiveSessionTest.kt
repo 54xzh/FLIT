@@ -82,6 +82,89 @@ class GeminiLiveSessionTest {
     )
 
     @Test
+    fun `rejected handle falls back to history before microphone and ignores old callbacks`() = runBlocking {
+        val transport = FakeTransport()
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(modelId = "gemini-4-live"),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            reconnectDelayMillis = { 0L },
+        )
+        val start = async(Dispatchers.Unconfined) { session.connect() }
+        val first = transport.connections.single()
+        first.simulateMessage("""{"setupComplete":{}}""")
+        start.await()
+        session.updateRecoveryHistory(listOf(UIMessage.user("recent turn")))
+        first.simulateMessage("""{"sessionResumptionUpdate":{"resumable":true,"newHandle":"expired"}}""")
+        first.simulateClosed()
+        val resume = transport.connections[1]
+        assertTrue(resume.sentFrames.first().contains("expired"))
+        resume.simulateClosed(1008, "invalid handle")
+        val replacement = transport.connections[2]
+        assertFalse(replacement.sentFrames.first().contains("expired"))
+        resume.simulateMessage("""{"setupComplete":{}}""")
+        assertFalse(session.sendAudio(byteArrayOf(1, 2)))
+        replacement.simulateMessage("""{"setupComplete":{}}""")
+        assertTrue(session.sendAudio(byteArrayOf(1, 2)))
+        assertTrue(replacement.sentFrames[1].contains("recent turn"))
+        assertTrue(replacement.sentFrames[2].contains("realtimeInput"))
+        session.close()
+    }
+
+    @Test
+    fun `send failures without handle recover on network availability and hangup cancels retry`() = runBlocking {
+        val transport = FakeTransport()
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(modelId = "gemini-4-live"),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            reconnectDelayMillis = { 30_000L },
+        )
+        val start = async(Dispatchers.Unconfined) { session.connect() }
+        val first = transport.connections.single()
+        first.simulateMessage("""{"setupComplete":{}}""")
+        start.await()
+        first.closed = true
+        repeat(2) { assertFalse(session.sendAudio(byteArrayOf(1, 2))) }
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+        assertFalse(session.sendAudio(byteArrayOf(1, 2)))
+        assertTrue(session.state.value is GeminiLiveConnectionState.Reconnecting)
+        session.onNetworkAvailable()
+        val second = transport.connections[1]
+        second.simulateMessage("""{"setupComplete":{}}""")
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+        second.simulateClosed()
+        session.close()
+        session.onNetworkAvailable()
+        assertEquals(2, transport.connections.size)
+    }
+
+    @Test
+    fun `recovery deadline cancels stalled socket and prevents late setup`() = runBlocking {
+        val transport = FakeTransport()
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig(modelId = "gemini-4-live"),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+            recoveryTimeoutMillis = 150L,
+            reconnectDelayMillis = { 0L },
+        )
+        val start = async(Dispatchers.Unconfined) { session.connect() }
+        transport.connections.single().simulateMessage("""{"setupComplete":{}}""")
+        start.await()
+        transport.connections.single().simulateClosed()
+        val socket = transport.connections[1]
+        withTimeout(2_000L) { session.state.first { it is GeminiLiveConnectionState.Error } }
+        socket.simulateMessage("""{"setupComplete":{}}""")
+        assertTrue(socket.cancelled)
+        assertTrue(session.state.value is GeminiLiveConnectionState.Error)
+        session.close()
+    }
+
+    @Test
     fun `handshake sends setup waits for setupComplete and streams audio and interruption`() = runBlocking {
         val transport = FakeTransport(autoOpen = true)
         val session = GeminiLiveSession(

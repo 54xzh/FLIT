@@ -393,8 +393,17 @@ class AndroidLiveAudioEngine(
                 Log.e(TAG, "Capture loop failed unexpectedly", t)
             }
         } finally {
+            markUnexpectedExit(session)
             session.releaseCaptureHardware()
             updateInputLevel(0f)
+        }
+    }
+
+    private fun markUnexpectedExit(session: ActiveAudioSession) {
+        synchronized(sessionLock) {
+            if (activeSession === session && !session.isStopped.get()) {
+                _state.update { it.copy(isRunning = false) }
+            }
         }
     }
 
@@ -409,6 +418,7 @@ class AndroidLiveAudioEngine(
                 updateOutputLevel(rms)
 
                 var offset = 0
+                var lastProgress = System.nanoTime()
                 while (offset < chunk.pcm.size && session.sessionScope.isActive && !session.isStopped.get()) {
                     if (!session.playbackQueue.isCurrentGeneration(chunk.generation)) {
                         break
@@ -421,14 +431,23 @@ class AndroidLiveAudioEngine(
                         expectedGeneration = chunk.generation,
                     )
                     when {
-                        written > 0 -> offset += written
-                        written == 0 -> delay(PLAYBACK_BACKPRESSURE_DELAY_MS)
+                        written > 0 -> {
+                            offset += written
+                            lastProgress = System.nanoTime()
+                        }
+                        written == 0 -> {
+                            if (System.nanoTime() - lastProgress >= 2_000_000_000L) {
+                                Log.w(TAG, "AudioTrack stalled for two seconds")
+                                return
+                            }
+                            delay(PLAYBACK_BACKPRESSURE_DELAY_MS)
+                        }
                         written == WRITE_ABORTED_STALE -> break
                         else -> {
                             if (!session.isStopped.get()) {
                                 Log.w(TAG, "AudioTrack.write returned error=$written")
                             }
-                            break
+                            return
                         }
                     }
                 }
@@ -444,6 +463,7 @@ class AndroidLiveAudioEngine(
                 Log.e(TAG, "Playback loop failed unexpectedly", t)
             }
         } finally {
+            markUnexpectedExit(session)
             session.releasePlaybackHardware()
             updateOutputLevel(0f)
         }

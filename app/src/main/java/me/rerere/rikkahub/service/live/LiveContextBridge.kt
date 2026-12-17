@@ -244,6 +244,14 @@ object LiveContextBridge {
         }
         if (normalizedTurns.isEmpty()) return emptyList()
 
+        return limitHistory(normalizedTurns, maxTurns, maxChars)
+    }
+
+    internal fun limitHistory(
+        normalizedTurns: List<UIMessage>,
+        maxTurns: Int = DEFAULT_MAX_HISTORY_TURNS,
+        maxChars: Int = DEFAULT_MAX_HISTORY_CHARS,
+    ): List<UIMessage> {
         val selectedReversed = ArrayList<UIMessage>(minOf(maxTurns, normalizedTurns.size))
         var usedChars = 0
 

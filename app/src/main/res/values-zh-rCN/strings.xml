@@ -1175,6 +1175,8 @@
     <string name="live_call_mic_permission_denied">实时语音通话需要麦克风权限</string>
     <string name="live_call_wait_text_generation">请等待当前文本回复完成后再开始实时语音通话</string>
     <string name="live_call_error_generic">实时语音通话连接失败</string>
+    <string name="live_call_audio_recovery_error">通话音频恢复失败，请重新拨打。</string>
+    <string name="live_call_reconnect_error">重连失败，请检查网络后重新拨打。</string>
     <string name="live_call_other_conversation">正在其他对话中通话</string>
   <string name="notification_keep_alive_content_cancelled">已取消生成</string>
   <string name="notification_keep_alive_content_error">生成失败</string>

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 
@@ -31,6 +32,7 @@ class GeminiLiveSession internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val handshakeTimeoutMillis: Long = DEFAULT_HANDSHAKE_TIMEOUT_MILLIS,
     private val maxReconnectAttempts: Int = DEFAULT_MAX_RECONNECT_ATTEMPTS,
+    private val recoveryTimeoutMillis: Long = 60_000L,
     private val reconnectDelayMillis: (Int) -> Long = DEFAULT_RECONNECT_DELAY_MILLIS,
 ) {
     private val sessionScope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -54,6 +56,20 @@ class GeminiLiveSession internal constructor(
         config.resumptionHandle?.trim()?.takeIf { it.isNotBlank() }
     private var handshakeTimeoutJob: Job? = null
     private var reconnectJob: Job? = null
+    private var recoveryDeadline: Job? = null
+    private var retryWakeup: CompletableDeferred<Unit>? = null
+    private var sendFailures = 0
+    private var recoveryHistory: List<UIMessage> = emptyList()
+
+    fun updateRecoveryHistory(messages: List<UIMessage>) {
+        synchronized(stateLock) { recoveryHistory = messages.toList() }
+    }
+
+    fun onNetworkAvailable() {
+        val wakeup = synchronized(stateLock) { retryWakeup }
+        wakeup?.complete(Unit)
+    }
+
     private var pendingConnectDeferred: CompletableDeferred<Unit>? = null
 
     val currentResumptionHandle: String?
@@ -147,6 +163,8 @@ class GeminiLiveSession internal constructor(
             handshakeTimeoutJob = null
             reconnectJob?.cancel()
             reconnectJob = null
+            retryWakeup = null
+            recoveryDeadline = null
             connectionToClose = activeConnection
             activeConnection = null
             deferredToCancel = pendingConnectDeferred
@@ -174,7 +192,16 @@ class GeminiLiveSession internal constructor(
         } ?: return false
 
         val payload = encodePayload()
-        return runCatching { connection.send(payload) }.getOrDefault(false)
+        val sent = runCatching { connection.send(payload) }.getOrDefault(false)
+        val failedGeneration = synchronized(stateLock) {
+            if (connection !== activeConnection) return sent
+            sendFailures = if (sent) 0 else sendFailures + 1
+            if (sendFailures >= 3) activeGeneration else null
+        }
+        if (failedGeneration != null) {
+            scheduleReconnect(failedGeneration, "Repeated send failure", false, false)
+        }
+        return sent
     }
 
     private suspend fun openConnection(generation: Long, isReconnect: Boolean) {
@@ -245,6 +272,8 @@ class GeminiLiveSession internal constructor(
         private val generation: Long,
         private val modelResourceName: String,
     ) : LiveWebSocketListener {
+        private var restoring = false
+
         override fun onOpen(connection: LiveWebSocketConnection) {
             val resumptionHandle: String?
             synchronized(stateLock) {
@@ -255,6 +284,7 @@ class GeminiLiveSession internal constructor(
                 activeConnection = connection
                 _state.value = GeminiLiveConnectionState.SetupPending
                 resumptionHandle = latestResumptionHandle
+                restoring = resumptionHandle != null
                 startHandshakeTimeoutLocked(generation, connection)
             }
 
@@ -289,14 +319,34 @@ class GeminiLiveSession internal constructor(
             decodedEvents.forEach { event ->
                 when (event) {
                     is GeminiLiveEvent.SetupComplete -> {
+                        // Queue context before allowing microphone frames on a replacement session.
+                        val replacementHistory = synchronized(stateLock) {
+                            if (closedByClient || generation != activeGeneration ||
+                                _state.value !is GeminiLiveConnectionState.SetupPending
+                            ) return
+                            if (hasConnectedOnce && !restoring) recoveryHistory else null
+                        }
+                        if (!replacementHistory.isNullOrEmpty()) {
+                            val frame = GeminiLiveProtocolCodec.encodeClientContent(replacementHistory, false)
+                            if (frame == null || !runCatching { connection.send(frame) }.getOrDefault(false)) {
+                                scheduleReconnect(generation, "History send failed", false, false)
+                                return
+                            }
+                        }
                         val deferredToComplete = synchronized(stateLock) {
                             if (closedByClient || activeGeneration != generation) {
-                                null
+                                return
                             } else {
+                                recoveryDeadline?.cancel()
+                                recoveryDeadline = null
+                                sendFailures = 0
                                 handshakeTimeoutJob?.cancel()
                                 handshakeTimeoutJob = null
                                 hasConnectedOnce = true
                                 reconnectAttempts = 0
+                                if (replacementHistory != null) {
+                                    _events.tryEmit(GeminiLiveEvent.SessionReplaced)
+                                }
                                 _state.value = GeminiLiveConnectionState.Ready
                                 pendingConnectDeferred.also { pendingConnectDeferred = null }
                             }
@@ -307,7 +357,8 @@ class GeminiLiveSession internal constructor(
 
                     is GeminiLiveEvent.SessionResumptionUpdate -> {
                         synchronized(stateLock) {
-                            if (!event.newHandle.isNullOrBlank()) {
+                            if (closedByClient || generation != activeGeneration) return
+                            if (event.resumable && !event.newHandle.isNullOrBlank()) {
                                 latestResumptionHandle = event.newHandle
                             }
                         }
@@ -354,6 +405,9 @@ class GeminiLiveSession internal constructor(
                 handshakeTimeoutJob?.cancel()
                 handshakeTimeoutJob = null
                 activeConnection = null
+                if (restoring && _state.value is GeminiLiveConnectionState.SetupPending) {
+                    latestResumptionHandle = null
+                }
                 shouldReconnect = canAttemptReconnectLocked()
                 if (!shouldReconnect) {
                     val deferred = pendingConnectDeferred
@@ -366,6 +420,8 @@ class GeminiLiveSession internal constructor(
                         _state.value = GeminiLiveConnectionState.Error(err)
                         deferred.completeExceptionally(err)
                         _events.tryEmit(GeminiLiveEvent.Error(err))
+                    } else if (hasConnectedOnce && config.enableSessionResumption && maxReconnectAttempts > 0) {
+                        finishRecoveryLocked("Socket closed ($code)")
                     } else {
                         _state.value = GeminiLiveConnectionState.Closed(code = code, reason = reason)
                     }
@@ -375,7 +431,7 @@ class GeminiLiveSession internal constructor(
             if (shouldReconnect) {
                 scheduleReconnect(
                     fromGeneration = generation,
-                    reason = "Socket closed ($code${if (reason.isNotBlank()) ": $reason" else ""})",
+                    reason = "Socket closed ($code)",
                     closeOldGracefully = false,
                     immediate = false,
                 )
@@ -402,7 +458,7 @@ class GeminiLiveSession internal constructor(
             handleConnectionFailure(
                 generation = generation,
                 throwable = wrapped,
-                allowReconnect = true,
+                allowReconnect = responseCode != 401 && responseCode != 403,
             )
         }
     }
@@ -447,7 +503,9 @@ class GeminiLiveSession internal constructor(
             if (closedByClient || activeGeneration != generation) return
             handshakeTimeoutJob?.cancel()
             handshakeTimeoutJob = null
-            activeConnection = null
+            if (_state.value is GeminiLiveConnectionState.SetupPending && reconnectAttempts >= 2) {
+                latestResumptionHandle = null
+            }
 
             if (allowReconnect && canAttemptReconnectLocked()) {
                 shouldReconnect = true
@@ -456,7 +514,6 @@ class GeminiLiveSession internal constructor(
                     allowReconnect &&
                     hasConnectedOnce &&
                     config.enableSessionResumption &&
-                    !latestResumptionHandle.isNullOrBlank() &&
                     reconnectAttempts >= maxReconnectAttempts
                 ) {
                     GeminiLiveException(
@@ -467,6 +524,11 @@ class GeminiLiveSession internal constructor(
                 } else {
                     throwable
                 }
+                recoveryDeadline?.cancel()
+                recoveryDeadline = null
+                activeGeneration++
+                activeConnection?.cancel()
+                activeConnection = null
                 terminalError = resolvedError
                 deferredToFail = pendingConnectDeferred
                 pendingConnectDeferred = null
@@ -477,7 +539,7 @@ class GeminiLiveSession internal constructor(
         if (shouldReconnect) {
             scheduleReconnect(
                 fromGeneration = generation,
-                reason = throwable.message ?: "Connection failure",
+                reason = (throwable.cause ?: throwable).javaClass.simpleName,
                 closeOldGracefully = false,
                 immediate = false,
             )
@@ -490,10 +552,26 @@ class GeminiLiveSession internal constructor(
         }
     }
 
+    private fun finishRecoveryLocked(reason: String) {
+        activeGeneration++
+        recoveryDeadline?.cancel()
+        recoveryDeadline = null
+        handshakeTimeoutJob?.cancel()
+        reconnectJob?.cancel()
+        val connection = activeConnection
+        activeConnection = null
+        val error = GeminiLiveException(
+            code = GeminiLiveErrorCode.RECONNECT_EXHAUSTED,
+            message = "Gemini Live reconnect failed after $reconnectAttempts attempts: $reason",
+        )
+        _state.value = GeminiLiveConnectionState.Error(error)
+        _events.tryEmit(GeminiLiveEvent.Error(error))
+        connection?.cancel()
+    }
+
     private fun canAttemptReconnectLocked(): Boolean {
         return hasConnectedOnce &&
             config.enableSessionResumption &&
-            !latestResumptionHandle.isNullOrBlank() &&
             reconnectAttempts < maxReconnectAttempts
     }
 
@@ -503,6 +581,7 @@ class GeminiLiveSession internal constructor(
         closeOldGracefully: Boolean,
         immediate: Boolean,
     ) {
+        val wakeup = CompletableDeferred<Unit>()
         val nextGeneration: Long
         val attempt: Int
         val oldConnection: LiveWebSocketConnection?
@@ -510,15 +589,21 @@ class GeminiLiveSession internal constructor(
         synchronized(stateLock) {
             if (closedByClient || activeGeneration != fromGeneration) return
             if (!canAttemptReconnectLocked()) {
-                val exhausted = GeminiLiveException(
-                    code = GeminiLiveErrorCode.RECONNECT_EXHAUSTED,
-                    message = "Gemini Live reconnect exhausted ($reason)",
-                )
-                _state.value = GeminiLiveConnectionState.Error(exhausted)
-                _events.tryEmit(GeminiLiveEvent.Error(exhausted))
+                finishRecoveryLocked(reason)
                 return
             }
+            if (recoveryDeadline == null) {
+                recoveryDeadline = sessionScope.launch {
+                    delay(recoveryTimeoutMillis)
+                    synchronized(stateLock) {
+                        if (!closedByClient && recoveryDeadline === coroutineContext[Job]) {
+                            finishRecoveryLocked("Recovery timed out")
+                        }
+                    }
+                }
+            }
 
+            retryWakeup = wakeup
             reconnectAttempts += 1
             attempt = reconnectAttempts
             activeGeneration += 1
@@ -549,9 +634,10 @@ class GeminiLiveSession internal constructor(
             if (closedByClient || activeGeneration != nextGeneration) return
             reconnectJob = sessionScope.launch {
                 if (delayMs > 0L) {
-                    delay(delayMs)
+                    withTimeoutOrNull(delayMs) { wakeup.await() }
                 }
                 val stillScheduled = synchronized(stateLock) {
+                    if (retryWakeup === wakeup) retryWakeup = null
                     !closedByClient && activeGeneration == nextGeneration
                 }
                 if (stillScheduled) {
@@ -564,13 +650,15 @@ class GeminiLiveSession internal constructor(
     companion object {
         const val NORMAL_CLOSURE_CODE = 1000
         const val DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 15_000L
-        const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 3
+        const val DEFAULT_MAX_RECONNECT_ATTEMPTS = 8
         private const val EVENT_BUFFER_CAPACITY = 256
         val DEFAULT_RECONNECT_DELAY_MILLIS: (Int) -> Long = { attempt ->
             when (attempt) {
                 1 -> 500L
                 2 -> 1_000L
-                else -> 2_000L
+                3 -> 2_000L
+                4 -> 4_000L
+                else -> 8_000L
             }
         }
     }

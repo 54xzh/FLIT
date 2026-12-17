@@ -90,6 +90,7 @@ data class GeminiLiveToolResponse(
 
 sealed class GeminiLiveEvent {
     data object SetupComplete : GeminiLiveEvent()
+    data object SessionReplaced : GeminiLiveEvent()
 
     data class AudioChunk(
         val pcmData: ByteArray,
