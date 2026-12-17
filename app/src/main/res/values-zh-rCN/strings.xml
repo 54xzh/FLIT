@@ -1101,6 +1101,8 @@
   <string name="mode_pro_subtitle">答案通常更可靠，但会消耗更多的时间和 token</string>
   <string name="model_list_favorite">收藏</string>
   <string name="model_list_no_providers">没有可用AI提供商, 请在设置添加</string>
+  <string name="model_list_all_channels">全部</string>
+  <string name="model_list_no_matches">没有匹配的模型</string>
   <string name="model_list_search_placeholder">输入模型名称搜索</string>
   <string name="model_list_select_model">选择模型</string>
     <string name="modes_page_add_file">文件</string>

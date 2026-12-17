@@ -525,6 +525,8 @@
   <string name="mode_pro_subtitle">答案通常更可靠，但會消耗更多的時間和 token</string>
   <string name="model_list_favorite">收藏</string>
   <string name="model_list_no_providers">沒有可用AI提供商，請在設置添加</string>
+  <string name="model_list_all_channels">全部</string>
+  <string name="model_list_no_matches">沒有符合條件的模型</string>
   <string name="model_list_search_placeholder">輸入模型名稱搜尋</string>
   <string name="model_list_select_model">選擇模型</string>
   <string name="more_options">更多選項</string>

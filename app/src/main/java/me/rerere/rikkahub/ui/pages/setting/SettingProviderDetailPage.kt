@@ -62,6 +62,7 @@ import androidx.compose.material3.MultiChoiceSegmentedButtonRow
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -147,6 +148,7 @@ import me.rerere.rikkahub.data.ai.codex.CodexAuthService
 import me.rerere.rikkahub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkahub.ui.components.ai.ModelModalityTag
 import me.rerere.rikkahub.ui.components.ai.ModelOwnerTag
+import me.rerere.rikkahub.ui.components.ai.channelName
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.ai.ModelTypeTag
 import me.rerere.rikkahub.ui.components.ai.ProviderBalanceText
@@ -3553,6 +3555,75 @@ private fun AddModelButton(
     }
 }
 
+internal fun availableModelChannels(models: List<Model>): List<String> {
+    val channels = models.map { it.channelName }.distinct()
+    return if (channels.size > 1) channels.filterNotNull().sortedWith(String.CASE_INSENSITIVE_ORDER)
+    else emptyList()
+}
+
+internal fun filterListedModels(models: List<Model>, channel: String?, query: String): List<Model> {
+    val keywords = query.split(" ").filter { it.isNotBlank() }
+    return models.fastFilter { model ->
+        (channel == null || model.channelName == channel) && keywords.all { keyword ->
+            model.modelId.contains(keyword, ignoreCase = true) ||
+                model.displayName.contains(keyword, ignoreCase = true)
+        }
+    }
+}
+
+@Composable
+private fun ModelPickerContent(
+    models: List<Model>,
+    content: @Composable ColumnScope.(List<Model>) -> Unit,
+) {
+    val channels = remember(models) { availableModelChannels(models) }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    val channel = selected?.takeIf { it in channels }
+    var filterText by rememberSaveable { mutableStateOf("") }
+    val filtered = remember(models, channel, filterText) {
+        filterListedModels(models, channel, filterText)
+    }
+    val haptics = rememberPremiumHaptics()
+    Column(
+        modifier = Modifier.fillMaxWidth().height(500.dp).padding(8.dp).imePadding(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (channels.isNotEmpty()) {
+            val tabs = listOf(null) + channels
+            SecondaryScrollableTabRow(
+                selectedTabIndex = tabs.indexOf(channel),
+                containerColor = Color.Transparent,
+                edgePadding = 0.dp,
+            ) {
+                tabs.forEach { label ->
+                    Tab(
+                        selected = channel == label,
+                        onClick = {
+                            haptics.perform(HapticPattern.Pop)
+                            selected = label
+                        },
+                        text = { Text(label ?: stringResource(R.string.model_list_all_channels), maxLines = 1) },
+                    )
+                }
+            }
+        }
+        if (models.isNotEmpty() && filtered.isEmpty()) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                Text(stringResource(R.string.model_list_no_matches), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            androidx.compose.runtime.key(channel, filterText) { content(filtered) }
+        }
+        OutlinedTextField(
+            value = filterText,
+            onValueChange = { filterText = it },
+            label = { Text(stringResource(R.string.setting_provider_page_filter_placeholder)) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text(stringResource(R.string.setting_provider_page_filter_example)) },
+        )
+    }
+}
+
 @Composable
 private fun ModelPickerFab(
     models: List<Model>,
@@ -3601,26 +3672,7 @@ private fun ModelPickerFab(
             onDismissRequest = { showPicker = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ) {
-            var filterText by remember { mutableStateOf("") }
-            val filterKeywords = filterText.split(" ").filter { it.isNotBlank() }
-            val filteredModels = models.fastFilter {
-                if (filterKeywords.isEmpty()) {
-                    true
-                } else {
-                    filterKeywords.all { keyword ->
-                        it.modelId.contains(keyword, ignoreCase = true) ||
-                            it.displayName.contains(keyword, ignoreCase = true)
-                    }
-                }
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(500.dp)
-                    .padding(8.dp)
-                    .imePadding(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            ModelPickerContent(models) { filteredModels ->
                 // Select All / Deselect All - show only one based on selection state
                 val allFilteredSelected = filteredModels.isNotEmpty() && filteredModels.all { model ->
                     selectedModels.any { it.modelId == model.modelId }
@@ -3660,7 +3712,7 @@ private fun ModelPickerFab(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (filteredModels.isEmpty()) {
+                    if (models.isEmpty()) {
                         item {
                             val hasApiKey = when (parentProvider) {
                                 is ProviderSetting.OpenAI -> parentProvider.apiKey.isNotBlank()
@@ -3752,13 +3804,6 @@ private fun ModelPickerFab(
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = filterText,
-                    onValueChange = { filterText = it },
-                    label = { Text(stringResource(R.string.setting_provider_page_filter_placeholder)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text(stringResource(R.string.setting_provider_page_filter_example)) },
-                )
             }
         }
     }
@@ -3915,26 +3960,7 @@ private fun ModelPicker(
                 skipPartiallyExpanded = true
             )
         ) {
-            var filterText by remember { mutableStateOf("") }
-            val filterKeywords = filterText.split(" ").filter { it.isNotBlank() }
-            val filteredModels = models.fastFilter {
-                if (filterKeywords.isEmpty()) {
-                    true
-                } else {
-                    filterKeywords.all { keyword ->
-                        it.modelId.contains(keyword, ignoreCase = true) ||
-                            it.displayName.contains(keyword, ignoreCase = true)
-                    }
-                }
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(500.dp)
-                    .padding(8.dp)
-                    .imePadding(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            ModelPickerContent(models) { filteredModels ->
                 // Select All / Deselect All - show only one based on selection state
                 val allFilteredSelected = filteredModels.isNotEmpty() && filteredModels.all { model ->
                     selectedModels.any { it.modelId == model.modelId }
@@ -4072,17 +4098,6 @@ private fun ModelPicker(
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = filterText,
-                    onValueChange = {
-                        filterText = it
-                    },
-                    label = { Text(stringResource(R.string.setting_provider_page_filter_placeholder)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = {
-                        Text(stringResource(R.string.setting_provider_page_filter_example))
-                    },
-                )
             }
         }
     }

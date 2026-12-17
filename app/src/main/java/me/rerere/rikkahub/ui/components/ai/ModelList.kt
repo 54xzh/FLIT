@@ -1101,9 +1101,13 @@ fun ModelTypeTag(model: Model) {
     }
 }
 
+internal val Model.channelName: String?
+    get() = channelLabel?.trim()?.takeIf { it.isNotEmpty() }
+        ?: ownedBy?.trim()?.takeIf { it.isNotEmpty() }
+
 @Composable
 fun ModelOwnerTag(model: Model) {
-    val owner = (model.channelLabel ?: model.ownedBy)?.takeIf { it.isNotBlank() } ?: return
+    val owner = model.channelName ?: return
     Tag(type = TagType.INFO) {
         Text(text = owner, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }

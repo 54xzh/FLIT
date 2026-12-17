@@ -707,6 +707,8 @@
     <string name="mode_pro_subtitle">More reliable answers, but costs more time and tokens</string>
     <string name="model_list_favorite">Favorite</string>
     <string name="model_list_no_providers">No AI providers available, please add in settings</string>
+    <string name="model_list_all_channels">All</string>
+    <string name="model_list_no_matches">No matching models</string>
     <string name="model_list_search_placeholder">Search models</string>
     <string name="model_list_select_model">Select Model</string>
     <string name="more_options">More Options</string>
