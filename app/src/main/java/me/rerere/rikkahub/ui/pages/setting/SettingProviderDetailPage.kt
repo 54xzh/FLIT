@@ -3584,14 +3584,12 @@ private fun ModelPickerContent(
         filterListedModels(models, channel, filterText)
     }
     val haptics = rememberPremiumHaptics()
-    Column(
-        modifier = Modifier.fillMaxWidth().height(500.dp).padding(8.dp).imePadding(),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
+    Column(modifier = Modifier.fillMaxWidth().imePadding()) {
         if (channels.isNotEmpty()) {
             val tabs = listOf(null) + channels
             SecondaryScrollableTabRow(
                 selectedTabIndex = tabs.indexOf(channel),
+                modifier = Modifier.padding(start = 8.dp, top = 8.dp, end = 8.dp),
                 containerColor = Color.Transparent,
                 edgePadding = 0.dp,
             ) {
@@ -3607,20 +3605,25 @@ private fun ModelPickerContent(
                 }
             }
         }
-        if (models.isNotEmpty() && filtered.isEmpty()) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Text(stringResource(R.string.model_list_no_matches), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(
+            modifier = Modifier.fillMaxWidth().height(500.dp).padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (models.isNotEmpty() && filtered.isEmpty()) {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.model_list_no_matches), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                androidx.compose.runtime.key(channel, filterText) { content(filtered) }
             }
-        } else {
-            androidx.compose.runtime.key(channel, filterText) { content(filtered) }
+            OutlinedTextField(
+                value = filterText,
+                onValueChange = { filterText = it },
+                label = { Text(stringResource(R.string.setting_provider_page_filter_placeholder)) },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text(stringResource(R.string.setting_provider_page_filter_example)) },
+            )
         }
-        OutlinedTextField(
-            value = filterText,
-            onValueChange = { filterText = it },
-            label = { Text(stringResource(R.string.setting_provider_page_filter_placeholder)) },
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text(stringResource(R.string.setting_provider_page_filter_example)) },
-        )
     }
 }
 
