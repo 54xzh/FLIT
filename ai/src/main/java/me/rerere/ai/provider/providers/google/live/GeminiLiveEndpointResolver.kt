@@ -14,6 +14,7 @@ import org.apache.commons.text.StringEscapeUtils
  * Gemini Live API across Gemini Developer API and Agent Platform (Vertex AI).
  */
 object GeminiLiveEndpointResolver {
+    const val GEMINI_INTERACTIONS_PATH = "/v1beta/interactions/live"
     const val GEMINI_BIDI_PATH =
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     const val AGENT_PLATFORM_BIDI_PATH =
@@ -116,27 +117,29 @@ object GeminiLiveEndpointResolver {
             ignoreCase = true,
         ) == true || rawSegments.lastOrNull()?.endsWith("BidiGenerateContent") == true
 
-        if (alreadyTargetsBidi) {
-            rawSegments.forEach { segment -> urlBuilder.addPathSegment(segment) }
+        val interactionModel = LiveInteractionModel.resolve(modelId)
+        val targetsInteractions = rawSegments.takeLast(2) == listOf("interactions", "live")
+        val prefix = when {
+            targetsInteractions -> rawSegments.dropLast(2)
+            alreadyTargetsBidi -> rawSegments.dropLast(1).dropLastWhile { it == "ws" }
+            else -> rawSegments
+        }.let { if (it.lastOrNull()?.lowercase() in VERSION_PATH_SEGMENTS) it.dropLast(1) else it }
+
+        if (interactionModel == null && alreadyTargetsBidi) {
+            rawSegments.forEach(urlBuilder::addPathSegment)
         } else {
-            val prefixSegments = if (
-                rawSegments.isNotEmpty() &&
-                rawSegments.last().lowercase() in VERSION_PATH_SEGMENTS
-            ) {
-                rawSegments.dropLast(1)
-            } else {
-                rawSegments
-            }
-            prefixSegments.forEach { segment -> urlBuilder.addPathSegment(segment) }
-            GEMINI_BIDI_PATH.trimStart('/').split('/').forEach { segment ->
-                urlBuilder.addPathSegment(segment)
-            }
+            prefix.forEach(urlBuilder::addPathSegment)
+            val path = if (interactionModel != null) GEMINI_INTERACTIONS_PATH else GEMINI_BIDI_PATH
+            urlBuilder.addPathSegments(path.trimStart('/'))
         }
 
-        val finalHttpUrl = urlBuilder
-            .addQueryParameter("key", apiKey)
-            .build()
-            .toString()
+        val authHeaders = if (interactionModel != null) {
+            headers.filterKeys { !it.equals("x-goog-api-key", ignoreCase = true) } + ("x-goog-api-key" to apiKey)
+        } else {
+            urlBuilder.addQueryParameter("key", apiKey)
+            headers
+        }
+        val finalHttpUrl = urlBuilder.build().toString()
 
         val wsUrl = when {
             finalHttpUrl.startsWith("https://") -> "$wsScheme://${finalHttpUrl.removePrefix("https://")}"
@@ -144,15 +147,11 @@ object GeminiLiveEndpointResolver {
             else -> finalHttpUrl
         }
 
-        val modelResourceName = if (modelId.startsWith("models/")) {
-            modelId
-        } else {
-            "models/$modelId"
-        }
+        val modelResourceName = interactionModel?.id ?: "models/${modelId.removePrefix("models/")}"
 
         return GeminiLiveEndpoint(
             url = wsUrl,
-            headers = headers,
+            headers = authHeaders,
             modelResourceName = modelResourceName,
         )
     }
@@ -163,6 +162,12 @@ object GeminiLiveEndpointResolver {
         headers: LinkedHashMap<String, String>,
         fetchAccessToken: suspend (serviceAccountEmail: String, privateKeyPem: String) -> String,
     ): GeminiLiveEndpoint {
+        if (LiveInteractionModel.resolve(modelId) != null) {
+            throw GeminiLiveException(
+                code = GeminiLiveErrorCode.LIVE_INTERACTIONS_PROVIDER_REQUIRED,
+                message = "Live Interactions requires the Gemini Developer API provider.",
+            )
+        }
         if (providerSetting.agentPlatformMode == AgentPlatformMode.EXPRESS) {
             throw GeminiLiveException(
                 code = GeminiLiveErrorCode.UNSUPPORTED_PLATFORM_MODE,

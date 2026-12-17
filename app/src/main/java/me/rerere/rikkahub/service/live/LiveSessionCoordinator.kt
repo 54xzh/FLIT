@@ -41,6 +41,7 @@ import me.rerere.ai.provider.providers.google.live.GeminiLiveConfig
 import me.rerere.ai.provider.providers.google.live.GeminiLiveConnectionState
 import me.rerere.ai.provider.providers.google.live.GeminiLiveErrorCode
 import me.rerere.ai.provider.providers.google.live.GeminiLiveEvent
+import me.rerere.ai.provider.providers.google.live.GeminiLiveException
 import me.rerere.ai.provider.providers.google.live.GeminiLiveProtocolCodec
 import me.rerere.ai.provider.providers.google.live.GeminiLiveSession
 import me.rerere.ai.provider.providers.google.live.GeminiLiveToolCall
@@ -149,6 +150,7 @@ interface LiveCallPlatformController {
     val actions: SharedFlow<LiveCallServiceAction>
     val networkAvailable: Flow<Unit> get() = emptyFlow()
     val audioRecoveryError: String get() = "Repeated live audio device failure"
+    val interactionsProviderError: String get() = "Select a Gemini Developer API provider"
     val reconnectError: String get() = "Could not reconnect"
 
     fun hasRecordAudioPermission(): Boolean
@@ -177,6 +179,8 @@ class AndroidLiveCallPlatformController(
     private val appContext = context.applicationContext
 
     override val audioRecoveryError: String get() = appContext.getString(R.string.live_call_audio_recovery_error)
+    override val interactionsProviderError: String
+        get() = appContext.getString(R.string.live_call_interactions_provider_required)
     override val reconnectError: String get() = appContext.getString(R.string.live_call_reconnect_error)
 
     override val networkAvailable: Flow<Unit> = callbackFlow {
@@ -771,7 +775,7 @@ class LiveSessionCoordinator(
                 teardownIfCurrent(
                     target = active,
                     targetStatus = LiveCallStatus.Error,
-                    errorMessage = t.message ?: "Failed to connect to Gemini Live",
+                    errorMessage = connectionError(t),
                     reason = "Initial connection failed",
                 )
             }
@@ -816,7 +820,7 @@ class LiveSessionCoordinator(
 
     /**
      * Mutes or unmutes microphone capture. When transitioning to muted during an active call,
-     * sends `audioStreamEnd` so Gemini's server-side VAD flushes cleanly.
+     * ends the input stream on turn-based models. Duplex keeps receiving silence.
      */
     fun setMuted(muted: Boolean) {
         val previousMuted = audioEngine.state.value.isMuted
@@ -889,9 +893,11 @@ class LiveSessionCoordinator(
         active.sessionScope.launch(ioDispatcher) {
             runCatching { active.audioReadyDeferred.await() }
                 .onFailure { return@launch }
+            val duplexBuffer = if (active.liveSession.isDuplex) DuplexPlaybackBuffer() else null
             for (envelope in active.playbackChannel) {
                 if (!isCurrentSession(active)) break
                 if (envelope.generation != active.playbackGeneration.get()) continue
+                if (duplexBuffer?.shouldPlay(envelope.pcm24k, envelope.generation, System.nanoTime()) == false) continue
                 runCatching {
                     audioEngine.enqueuePlaybackPcm(envelope.pcm24k)
                 }.onFailure {
@@ -968,6 +974,12 @@ class LiveSessionCoordinator(
         }
     }
 
+    private fun connectionError(error: Throwable): String = when ((error as? GeminiLiveException)?.code) {
+        GeminiLiveErrorCode.RECONNECT_EXHAUSTED -> platformController.reconnectError
+        GeminiLiveErrorCode.LIVE_INTERACTIONS_PROVIDER_REQUIRED -> platformController.interactionsProviderError
+        else -> error.message ?: "Gemini Live connection error"
+    }
+
     private fun handleConnectionState(
         active: ActiveLiveSession,
         connState: GeminiLiveConnectionState,
@@ -1031,11 +1043,7 @@ class LiveSessionCoordinator(
                     teardownIfCurrent(
                         target = active,
                         targetStatus = LiveCallStatus.Error,
-                        errorMessage = if (connState.code == GeminiLiveErrorCode.RECONNECT_EXHAUSTED) {
-                            platformController.reconnectError
-                        } else {
-                            connState.error.message ?: "Gemini Live connection error"
-                        },
+                        errorMessage = connectionError(connState.error),
                         reason = "Connection error",
                     )
                 }
@@ -1064,7 +1072,7 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveEvent.AudioChunk -> {
-                commitPendingUserTurnIfNeeded(active)
+                if (!active.liveSession.usesLiveInteractions) commitPendingUserTurnIfNeeded(active)
                 val gen = active.playbackGeneration.get()
                 active.playbackChannel.trySend(
                     PlaybackEnvelope(generation = gen, pcm24k = event.pcmData)
@@ -1075,7 +1083,8 @@ class LiveSessionCoordinator(
             GeminiLiveEvent.Interrupted -> {
                 if (event == GeminiLiveEvent.SessionReplaced) {
                     active.cancelAllToolJobs()
-                    _state.update { if (isCurrentSession(active)) it.copy(canResume = false) else it }
+                    val canResume = active.liveSession.currentResumptionHandle != null
+                    _state.update { if (isCurrentSession(active)) it.copy(canResume = canResume) else it }
                     Log.i(TAG, "Live connected with recent history after session replacement")
                 }
                 // Immediate barge-in: advance generation, drop queued audio, flush AudioTrack
@@ -1083,9 +1092,19 @@ class LiveSessionCoordinator(
                 active.drainPlaybackChannel()
                 audioEngine.flushPlayback()
 
-                val finalizedTurns = active.transcriptAggregator.onInterrupted()
+                val finalizedTurns = if (event == GeminiLiveEvent.Interrupted && active.liveSession.usesLiveInteractions) {
+                    active.transcriptAggregator.interruptModelTranscripts()
+                } else {
+                    active.transcriptAggregator.onInterrupted()
+                }
                 updateLiveSubtitles(active)
                 enqueueTurnPersistence(active, finalizedTurns)
+            }
+
+            is GeminiLiveEvent.Transcript -> {
+                val turns = active.transcriptAggregator.onTranscript(event)
+                updateLiveSubtitles(active)
+                enqueueTurnPersistence(active, turns)
             }
 
             is GeminiLiveEvent.InputTranscription -> {
@@ -1110,6 +1129,8 @@ class LiveSessionCoordinator(
             }
 
             is GeminiLiveEvent.TurnComplete -> {
+                // Interactions transcripts finish independently, even across an idle status update.
+                if (active.liveSession.usesLiveInteractions) return
                 val finalizedTurns = active.transcriptAggregator.onTurnComplete()
                 updateLiveSubtitles(active)
                 enqueueTurnPersistence(active, finalizedTurns)
@@ -1130,6 +1151,7 @@ class LiveSessionCoordinator(
                 cancelToolCalls(active, event.ids)
             }
 
+            GeminiLiveEvent.Completed,
             is GeminiLiveEvent.GenerationComplete,
             is GeminiLiveEvent.GoAway,
             is GeminiLiveEvent.UsageMetadata -> Unit
@@ -1142,7 +1164,7 @@ class LiveSessionCoordinator(
 
     private fun handleSetupComplete(active: ActiveLiveSession) {
         val isInitialSetup = active.hasCompletedInitialSetup.compareAndSet(false, true)
-        if (isInitialSetup && active.initialHistoryTurns.isNotEmpty()) {
+        if (isInitialSetup && !active.liveSession.usesLiveInteractions && active.initialHistoryTurns.isNotEmpty()) {
             val injected = active.liveSession.sendHistoryTurns(
                 messages = active.initialHistoryTurns,
                 turnComplete = false,

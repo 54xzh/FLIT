@@ -92,7 +92,7 @@ fun Model.effectiveImageGenCapabilities(): ImageGenCapabilities? {
 fun Model.isGeminiImageModel(): Boolean =
     me.rerere.ai.registry.ModelRegistry.IS_GEMINI_IMAGE_MODEL.getData(modelId)
 
-// 判断该模型是否为 Gemini Live API 实时多模态模型 (BidiGenerateContent)
+// 判断该模型是否为 Gemini Live API 实时多模态模型
 fun Model.isGeminiLiveModel(): Boolean =
     me.rerere.ai.registry.ModelRegistry.IS_GEMINI_LIVE_MODEL.getData(modelId)
 

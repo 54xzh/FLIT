@@ -1,15 +1,26 @@
 package me.rerere.ai.provider.providers.google.live
 
 import kotlinx.serialization.json.JsonObject
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.CustomHeader
 
-/**
- * Configuration for establishing a Gemini Live API (BidiGenerateContent) session.
- */
+/** Live 1 also supports BidiGenerateContent, but both models use Live Interactions here. */
+internal enum class LiveInteractionModel(val id: String) {
+    LIVE_1("gemini-live-1"),
+    DUPLEX_1("gemini-live-duplex-1");
+
+    companion object {
+        fun resolve(modelId: String): LiveInteractionModel? {
+            val name = modelId.trim().substringAfterLast('/')
+            return entries.firstOrNull { it.id.equals(name, ignoreCase = true) }
+        }
+    }
+}
+
 data class GeminiLiveConfig(
     val modelId: String,
     val systemInstruction: String? = null,
@@ -35,6 +46,7 @@ enum class GeminiLiveErrorCode {
     INVALID_LOCATION,
     MISSING_CREDENTIALS,
     UNSUPPORTED_PLATFORM_MODE,
+    LIVE_INTERACTIONS_PROVIDER_REQUIRED,
     AUTH_FAILED,
     HANDSHAKE_TIMEOUT,
     CONNECTION_FAILED,
@@ -119,6 +131,16 @@ sealed class GeminiLiveEvent {
         val text: String,
         val finished: Boolean = false,
     ) : GeminiLiveEvent()
+
+    // Live Interactions can interleave multiple transcript IDs. Only start has a required source.
+    data class Transcript(
+        val id: String,
+        val role: MessageRole?,
+        val text: String,
+        val finished: Boolean,
+    ) : GeminiLiveEvent()
+
+    data object Completed : GeminiLiveEvent()
 
     data object Interrupted : GeminiLiveEvent()
 

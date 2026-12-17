@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Factory and client entry point for Gemini Live API (`BidiGenerateContent`) sessions.
+ * Factory and client entry point for Gemini Live API sessions.
  *
  * Configures proxy support via [configureClientWithProxy], disables read/call timeouts
  * for long-lived WebSocket streams, and enables periodic ping keepalives.
@@ -87,7 +87,7 @@ class GeminiLiveClient(
 
     /**
      * Convenience helper that creates a session and suspends until the server responds
-     * with `setupComplete`.
+     * with a successful handshake.
      */
     suspend fun connect(
         providerSetting: ProviderSetting.Google,

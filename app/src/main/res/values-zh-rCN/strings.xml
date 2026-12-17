@@ -1177,6 +1177,7 @@
     <string name="live_call_error_generic">实时语音通话连接失败</string>
     <string name="live_call_audio_recovery_error">通话音频恢复失败，请重新拨打。</string>
     <string name="live_call_reconnect_error">重连失败，请检查网络后重新拨打。</string>
+    <string name="live_call_interactions_provider_required">使用 Gemini Live 1 或 Duplex 1 时，请选择 Gemini Developer API 提供商。</string>
     <string name="live_call_other_conversation">正在其他对话中通话</string>
   <string name="notification_keep_alive_content_cancelled">已取消生成</string>
   <string name="notification_keep_alive_content_error">生成失败</string>

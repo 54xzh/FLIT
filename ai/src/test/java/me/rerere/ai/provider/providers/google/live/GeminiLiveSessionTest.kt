@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.ProviderProxy
 import me.rerere.ai.ui.UIMessage
 import okhttp3.OkHttpClient
@@ -80,6 +81,67 @@ class GeminiLiveSessionTest {
         headers = emptyMap(),
         modelResourceName = "models/gemini-4-live",
     )
+
+    @Test
+    fun `Live 1 uses only Interactions even on resume and replacement`() = runBlocking {
+        val transport = FakeTransport()
+        val session = GeminiLiveClient(
+            baseHttpClient = OkHttpClient(),
+            transportFactory = { transport },
+            ioDispatcher = Dispatchers.Unconfined,
+            reconnectDelayMillis = { 0L },
+        ).createSession(ProviderSetting.Google(apiKey = "k1", useInteractionsApi = false),
+            GeminiLiveConfig(modelId = "gemini-live-1"))
+        val start = async(Dispatchers.Unconfined) { session.connect() }
+        val first = transport.connections.single()
+        assertTrue(first.url.endsWith("/v1beta/interactions/live"))
+        assertTrue(first.sentFrames.single().contains("interaction.create"))
+        first.simulateMessage("""{"event_type":"interaction.created","interaction_id":"i1"}""")
+        start.await()
+        assertEquals("i1", session.currentResumptionHandle)
+        assertTrue(session.sendAudio(byteArrayOf(1, 2)))
+        assertTrue(session.sendAudioStreamEnd())
+        assertTrue(session.sendText("hi"))
+        assertTrue(session.sendVideoFrame(byteArrayOf(3)))
+        assertEquals(listOf("input.audio.append", "input.audio.stop", "input", "input.video.append"),
+            first.sentFrames.drop(1).map { ((jsonParser.parseToJsonElement(it) as JsonObject)["event_type"] as JsonPrimitive).content })
+        session.updateRecoveryHistory(listOf(UIMessage.user("recent")))
+        first.simulateMessage("""{"event_type":"interaction.requires_reconnection"}""")
+        assertTrue(first.sentFrames.last().contains("interaction.disconnect"))
+        val second = transport.connections[1]
+        assertEquals(jsonParser.parseToJsonElement("""{"event_type":"interaction.connect","id":"i1"}"""),
+            jsonParser.parseToJsonElement(second.sentFrames.single()))
+        second.simulateMessage("""{"event_type":"interaction.connected"}""")
+        assertEquals(GeminiLiveConnectionState.Ready, session.state.value)
+        second.simulateClosed()
+        transport.connections[2].simulateMessage("""{"event_type":"error","error":{"code":"not_found"}}""")
+        val replacement = transport.connections[3]
+        assertTrue(replacement.sentFrames.single().contains("recent"))
+        replacement.simulateMessage("""{"event_type":"interaction.created","interaction_id":"i2"}""")
+        assertEquals("i2", session.currentResumptionHandle)
+        assertEquals(1, replacement.sentFrames.size)
+        session.close()
+        assertTrue(replacement.sentFrames.last().contains("interaction.complete"))
+    }
+
+    @Test
+    fun `Interactions handshake errors fail immediately with the server message`() = runBlocking {
+        val transport = FakeTransport()
+        val session = GeminiLiveSession(
+            config = GeminiLiveConfig("gemini-live-duplex-1"),
+            endpointProvider = { testEndpoint() },
+            transport = transport,
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        val result = async(Dispatchers.Unconfined) { runCatching { session.connect() } }
+        transport.connections.single().simulateMessage(
+            """{"event_type":"error","error":{"code":"invalid_argument","message":"Unknown voice"}}"""
+        )
+        val error = withTimeout(1000) { result.await() }.exceptionOrNull() as GeminiLiveException
+        assertEquals(GeminiLiveErrorCode.PROTOCOL_ERROR, error.code)
+        assertTrue(error.message.contains("Unknown voice"))
+        session.close()
+    }
 
     @Test
     fun `rejected handle falls back to history before microphone and ignores old callbacks`() = runBlocking {

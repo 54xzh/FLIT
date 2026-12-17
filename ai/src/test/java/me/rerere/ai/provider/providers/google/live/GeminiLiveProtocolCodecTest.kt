@@ -28,6 +28,47 @@ class GeminiLiveProtocolCodecTest {
     private val parser = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun `Live Interactions uses model specific reasoning and flat tools`() {
+        for (model in LiveInteractionModel.entries) {
+            val config = GeminiLiveConfig(
+                modelId = model.id,
+                systemInstruction = "Be concise.",
+                voiceName = "Aoede",
+                thinkingLevel = ReasoningLevel.OFF,
+                builtInTools = setOf(BuiltInTools.Search),
+            )
+            val frame = LiveInteractionsCodec.create(config, model, emptyList())
+            val root = parser.parseToJsonElement(frame) as JsonObject
+            assertEquals(JsonPrimitive(model.id), root["model"])
+            assertEquals(JsonPrimitive(false), root["store"])
+            assertEquals(JsonPrimitive("Be concise."), root["system_instruction"])
+            assertFalse(root.containsKey("input"))
+            val generation = root["generation_config"] as JsonObject
+            val level = if (model == LiveInteractionModel.DUPLEX_1) "low" else "minimal"
+            assertEquals(JsonPrimitive(level), generation["thinking_level"])
+            assertEquals(parser.parseToJsonElement("""[{"voice":"Aoede"}]"""), generation["speech_config"])
+            assertEquals(parser.parseToJsonElement("""[{"type":"google_search"}]"""), root["tools"])
+        }
+    }
+
+    @Test
+    fun `Live Interactions distinguishes speech segments from idle and handles tool events`() {
+        fun decode(event: String) = LiveInteractionsCodec.decode(event).single()
+        assertEquals(GeminiLiveEvent.GenerationComplete, decode("""{"event_type":"output.audio.stop"}"""))
+        assertEquals(GeminiLiveEvent.TurnComplete, decode("""{"event_type":"interaction.status_update","status":"idle"}"""))
+        assertEquals(GeminiLiveEvent.Interrupted, decode("""{"event_type":"output.interrupted"}"""))
+        assertTrue(LiveInteractionsCodec.decode("""{"event_type":"output.audio.append","data":"%"}""").isEmpty())
+        val call = decode("""{"event_type":"function_call","call_id":"c","name":"foo","arguments":{"a":1}}""")
+            as GeminiLiveEvent.ToolCallRequested
+        assertEquals(JsonPrimitive(1), call.calls.single().args["a"])
+        val result = LiveInteractionsCodec.toolResult(GeminiLiveToolResponse("c", "foo", buildJsonObject { put("ok", true) }))
+        assertEquals(
+            parser.parseToJsonElement("""{"event_type":"function_result","call_id":"c","name":"foo","is_error":false,"result":{"ok":true}}"""),
+            parser.parseToJsonElement(result),
+        )
+    }
+
+    @Test
     fun `encodeSetup builds complete Gemini Developer API setup frame`() {
         val weatherTool = Tool(
             name = "get_weather",

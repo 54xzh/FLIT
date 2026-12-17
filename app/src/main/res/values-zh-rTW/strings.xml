@@ -572,6 +572,7 @@
   <string name="live_call_error_generic">即時語音通話連線失敗</string>
   <string name="live_call_audio_recovery_error">通話音訊恢復失敗，請重新撥打。</string>
   <string name="live_call_reconnect_error">重新連線失敗，請檢查網路後重新撥打。</string>
+  <string name="live_call_interactions_provider_required">使用 Gemini Live 1 或 Duplex 1 時，請選擇 Gemini Developer API 供應商。</string>
   <string name="live_call_other_conversation">正在其他對話中通話</string>
   <string name="permission_camera">相機</string>
   <string name="permission_camera_desc">需要相機權限才能拍照</string>

@@ -1,6 +1,7 @@
 package me.rerere.ai.provider.providers.google
 
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.providers.google.live.LiveInteractionModel
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.registry.defineModel
 import me.rerere.ai.registry.tokenRegex
@@ -42,6 +43,7 @@ internal fun googleThinkingLevel(modelId: String, level: ReasoningLevel): String
     }
     val supported = when {
         gemini4WithXhigh.match(modelId) -> levelsWithXhigh
+        LiveInteractionModel.resolve(modelId) == LiveInteractionModel.DUPLEX_1 -> standardLevels
         ModelRegistry.IS_GEMINI_LIVE_MODEL.getData(modelId) -> levelsWithMinimal
         ModelRegistry.GEMINI_4_SERIES.match(modelId) -> standardLevels
         ModelRegistry.GEMINI_3_PRO_IMAGE.match(modelId) -> listOf(ThinkingLevel.HIGH)

@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.service.live
 
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.providers.google.live.GeminiLiveEvent.Transcript
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -8,6 +9,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LiveTranscriptAggregatorTest {
+
+    @Test
+    fun `Live 1 interruption keeps the next user transcript open`() {
+        val aggregator = LiveTranscriptAggregator()
+        aggregator.onTranscript(Transcript("m", MessageRole.ASSISTANT, "First", false))
+        aggregator.onTranscript(Transcript("u", MessageRole.USER, "Wait", false))
+        assertEquals(
+            listOf(FinalizedLiveTurn(MessageRole.ASSISTANT, "First", interrupted = true)),
+            aggregator.interruptModelTranscripts(),
+        )
+        assertTrue(aggregator.onTranscript(Transcript("m", null, "", true)).isEmpty())
+        assertEquals("Wait", aggregator.snapshot().liveUserTranscript)
+        assertEquals(
+            listOf(FinalizedLiveTurn(MessageRole.USER, "Wait a moment")),
+            aggregator.onTranscript(Transcript("u", null, " a moment", true)),
+        )
+        assertTrue(aggregator.flushAll().isEmpty())
+    }
 
     @Test
     fun `accumulates streaming deltas and finalizes user before assistant on turnComplete without duplicates`() {

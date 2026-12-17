@@ -15,6 +15,19 @@ import org.junit.Test
 class LivePlaybackQueueTest {
 
     @Test
+    fun `Duplex skips excess silence but preserves speech and resets after playback flush`() {
+        val buffer = DuplexPlaybackBuffer()
+        val silence = ByteArray(4800) // 100 ms
+        assertTrue(buffer.shouldPlay(silence, 0, 0))
+        assertTrue(buffer.shouldPlay(silence, 0, 0))
+        assertFalse(buffer.shouldPlay(silence, 0, 0))
+        assertTrue(buffer.shouldPlay(silence.copyOf().apply { this[0] = 1 }, 0, 0))
+        assertTrue(buffer.shouldPlay(silence, 0, 200_000_000))
+        assertFalse(buffer.shouldPlay(silence, 0, 200_000_000))
+        assertTrue(buffer.shouldPlay(silence, 1, 200_000_000))
+    }
+
+    @Test
     fun `preserves fifo ordering and isolates caller buffer mutations`() = runBlocking {
         val queue = LivePlaybackQueue(capacity = 8)
         val c1 = byteArrayOf(1, 2, 3, 4)

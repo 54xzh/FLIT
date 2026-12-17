@@ -528,7 +528,7 @@ object ModelRegistry {
         }
     }
 
-    // 判断是否为 Gemini Live API 实时语音/多模态模型 (BidiGenerateContent)
+    // 判断是否为 Gemini Live API 实时语音/多模态模型
     // 覆盖 gemini-4-live* / gemini-4-live-translate / gemini-*-live* / gemini-*-native-audio*
     val IS_GEMINI_LIVE_MODEL = ModelData { modelId ->
         GEMINI_4_LIVE.match(modelId) ||

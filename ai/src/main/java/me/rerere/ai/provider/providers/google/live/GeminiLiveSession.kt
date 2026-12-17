@@ -22,7 +22,7 @@ import me.rerere.ai.ui.UIMessage
 
 /**
  * Bidirectional Gemini Live API session managing the WebSocket lifecycle,
- * setup handshake (`setupComplete`), streaming media/text/history frames,
+ * setup handshake, streaming media/text/history frames,
  * and automatic session resumption on `GoAway` or unexpected disconnects.
  */
 class GeminiLiveSession internal constructor(
@@ -37,6 +37,12 @@ class GeminiLiveSession internal constructor(
 ) {
     private val sessionScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val stateLock = Any()
+    private val interactionModel = LiveInteractionModel.resolve(config.modelId)
+    val usesLiveInteractions: Boolean get() = interactionModel != null
+    val isDuplex = interactionModel == LiveInteractionModel.DUPLEX_1
+    private var interactionEndpoint: GeminiLiveEndpoint? = null
+    @Volatile private var lastAudioNanos = System.nanoTime()
+    private var silenceJob: Job? = null
 
     private val _state = MutableStateFlow<GeminiLiveConnectionState>(GeminiLiveConnectionState.Idle)
     val state: StateFlow<GeminiLiveConnectionState> = _state.asStateFlow()
@@ -76,7 +82,7 @@ class GeminiLiveSession internal constructor(
         get() = synchronized(stateLock) { latestResumptionHandle }
 
     /**
-     * Connects to Gemini Live API and suspends until the server acknowledges `setupComplete`.
+     * Connects to Gemini Live API and suspends until the server acknowledges setup.
      * Throws [GeminiLiveException] (or the underlying failure) if handshake fails.
      */
     suspend fun connect() {
@@ -109,14 +115,18 @@ class GeminiLiveSession internal constructor(
 
     fun sendAudio(pcm16k: ByteArray): Boolean {
         if (pcm16k.isEmpty()) return false
+        if (isDuplex) lastAudioNanos = System.nanoTime()
         return sendWhenReady {
-            GeminiLiveProtocolCodec.encodeRealtimeAudio(pcm16k)
+            if (usesLiveInteractions) LiveInteractionsCodec.audio(pcm16k)
+            else GeminiLiveProtocolCodec.encodeRealtimeAudio(pcm16k)
         }
     }
 
     fun sendAudioStreamEnd(): Boolean {
+        if (isDuplex) return false
         return sendWhenReady {
-            GeminiLiveProtocolCodec.encodeRealtimeAudioStreamEnd()
+            if (usesLiveInteractions) LiveInteractionsCodec.stopAudio
+            else GeminiLiveProtocolCodec.encodeRealtimeAudioStreamEnd()
         }
     }
 
@@ -125,15 +135,18 @@ class GeminiLiveSession internal constructor(
         mimeType: String = GeminiLiveProtocolCodec.DEFAULT_VIDEO_MIME_TYPE,
     ): Boolean {
         if (jpegBytes.isEmpty()) return false
+        if (usesLiveInteractions && mimeType != GeminiLiveProtocolCodec.DEFAULT_VIDEO_MIME_TYPE) return false
         return sendWhenReady {
-            GeminiLiveProtocolCodec.encodeRealtimeVideo(jpegBytes, mimeType)
+            if (usesLiveInteractions) LiveInteractionsCodec.video(jpegBytes)
+            else GeminiLiveProtocolCodec.encodeRealtimeVideo(jpegBytes, mimeType)
         }
     }
 
     fun sendText(text: String): Boolean {
-        if (text.isBlank()) return false
+        if (isDuplex || text.isBlank()) return false
         return sendWhenReady {
-            GeminiLiveProtocolCodec.encodeRealtimeText(text)
+            if (usesLiveInteractions) LiveInteractionsCodec.text(text)
+            else GeminiLiveProtocolCodec.encodeRealtimeText(text)
         }
     }
 
@@ -141,22 +154,33 @@ class GeminiLiveSession internal constructor(
         messages: List<UIMessage>,
         turnComplete: Boolean = false,
     ): Boolean {
+        if (usesLiveInteractions) return false // History is part of interaction.create.
         val encoded = GeminiLiveProtocolCodec.encodeClientContent(messages, turnComplete) ?: return false
         return sendWhenReady { encoded }
     }
 
     fun sendToolResponses(responses: List<GeminiLiveToolResponse>): Boolean {
         if (responses.isEmpty()) return false
+        if (usesLiveInteractions) {
+            return responses.all { response -> sendWhenReady { LiveInteractionsCodec.toolResult(response) } }
+        }
         return sendWhenReady {
             GeminiLiveProtocolCodec.encodeToolResponse(responses)
         }
     }
 
     fun close(code: Int = NORMAL_CLOSURE_CODE, reason: String = "Client closed") {
+        finishSession(code, reason, serverGeneration = null)
+    }
+
+    private fun finishSession(code: Int, reason: String, serverGeneration: Long?) {
         val connectionToClose: LiveWebSocketConnection?
         val deferredToCancel: CompletableDeferred<Unit>?
         synchronized(stateLock) {
-            if (closedByClient) return
+            if (closedByClient || (serverGeneration != null && serverGeneration != activeGeneration)) return
+            if (serverGeneration == null && usesLiveInteractions && _state.value is GeminiLiveConnectionState.Ready) {
+                runCatching { activeConnection?.send(LiveInteractionsCodec.complete) }
+            }
             closedByClient = true
             activeGeneration += 1
             handshakeTimeoutJob?.cancel()
@@ -192,9 +216,10 @@ class GeminiLiveSession internal constructor(
         } ?: return false
 
         val payload = encodePayload()
-        val sent = runCatching { connection.send(payload) }.getOrDefault(false)
+        val sent: Boolean
         val failedGeneration = synchronized(stateLock) {
-            if (connection !== activeConnection) return sent
+            if (connection !== activeConnection) return false
+            sent = runCatching { connection.send(payload) }.getOrDefault(false)
             sendFailures = if (sent) 0 else sendFailures + 1
             if (sendFailures >= 3) activeGeneration else null
         }
@@ -207,7 +232,9 @@ class GeminiLiveSession internal constructor(
     private suspend fun openConnection(generation: Long, isReconnect: Boolean) {
         val endpoint = try {
             withContext(ioDispatcher) {
-                endpointProvider()
+                // An interaction ID belongs to the API project that created it. Keep its key on resume.
+                synchronized(stateLock) { interactionEndpoint.takeIf { latestResumptionHandle != null } }
+                    ?: endpointProvider()
             }
         } catch (e: CancellationException) {
             throw e
@@ -220,10 +247,10 @@ class GeminiLiveSession internal constructor(
             return
         }
 
-        val stillActive = synchronized(stateLock) {
-            !closedByClient && activeGeneration == generation
+        synchronized(stateLock) {
+            if (closedByClient || activeGeneration != generation) return
+            if (usesLiveInteractions) interactionEndpoint = endpoint
         }
-        if (!stillActive) return
 
         val listener = SessionSocketListener(
             generation = generation,
@@ -283,16 +310,16 @@ class GeminiLiveSession internal constructor(
                 }
                 activeConnection = connection
                 _state.value = GeminiLiveConnectionState.SetupPending
-                resumptionHandle = latestResumptionHandle
+                resumptionHandle = latestResumptionHandle.takeIf { config.enableSessionResumption }
                 restoring = resumptionHandle != null
                 startHandshakeTimeoutLocked(generation, connection)
             }
 
-            val setupPayload = GeminiLiveProtocolCodec.encodeSetup(
-                config = config,
-                modelResourceName = modelResourceName,
-                resumptionHandle = resumptionHandle,
-            )
+            val setupPayload = when {
+                interactionModel == null -> GeminiLiveProtocolCodec.encodeSetup(config, modelResourceName, resumptionHandle)
+                resumptionHandle != null -> LiveInteractionsCodec.connect(resumptionHandle)
+                else -> LiveInteractionsCodec.create(config, interactionModel, synchronized(stateLock) { recoveryHistory })
+            }
             val sent = runCatching { connection.send(setupPayload) }.getOrDefault(false)
             if (!sent) {
                 handleConnectionFailure(
@@ -312,12 +339,30 @@ class GeminiLiveSession internal constructor(
             }
             if (!isActive) return
 
-            val decodedEvents = GeminiLiveProtocolCodec.decodeServerMessage(text)
+            val decodedEvents = if (usesLiveInteractions) {
+                LiveInteractionsCodec.decode(text)
+            } else {
+                GeminiLiveProtocolCodec.decodeServerMessage(text)
+            }
             if (decodedEvents.isEmpty()) return
 
             var shouldReconnectForGoAway: String? = null
             decodedEvents.forEach { event ->
                 when (event) {
+                    is GeminiLiveEvent.Error -> {
+                        val retry = synchronized(stateLock) {
+                            if (closedByClient || generation != activeGeneration) return
+                            val rejected = restoring && _state.value is GeminiLiveConnectionState.SetupPending
+                            if (rejected) latestResumptionHandle = null
+                            rejected
+                        }
+                        handleConnectionFailure(generation, event.error, allowReconnect = retry)
+                        return
+                    }
+                    GeminiLiveEvent.Completed -> {
+                        finishSession(NORMAL_CLOSURE_CODE, "Interaction ended", generation)
+                        return
+                    }
                     is GeminiLiveEvent.SetupComplete -> {
                         // Queue context before allowing microphone frames on a replacement session.
                         val replacementHistory = synchronized(stateLock) {
@@ -326,7 +371,7 @@ class GeminiLiveSession internal constructor(
                             ) return
                             if (hasConnectedOnce && !restoring) recoveryHistory else null
                         }
-                        if (!replacementHistory.isNullOrEmpty()) {
+                        if (!usesLiveInteractions && !replacementHistory.isNullOrEmpty()) {
                             val frame = GeminiLiveProtocolCodec.encodeClientContent(replacementHistory, false)
                             if (frame == null || !runCatching { connection.send(frame) }.getOrDefault(false)) {
                                 scheduleReconnect(generation, "History send failed", false, false)
@@ -348,6 +393,7 @@ class GeminiLiveSession internal constructor(
                                     _events.tryEmit(GeminiLiveEvent.SessionReplaced)
                                 }
                                 _state.value = GeminiLiveConnectionState.Ready
+                                if (isDuplex && silenceJob == null) startDuplexSilenceLocked()
                                 pendingConnectDeferred.also { pendingConnectDeferred = null }
                             }
                         }
@@ -410,6 +456,8 @@ class GeminiLiveSession internal constructor(
                 }
                 shouldReconnect = canAttemptReconnectLocked()
                 if (!shouldReconnect) {
+                    silenceJob?.cancel()
+                    silenceJob = null
                     val deferred = pendingConnectDeferred
                     pendingConnectDeferred = null
                     if (deferred != null) {
@@ -463,6 +511,19 @@ class GeminiLiveSession internal constructor(
         }
     }
 
+    // Duplex advances on incoming PCM even when muted or while the audio device restarts.
+    private fun startDuplexSilenceLocked() {
+        val silence = LiveInteractionsCodec.audio(ByteArray(3_200)) // 100 ms at 16 kHz, mono PCM16
+        silenceJob = sessionScope.launch {
+            while (true) {
+                delay(100)
+                if (System.nanoTime() - lastAudioNanos >= 100_000_000L) {
+                    sendWhenReady { silence }
+                }
+            }
+        }
+    }
+
     private fun startHandshakeTimeoutLocked(
         generation: Long,
         connection: LiveWebSocketConnection,
@@ -482,7 +543,7 @@ class GeminiLiveSession internal constructor(
                     generation = generation,
                     throwable = GeminiLiveException(
                         code = GeminiLiveErrorCode.HANDSHAKE_TIMEOUT,
-                        message = "Timed out waiting for Gemini Live setupComplete after ${handshakeTimeoutMillis}ms",
+                        message = "Timed out waiting for Gemini Live setup after ${handshakeTimeoutMillis}ms",
                     ),
                     allowReconnect = true,
                 )
@@ -529,6 +590,8 @@ class GeminiLiveSession internal constructor(
                 activeGeneration++
                 activeConnection?.cancel()
                 activeConnection = null
+                silenceJob?.cancel()
+                silenceJob = null
                 terminalError = resolvedError
                 deferredToFail = pendingConnectDeferred
                 pendingConnectDeferred = null
@@ -553,6 +616,8 @@ class GeminiLiveSession internal constructor(
     }
 
     private fun finishRecoveryLocked(reason: String) {
+        silenceJob?.cancel()
+        silenceJob = null
         activeGeneration++
         recoveryDeadline?.cancel()
         recoveryDeadline = null
@@ -622,6 +687,7 @@ class GeminiLiveSession internal constructor(
         if (oldConnection != null) {
             runCatching {
                 if (closeOldGracefully) {
+                    if (usesLiveInteractions) oldConnection.send(LiveInteractionsCodec.disconnect)
                     oldConnection.close(NORMAL_CLOSURE_CODE, "Session resumption reconnect")
                 } else {
                     oldConnection.cancel()

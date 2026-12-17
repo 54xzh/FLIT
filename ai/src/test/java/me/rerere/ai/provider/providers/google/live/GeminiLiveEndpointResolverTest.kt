@@ -11,6 +11,21 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class GeminiLiveEndpointResolverTest {
+    @Test
+    fun `both Live 1 models use Interactions with header auth and preserve proxy prefix`() = runBlocking {
+        listOf("v1", "v1beta/", "v1beta/interactions/live", GeminiLiveEndpointResolver.GEMINI_BIDI_PATH.drop(1))
+            .forEach { path ->
+                val setting = ProviderSetting.Google(apiKey = "k1", baseUrl = "https://proxy.test/google/$path")
+                for (id in listOf("gemini-live-1", "gemini-live-duplex-1")) {
+                    val endpoint = GeminiLiveEndpointResolver.resolve(setting, "models/$id",
+                        listOf(CustomHeader("X-Proxy", "test"), CustomHeader("X-Goog-Api-Key", "stale")))
+                    assertEquals("wss://proxy.test/google/v1beta/interactions/live", endpoint.url)
+                    assertEquals(id, endpoint.modelResourceName)
+                    assertEquals(mapOf("X-Proxy" to "test", "x-goog-api-key" to "k1"), endpoint.headers)
+                }
+            }
+    }
+
     private val parser = Json { ignoreUnknownKeys = true }
 
     @Test

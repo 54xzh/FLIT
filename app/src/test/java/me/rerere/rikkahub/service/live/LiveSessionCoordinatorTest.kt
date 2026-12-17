@@ -355,6 +355,61 @@ class LiveSessionCoordinatorTest {
     )
 
     @Test
+    fun `Duplex seeds history once keeps muted audio silent and preserves overlapping turns`() = runBlocking {
+        val model = Model(modelId = "gemini-live-duplex-1", type = ModelType.LIVE)
+        val provider = ProviderSetting.Google(apiKey = "k1", models = listOf(model))
+        val assistant = Assistant(id = Uuid.random(), name = "Voice")
+        val conversation = Conversation(
+            id = Uuid.random(),
+            assistantId = assistant.id,
+            messageNodes = listOf(UIMessage.user("Earlier").toMessageNode()),
+        )
+        val fixture = createTestFixture(conversation, assistant, model, provider)
+        try {
+            val start = async { fixture.coordinator.startSession(conversation.id) }
+            awaitCondition { fixture.transport.connections.firstOrNull()?.sentFrames?.isNotEmpty() == true }
+            val conn = fixture.transport.connections.single()
+            val create = jsonParser.parseToJsonElement(conn.sentFrames.single()) as JsonObject
+            assertEquals(JsonPrimitive("silent"), create["input_mode"])
+            assertTrue(create["input"].toString().contains("Earlier"))
+            conn.simulateMessage("""{"event_type":"interaction.created","interaction_id":"test"}""")
+            assertTrue(start.await())
+            withTimeout(3000) { fixture.audioEngine.startedDeferred.await() }
+            fixture.coordinator.setMuted(true)
+            assertFalse(fixture.coordinator.sendText("unsupported"))
+            val count = conn.sentFrames.size
+            awaitCondition { conn.sentFrames.size > count }
+            val frame = jsonParser.parseToJsonElement(conn.sentFrames.last()) as JsonObject
+            assertEquals(JsonPrimitive("input.audio.append"), frame["event_type"])
+            assertEquals(JsonPrimitive(Base64.getEncoder().encodeToString(ByteArray(3200))), frame["data"])
+            assertFalse(conn.sentFrames.any { it.contains("clientContent") || it.contains("input.audio.stop") })
+
+            conn.simulateMessage("""{"event_type":"output.transcript.start","transcript_id":"a","source":"user"}""")
+            conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"a","text":"bad","transcription_type":"interim"}""")
+            conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"a","text":"Hello"}""")
+            conn.simulateMessage("""{"event_type":"output.audio.append","data":"AQI="}""")
+            conn.simulateMessage("""{"event_type":"output.transcript.start","transcript_id":"b","source":"model"}""")
+            conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"b","text":"Hi"}""")
+            awaitCondition {
+                val state = fixture.coordinator.state.value
+                state.liveUserTranscript == "Hello" && state.liveAssistantTranscript == "Hi"
+            }
+            conn.simulateMessage("""{"event_type":"output.transcript.stop","transcript_id":"b"}""")
+            conn.simulateMessage("""{"event_type":"output.transcript.delta","transcript_id":"a","text":" there"}""")
+            conn.simulateMessage("""{"event_type":"output.transcript.stop","transcript_id":"a"}""")
+            awaitCondition { fixture.store.current(conversation.id)?.currentMessages?.size == 3 }
+            fixture.coordinator.stopSession()
+            val messages = requireNotNull(fixture.store.current(conversation.id)).currentMessages
+            assertEquals(listOf("Earlier", "Hello there", "Hi"), messages.map { (it.parts.single() as UIMessagePart.Text).text })
+            assertEquals(MessageRole.ASSISTANT, messages.last().role)
+            assertTrue(conn.sentFrames.last().contains("interaction.complete"))
+        } finally {
+            fixture.coordinator.stopSession()
+            fixture.scope.cancel()
+        }
+    }
+
+    @Test
     fun `full live lifecycle connects injects history streams audio handles barge-in and persists transcripts`() = runBlocking {
         val liveModel = Model(
             id = Uuid.random(),

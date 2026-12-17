@@ -19,6 +19,8 @@ class GeminiLiveModelClassificationTest {
     @Test
     fun `ModelRegistry identifies Gemini Live models and configures modalities and abilities`() {
         val liveIds = listOf(
+            "gemini-live-1",
+            "gemini-live-duplex-1",
             "gemini-4-live",
             "gemini-4-live-preview",
             "gemini-4-live-translate",
@@ -105,6 +107,8 @@ class GeminiLiveModelClassificationTest {
         val responseBody = """
             {
               "models": [
+                {"name": "models/gemini-live-duplex-1", "supportedGenerationMethods": ["createInteraction"]},
+                {"name": "models/gemini-live-1", "supportedGenerationMethods": ["bidiGenerateContent"]},
                 {
                   "name": "models/gemini-4-live",
                   "displayName": "Gemini 4 Live",
@@ -142,9 +146,11 @@ class GeminiLiveModelClassificationTest {
         """.trimIndent()
 
         val models = provider.parseListModelsResponse(responseBody)
-        assertEquals(5, models.size)
+        assertEquals(7, models.size)
 
         val byId = models.associateBy { it.modelId }
+        assertEquals(ModelType.LIVE, byId["gemini-live-duplex-1"]?.type)
+        assertEquals(ModelType.LIVE, byId["gemini-live-1"]?.type)
         assertEquals(ModelType.LIVE, byId["gemini-4-live"]?.type)
         assertEquals("Gemini 4 Live", byId["gemini-4-live"]?.displayName)
 

@@ -755,6 +755,7 @@
     <string name="live_call_error_generic">Live voice call failed to connect</string>
     <string name="live_call_audio_recovery_error">Could not restore call audio. Please call again.</string>
     <string name="live_call_reconnect_error">Could not reconnect. Check your network and call again.</string>
+    <string name="live_call_interactions_provider_required">For Gemini Live 1 and Duplex 1, select a Gemini Developer API provider.</string>
     <string name="live_call_other_conversation">Active in another chat</string>
     <string name="notification_live_update_waiting">Waiting</string>
     <string name="notification_live_update_inference">Reasoning</string>

@@ -91,6 +91,7 @@ import kotlin.uuid.Uuid
 import me.rerere.ai.provider.providers.google.VERTEX_INTERACTIONS_LOCATIONS
 import me.rerere.ai.provider.providers.google.googleThinkingLevel
 import me.rerere.ai.provider.providers.google.InteractionsAPI
+import me.rerere.ai.provider.providers.google.live.LiveInteractionModel
 
 private const val TAG = "GoogleProvider"
 
@@ -194,14 +195,14 @@ class GoogleProvider(private val client: OkHttpClient) : Provider<ProviderSettin
             val hasGenerateContent = "generateContent" in supportedGenerationMethods
             val hasEmbedContent = "embedContent" in supportedGenerationMethods
             val hasBidiGenerateContent = "bidiGenerateContent" in supportedGenerationMethods
-            if (!hasGenerateContent && !hasEmbedContent && !hasBidiGenerateContent) {
-                return@mapNotNull null
-            }
 
             val rawName = (modelObject["name"] as? JsonPrimitive)?.contentOrNull
                 ?: return@mapNotNull null
             val modelId = rawName.substringAfter("/")
             if (modelId.isBlank()) return@mapNotNull null
+            if (!hasGenerateContent && !hasEmbedContent && !hasBidiGenerateContent &&
+                LiveInteractionModel.resolve(modelId) == null
+            ) return@mapNotNull null
 
             val displayName = (modelObject["displayName"] as? JsonPrimitive)?.contentOrNull
                 ?.takeIf { it.isNotBlank() }

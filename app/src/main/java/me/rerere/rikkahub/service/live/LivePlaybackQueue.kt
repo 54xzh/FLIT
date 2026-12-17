@@ -159,3 +159,24 @@ class LivePlaybackQueue(
         }
     }
 }
+
+/**
+ * Duplex can stream silence ahead of wall time. Trim only excess all-zero chunks
+ * so that a new reply need not wait behind seconds of silence. Never clip speech.
+ */
+internal class DuplexPlaybackBuffer {
+    private var generation = -1L
+    private var bufferedUntil = 0L
+
+    fun shouldPlay(pcm24k: ByteArray, currentGeneration: Long, nowNanos: Long): Boolean {
+        if (generation != currentGeneration) {
+            generation = currentGeneration
+            bufferedUntil = nowNanos
+        }
+        val duration = pcm24k.size * 1_000_000_000L / (24_000 * 2)
+        val end = maxOf(bufferedUntil, nowNanos) + duration
+        if (end - nowNanos > 250_000_000L && pcm24k.all { it == 0.toByte() }) return false
+        bufferedUntil = end
+        return true
+    }
+}
