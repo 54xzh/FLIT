@@ -74,6 +74,7 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -86,7 +87,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextDirection
@@ -100,6 +103,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.takeOrElse
 import androidx.compose.ui.util.fastForEach
 import androidx.core.net.toUri
 import androidx.compose.material.icons.Icons
@@ -458,6 +462,7 @@ private fun AnnotatedString.Builder.appendInlineChildrenWithFallback(
     colorScheme: ColorScheme,
     density: Density,
     style: TextStyle,
+    textCenterAboveBaselinePx: Float = 0f,
     onClickCitation: (String) -> Unit,
     onClickWorkspaceFile: (String) -> Unit = {},
     rpStyleRules: List<RpStyleRule>,
@@ -465,29 +470,37 @@ private fun AnnotatedString.Builder.appendInlineChildrenWithFallback(
 ) {
     val textBuffer = StringBuilder()
 
-    fun flushTextBuffer() {
+    fun flushTextBuffer(trimStart: Boolean, trimEnd: Boolean) {
         if (textBuffer.isEmpty()) return
         val text = textBuffer
             .toString()
-            .let { source -> if (trim) source.trim() else source }
+            .let { source ->
+                var result = source
+                if (trim && trimStart) result = result.trimStart()
+                if (trim && trimEnd) result = result.trimEnd()
+                result
+            }
             .replace(BREAK_LINE_REGEX, "\n")
         appendTextWithCustomPatterns(text, rpStyleRules, versionDiffStyle)
         textBuffer.clear()
     }
 
+    var isStartOfParagraph = true
     nodes.fastForEach { child ->
         if (child is LeafASTNode) {
             textBuffer.append(child.getTextInNode(content))
         } else {
-            flushTextBuffer()
+            flushTextBuffer(trimStart = isStartOfParagraph, trimEnd = false)
+            isStartOfParagraph = false
             appendMarkdownNodeContent(
                 node = child,
                 content = content,
-                trim = trim,
+                trim = false,
                 inlineContents = inlineContents,
                 colorScheme = colorScheme,
                 density = density,
                 style = style,
+                textCenterAboveBaselinePx = textCenterAboveBaselinePx,
                 onClickCitation = onClickCitation,
                 onClickWorkspaceFile = onClickWorkspaceFile,
                 rpStyleRules = rpStyleRules,
@@ -496,7 +509,7 @@ private fun AnnotatedString.Builder.appendInlineChildrenWithFallback(
         }
     }
 
-    flushTextBuffer()
+    flushTextBuffer(trimStart = isStartOfParagraph, trimEnd = true)
 }
 
 internal fun buildAnnotatedStringWithCustomPatternsForTest(
@@ -1513,16 +1526,18 @@ private fun MarkdownNode(
         GFMElementTypes.INLINE_MATH -> {
             val formula = node.getTextInNode(content)
             MathInline(
-                formula, modifier = modifier.padding(horizontal = 1.dp)
+                latex = formula,
+                modifier = modifier,
             )
         }
 
         GFMElementTypes.BLOCK_MATH -> {
             val formula = node.getTextInNode(content)
             MathBlock(
-                formula, modifier = modifier
+                latex = formula,
+                modifier = modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp)
+                    .padding(top = 8.dp, bottom = 12.dp),
             )
         }
 
@@ -2037,42 +2052,88 @@ private fun Paragraph(
     }
 
     val colorScheme = MaterialTheme.colorScheme
-    val inlineContents = remember {
-        mutableStateMapOf<String, InlineTextContent>()
-    }
     val hasInlineMath = remember(node) {
         node.findChildOfTypeRecursive(GFMElementTypes.INLINE_MATH) != null
     }
 
     val textStyle = LocalTextStyle.current
     val density = LocalDensity.current
+    val fontFamilyResolver = LocalFontFamilyResolver.current
     val rpStyleRules = LocalSettings.current.displaySetting.rpStyleRules
     val versionDiffStyle = LocalMarkdownVersionDiffStyle.current
     val onClickWorkspaceFile = LocalWorkspaceFileLinkClick.current
+    val bodyFontSizePx = with(density) {
+        textStyle.fontSize.takeOrElse { 16.sp }.toPx()
+    }
+    val textCenterAboveBaselinePx = if (hasInlineMath) {
+        remember(
+            fontFamilyResolver,
+            textStyle.fontFamily,
+            textStyle.fontWeight,
+            textStyle.fontStyle,
+            textStyle.fontSynthesis,
+            bodyFontSizePx,
+        ) {
+            val resolvedTypeface = runCatching {
+                fontFamilyResolver.resolve(
+                    fontFamily = textStyle.fontFamily,
+                    fontWeight = textStyle.fontWeight ?: FontWeight.Normal,
+                    fontStyle = textStyle.fontStyle ?: FontStyle.Normal,
+                    fontSynthesis = textStyle.fontSynthesis ?: FontSynthesis.All,
+                ).value as? android.graphics.Typeface
+            }.getOrNull()
+            val metrics = runCatching {
+                android.graphics.Paint().apply {
+                    textSize = bodyFontSizePx
+                    if (resolvedTypeface != null) {
+                        typeface = resolvedTypeface
+                    }
+                }.fontMetricsInt
+            }.getOrNull()
+            computeTextCenterOffsetAboveBaseline(
+                fontSizePx = bodyFontSizePx,
+                ascentPx = metrics?.ascent?.toFloat(),
+                descentPx = metrics?.descent?.toFloat(),
+            )
+        }
+    } else {
+        0f
+    }
     FlowRow(
         modifier = modifier.then(
             if (node.nextSibling() != null) Modifier.padding(bottom = 4.dp)
             else Modifier
         )
     ) {
-        // 以段落自身文本为 key：流式追加时只有正在变化的段落重建，其余段落直接复用缓存结果
+        // 以段落自身文本及布局样式为 key：流式追加时只有正在变化的段落重建，改字号时行内公式也会同步重算
         val paragraphText = node.getTextInNode(content)
-        val annotatedString = remember(paragraphText, rpStyleRules, versionDiffStyle) {
-            buildAnnotatedString {
+        val (annotatedString, inlineContents) = remember(
+            paragraphText,
+            rpStyleRules,
+            versionDiffStyle,
+            textStyle,
+            density,
+            textCenterAboveBaselinePx,
+            colorScheme,
+        ) {
+            val contents = mutableMapOf<String, InlineTextContent>()
+            val built = buildAnnotatedString {
                 appendInlineChildrenWithFallback(
                     nodes = node.children,
                     content = content,
                     trim = trim,
-                    inlineContents = inlineContents,
+                    inlineContents = contents,
                     colorScheme = colorScheme,
                     density = density,
                     style = textStyle,
+                    textCenterAboveBaselinePx = textCenterAboveBaselinePx,
                     onClickCitation = onClickCitation,
                     onClickWorkspaceFile = onClickWorkspaceFile,
                     rpStyleRules = rpStyleRules,
                     versionDiffStyle = versionDiffStyle,
                 )
             }
+            built to contents
         }
         val predominantlyRtl = remember(annotatedString.text) {
             hasPredominantlyRtlLetters(annotatedString.text)
@@ -2080,15 +2141,22 @@ private fun Paragraph(
         val displayText = remember(annotatedString, predominantlyRtl) {
             if (predominantlyRtl) annotatedString.isolateLtrRunsForRtlParagraph() else annotatedString
         }
+        val effectiveLineHeightStyle = if (hasInlineMath) {
+            (textStyle.lineHeightStyle ?: LineHeightStyle.Default).copy(
+                mode = LineHeightStyle.Mode.Minimum,
+            )
+        } else {
+            textStyle.lineHeightStyle
+        }
         Text(
             text = displayText,
             modifier = Modifier,
             inlineContent = inlineContents,
             softWrap = true,
             overflow = TextOverflow.Visible,
-            style = LocalTextStyle.current.copy(
+            style = textStyle.copy(
                 textDirection = if (predominantlyRtl) TextDirection.Rtl else textStyle.textDirection,
-                lineHeight = if (hasInlineMath) TextUnit.Unspecified else LocalTextStyle.current.lineHeight
+                lineHeightStyle = effectiveLineHeightStyle,
             )
         )
     }
@@ -2156,6 +2224,7 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
     colorScheme: ColorScheme,
     density: Density,
     style: TextStyle,
+    textCenterAboveBaselinePx: Float = 0f,
     onClickCitation: (String) -> Unit = {},
     onClickWorkspaceFile: (String) -> Unit = {},
     rpStyleRules: List<RpStyleRule> = emptyList(),
@@ -2189,6 +2258,7 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
             // Check for RP color rule for pattern "*" (single emphasis)
             val emphRule = rpStyleRules.find { it.pattern == "*" && it.enabled }
             val emphColor = emphRule?.let { runCatching { Color(android.graphics.Color.parseColor(it.colorHex)) }.getOrNull() }
+            val childStyle = if (emphColor != null) style.copy(color = emphColor) else style
             withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = emphColor ?: Color.Unspecified)) {
                 node.children.trim(MarkdownTokenTypes.EMPH, 1).fastForEach {
                     appendMarkdownNodeContent(
@@ -2197,7 +2267,8 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                         inlineContents = inlineContents,
                         colorScheme = colorScheme,
                         density = density,
-                        style = style,
+                        style = childStyle,
+                        textCenterAboveBaselinePx = textCenterAboveBaselinePx,
                         onClickCitation = onClickCitation,
                         onClickWorkspaceFile = onClickWorkspaceFile,
                         rpStyleRules = rpStyleRules,
@@ -2211,6 +2282,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
             // Check for RP color rule for pattern "**" (strong emphasis)
             val strongRule = rpStyleRules.find { it.pattern == "**" && it.enabled }
             val strongColor = strongRule?.let { runCatching { Color(android.graphics.Color.parseColor(it.colorHex)) }.getOrNull() }
+            val childStyle = style.copy(
+                fontWeight = FontWeight.SemiBold,
+                color = strongColor ?: style.color,
+            )
             withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = strongColor ?: Color.Unspecified)) {
                 node.children.trim(MarkdownTokenTypes.EMPH, 2).fastForEach {
                     appendMarkdownNodeContent(
@@ -2219,7 +2294,8 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                         inlineContents = inlineContents,
                         colorScheme = colorScheme,
                         density = density,
-                        style = style,
+                        style = childStyle,
+                        textCenterAboveBaselinePx = textCenterAboveBaselinePx,
                         onClickCitation = onClickCitation,
                         onClickWorkspaceFile = onClickWorkspaceFile,
                         rpStyleRules = rpStyleRules,
@@ -2233,6 +2309,7 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
             // Check for RP color rule for pattern "~~" (strikethrough)
             val strikeRule = rpStyleRules.find { it.pattern == "~~" && it.enabled }
             val strikeColor = strikeRule?.let { runCatching { Color(android.graphics.Color.parseColor(it.colorHex)) }.getOrNull() }
+            val childStyle = if (strikeColor != null) style.copy(color = strikeColor) else style
             withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = strikeColor ?: Color.Unspecified)) {
                 node.children.trim(GFMTokenTypes.TILDE, 2).fastForEach {
                     appendMarkdownNodeContent(
@@ -2241,7 +2318,8 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
                         inlineContents = inlineContents,
                         colorScheme = colorScheme,
                         density = density,
-                        style = style,
+                        style = childStyle,
+                        textCenterAboveBaselinePx = textCenterAboveBaselinePx,
                         onClickCitation = onClickCitation,
                         onClickWorkspaceFile = onClickWorkspaceFile,
                         rpStyleRules = rpStyleRules,
@@ -2343,37 +2421,67 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
         }
 
         node.type == GFMElementTypes.INLINE_MATH -> {
-            // formula as id
             val formula = node.getTextInNode(content)
-            appendInlineContent(formula, "[Latex]")
-            val (width, height) = with(density) {
-                assumeLatexSize(
-                    latex = formula, fontSize = style.fontSize.toPx()
-                ).let {
-                    it.width().toSp() to it.height().toSp()
-                }
-            }
-            inlineContents.putIfAbsent(/* key = */ formula,/* value = */ InlineTextContent(
-                placeholder = Placeholder(
-                    width = width, height = height, placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
-                ), children = {
-                    MathInline(
-                        latex = formula, modifier = Modifier
-                    )
-                })
+            val resolvedFontSize = style.fontSize.takeOrElse { 16.sp }
+            val bodyFontSizePx = with(density) { resolvedFontSize.toPx() }
+            val isBold = (style.fontWeight ?: FontWeight.Normal) >= FontWeight.SemiBold
+            val metrics = measureLatexMetrics(
+                latex = formula,
+                fontSizePx = bodyFontSizePx,
+                displayMode = LatexDisplayMode.INLINE,
+                bold = isBold,
             )
+            if (metrics == null) {
+                append(formula)
+            } else {
+                val resolvedCenterOffset = if (textCenterAboveBaselinePx > 0f) {
+                    textCenterAboveBaselinePx
+                } else {
+                    computeTextCenterOffsetAboveBaseline(bodyFontSizePx)
+                }
+                val layout = computeInlineLatexLayout(
+                    metrics = metrics,
+                    bodyFontSizePx = bodyFontSizePx,
+                    textCenterAboveBaselinePx = resolvedCenterOffset,
+                )
+                val inlineKey = "math:$formula:${bodyFontSizePx.roundToInt()}:$isBold:${style.color.value}"
+                val (width, height) = with(density) {
+                    layout.placeholderWidthPx.toSp() to layout.placeholderHeightPx.toSp()
+                }
+                appendInlineContent(inlineKey, formula)
+                inlineContents.putIfAbsent(
+                    inlineKey,
+                    InlineTextContent(
+                        placeholder = Placeholder(
+                            width = width,
+                            height = height,
+                            placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                        ),
+                        children = {
+                            MathInline(
+                                latex = formula,
+                                fontSize = resolvedFontSize,
+                                color = style.color,
+                                bold = isBold,
+                                inlineLayout = layout,
+                            )
+                        }
+                    )
+                )
+            }
         }
 
         // 其他类型继续递归处理
         else -> {
             node.children.fastForEach {
-            appendMarkdownNodeContent(
+                appendMarkdownNodeContent(
                     node = it,
                     content = content,
                     inlineContents = inlineContents,
                     colorScheme = colorScheme,
                     density = density,
                     style = style,
+                    textCenterAboveBaselinePx = textCenterAboveBaselinePx,
                     onClickCitation = onClickCitation,
                     onClickWorkspaceFile = onClickWorkspaceFile,
                     rpStyleRules = rpStyleRules,
