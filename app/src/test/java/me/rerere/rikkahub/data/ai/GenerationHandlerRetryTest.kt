@@ -1,10 +1,14 @@
 package me.rerere.rikkahub.data.ai
 
 import java.io.IOException
+import java.net.SocketException
 import kotlinx.coroutines.CancellationException
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.HttpStatusException
+import me.rerere.ai.util.RawResponseException
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -116,6 +120,103 @@ class GenerationHandlerRetryTest {
     fun shouldAutoContinueOnNetworkError_excludesGenericExceptions() {
         assertFalse(IllegalStateException("bad state").shouldAutoContinueOnNetworkError())
         assertFalse(RuntimeException("other").shouldAutoContinueOnNetworkError())
+    }
+
+    @Test
+    fun shouldAutoContinueOnNetworkError_matchesWrappedStreamResetCancelAndConnectionReset() {
+        val streamReset = RawResponseException(
+            message = "stream was reset: CANCEL",
+            rawResponse = "",
+            cause = HttpStatusException(
+                statusCode = 200,
+                message = "stream was reset: CANCEL",
+                cause = StreamResetException(ErrorCode.CANCEL),
+            ),
+        )
+        val connectionReset = RawResponseException(
+            message = "Connection reset",
+            rawResponse = "",
+            cause = SocketException("Connection reset"),
+        )
+
+        assertTrue(streamReset.shouldAutoContinueOnNetworkError())
+        assertTrue(connectionReset.shouldAutoContinueOnNetworkError())
+    }
+
+    @Test
+    fun shouldRetryStreamStep_retriesNetworkErrorsEvenWhenDefaultHttpRetriesIsZeroAndEmptyChunkArrived() {
+        val error = StreamResetException(ErrorCode.CANCEL)
+
+        assertTrue(
+            shouldRetryStreamStep(
+                throwable = error,
+                attempt = 1,
+                configuredMaxHttpRetries = 0,
+                stepProducedVisibleContent = false,
+                emittedAnyChunk = true,
+            )
+        )
+        assertTrue(
+            shouldRetryStreamStep(
+                throwable = error,
+                attempt = 2,
+                configuredMaxHttpRetries = 0,
+                stepProducedVisibleContent = false,
+                emittedAnyChunk = true,
+            )
+        )
+        assertFalse(
+            shouldRetryStreamStep(
+                throwable = error,
+                attempt = 3,
+                configuredMaxHttpRetries = 0,
+                stepProducedVisibleContent = false,
+                emittedAnyChunk = true,
+            )
+        )
+    }
+
+    @Test
+    fun shouldRetryStreamStep_stopsWhenStepAlreadyProducedVisibleContentOrUserCancelled() {
+        assertFalse(
+            shouldRetryStreamStep(
+                throwable = SocketException("Connection reset"),
+                attempt = 1,
+                configuredMaxHttpRetries = 3,
+                stepProducedVisibleContent = true,
+                emittedAnyChunk = true,
+            )
+        )
+        assertFalse(
+            shouldRetryStreamStep(
+                throwable = CancellationException("user stopped"),
+                attempt = 1,
+                configuredMaxHttpRetries = 3,
+                stepProducedVisibleContent = false,
+                emittedAnyChunk = false,
+            )
+        )
+        assertFalse(
+            shouldRetryStreamStep(
+                throwable = IOException("canceled"),
+                attempt = 1,
+                configuredMaxHttpRetries = 3,
+                stepProducedVisibleContent = false,
+                emittedAnyChunk = false,
+            )
+        )
+    }
+
+    @Test
+    fun computeStreamStepRetryDelayMs_appliesExponentialBackoffForNetworkErrors() {
+        val networkError = SocketException("Connection reset")
+        assertEquals(1_500L, computeStreamStepRetryDelayMs(networkError, attempt = 1, configuredRetryDelaySeconds = 1))
+        assertEquals(3_000L, computeStreamStepRetryDelayMs(networkError, attempt = 2, configuredRetryDelaySeconds = 1))
+        assertEquals(6_000L, computeStreamStepRetryDelayMs(networkError, attempt = 3, configuredRetryDelaySeconds = 1))
+        assertEquals(30_000L, computeStreamStepRetryDelayMs(networkError, attempt = 5, configuredRetryDelaySeconds = 10))
+
+        val http503 = HttpStatusException(503, "Service Unavailable")
+        assertEquals(2_000L, computeStreamStepRetryDelayMs(http503, attempt = 2, configuredRetryDelaySeconds = 2))
     }
 
     @Test

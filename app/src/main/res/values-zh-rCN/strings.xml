@@ -546,6 +546,10 @@
   <string name="chat_continue_group_chat_not_supported">群聊暂不支持继续生成。</string>
   <string name="chat_continue_only_last_assistant_message">仅支持对最新一条模型消息继续生成。</string>
   <string name="continue_generation">继续生成</string>
+  <string name="resume_from_checkpoint">从断点继续</string>
+  <string name="chat_retrying_connection">连接中断，正在重试（%1$d/%2$d）…</string>
+  <string name="chat_retrying_connection_with_tools">连接中断，正在重试（%1$d/%2$d），已保留前 %3$d 步工具结果…</string>
+  <string name="chat_retrying_auto_continue">连接中断，正在自动续写（%1$d/%2$d）…</string>
   <string name="chat_quote_follow_up">追问</string>
   <string name="chat_input_fullscreen">全屏输入</string>
   <string name="chat_input_placeholder">输入消息聊天</string>

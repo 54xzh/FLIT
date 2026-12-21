@@ -198,6 +198,9 @@ private val ABNORMAL_RECITATION_FINISH_REASONS = setOf(
 )
 private const val MAX_MALFORMED_TOOL_CALL_RETRIES_PER_STEP = 1
 private const val MAX_TOTAL_MALFORMED_TOOL_CALL_RETRIES = 2
+internal const val DEFAULT_STREAM_NETWORK_STEP_RETRIES = 2
+private const val DEFAULT_STREAM_NETWORK_RETRY_BASE_DELAY_MS = 1_500L
+private const val MAX_STREAM_NETWORK_RETRY_DELAY_MS = 30_000L
 private val RETRYABLE_HTTP_STATUS_CODES = setOf(408, 429, 500, 502, 503, 504)
 private const val STREAM_UI_UPDATE_UNTHROTTLED_CHARS = 1_000
 private const val STREAM_UI_UPDATE_FIRST_LIMIT_CHARS = 2_500
@@ -234,6 +237,13 @@ sealed interface GenerationChunk {
         val isStepFinished: Boolean = false,
     ) : GenerationChunk
 }
+
+data class GenerationRetryStatus(
+    val attempt: Int,
+    val maxAttempts: Int,
+    val preservedToolRounds: Int = 0,
+    val isContinuingText: Boolean = false,
+)
 
 internal enum class AbnormalFinishReasonKind {
     MALFORMED_TOOL_CALL,
@@ -513,6 +523,51 @@ internal fun computeHttpRetryDelayMs(retryDelaySeconds: Int): Long {
     return retryDelaySeconds.coerceIn(1, 30) * 1_000L
 }
 
+/**
+ * 流式单步失败后是否应该自动回滚到本步起点并重试。
+ * - 网络断流（如 Connection reset / stream was reset: CANCEL）时，只要本步尚未产出可见正文
+ *   （例如还没吐字、仅吐了空头帧/思考内容或残缺未执行的 ToolCall），都可以安全回滚本步重试，
+ *   且完整保留前面已执行的多轮工具调用结果；默认至少自动重试 2 次。
+ * - HTTP 临时状态码错误（408/429/5xx）仅在尚未收到任何流块时遵循用户配置的重试次数。
+ */
+internal fun shouldRetryStreamStep(
+    throwable: Throwable,
+    attempt: Int,
+    configuredMaxHttpRetries: Int,
+    stepProducedVisibleContent: Boolean,
+    emittedAnyChunk: Boolean,
+    defaultNetworkStepRetries: Int = DEFAULT_STREAM_NETWORK_STEP_RETRIES,
+): Boolean {
+    if (throwable.hasCancellationException()) return false
+    if (stepProducedVisibleContent) return false
+
+    if (throwable.shouldAutoContinueOnNetworkError()) {
+        val effectiveMaxRetries = maxOf(configuredMaxHttpRetries, defaultNetworkStepRetries)
+        return effectiveMaxRetries > 0 && attempt <= effectiveMaxRetries
+    }
+
+    return shouldRetryHttpRequest(
+        throwable = throwable,
+        attempt = attempt,
+        maxRetries = configuredMaxHttpRetries,
+        emittedAnyChunk = emittedAnyChunk,
+    )
+}
+
+internal fun computeStreamStepRetryDelayMs(
+    throwable: Throwable,
+    attempt: Int,
+    configuredRetryDelaySeconds: Int,
+): Long {
+    val configuredMs = computeHttpRetryDelayMs(configuredRetryDelaySeconds)
+    if (!throwable.shouldAutoContinueOnNetworkError()) {
+        return configuredMs
+    }
+    val baseMs = maxOf(configuredMs, DEFAULT_STREAM_NETWORK_RETRY_BASE_DELAY_MS)
+    val multiplier = 1L shl (attempt - 1).coerceIn(0, 4)
+    return (baseMs * multiplier).coerceAtMost(MAX_STREAM_NETWORK_RETRY_DELAY_MS)
+}
+
 internal fun computeStreamUiUpdateIntervalMs(visibleChars: Int): Long {
     return when {
         visibleChars <= STREAM_UI_UPDATE_UNTHROTTLED_CHARS -> 0L
@@ -777,6 +832,7 @@ class GenerationHandler(
         askUserHandler: AskUserHandler? = null,
         workspaceFileReferenceContext: WorkspaceFileReferenceContext? = null,
         currentProject: Project? = null,
+        onRetryStatusChanged: (suspend (GenerationRetryStatus?) -> Unit)? = null,
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
@@ -836,6 +892,8 @@ class GenerationHandler(
                 settings = settings,
                 messages = messages,
                 conversationId = conversationId,
+                stepIndex = stepIndex,
+                onRetryStatusChanged = onRetryStatusChanged,
                 onUpdateMessages = { updatedMessages, finishReasons ->
                     if (finishReasons.isNotEmpty()) {
                         latestFinishReasons = finishReasons
@@ -2163,6 +2221,8 @@ class GenerationHandler(
         settings: Settings,
         messages: List<UIMessage>,
         conversationId: Uuid?,
+        stepIndex: Int = 0,
+        onRetryStatusChanged: (suspend (GenerationRetryStatus?) -> Unit)? = null,
         onUpdateMessages: suspend (List<UIMessage>, Set<String>) -> Unit,
         transformers: List<MessageTransformer>,
         model: Model,
@@ -2257,13 +2317,19 @@ class GenerationHandler(
             var failure: Throwable? = null
             val rawResponseText = StringBuilder()
             val maxHttpRetries = settings.getHttpRetryMaxRetries()
-            val httpRetryDelayMs = computeHttpRetryDelayMs(settings.getHttpRetryDelaySeconds())
+            val configuredRetryDelaySeconds = settings.getHttpRetryDelaySeconds()
             var streamAttempt = 0
-            val uiUpdateGate = StreamUiUpdateGate()
+            val stepInitialMessages = messages
+            var uiUpdateGate = StreamUiUpdateGate()
             try {
                 while (true) {
                     streamAttempt += 1
                     var emittedAnyChunk = false
+                    var emittedAnyUiUpdate = false
+                    var clearedRetryStatusForAttempt = false
+                    messages = stepInitialMessages
+                    uiUpdateGate = StreamUiUpdateGate()
+                    rawResponseText.clear()
                     try {
                         providerImpl.streamText(
                             providerSetting = provider,
@@ -2271,6 +2337,10 @@ class GenerationHandler(
                             params = params
                         ).collect { chunk ->
                             emittedAnyChunk = true
+                            if (!clearedRetryStatusForAttempt && streamAttempt > 1) {
+                                clearedRetryStatusForAttempt = true
+                                onRetryStatusChanged?.invoke(null)
+                            }
                             if (firstChunkAt == null) firstChunkAt = System.currentTimeMillis()
                             chunk.rawResponse
                                 ?.takeIf { it.isNotBlank() }
@@ -2296,21 +2366,57 @@ class GenerationHandler(
                                     .toSet()
                             }
                             if (uiUpdateGate.shouldEmit(messages, finishReasons)) {
+                                emittedAnyUiUpdate = true
                                 onUpdateMessages(messages, finishReasons)
                             }
                         }
                         break
                     } catch (t: Throwable) {
-                        if (!shouldRetryHttpRequest(t, attempt = streamAttempt, maxRetries = maxHttpRetries, emittedAnyChunk = emittedAnyChunk)) {
+                        val stepProducedVisibleContent = hasStepProducedVisibleContent(
+                            stepStartMessages = stepInitialMessages,
+                            currentMessages = messages,
+                        )
+                        if (
+                            !shouldRetryStreamStep(
+                                throwable = t,
+                                attempt = streamAttempt,
+                                configuredMaxHttpRetries = maxHttpRetries,
+                                stepProducedVisibleContent = stepProducedVisibleContent,
+                                emittedAnyChunk = emittedAnyChunk,
+                            )
+                        ) {
                             throw t
                         }
 
+                        val effectiveMaxRetries = if (t.shouldAutoContinueOnNetworkError()) {
+                            maxOf(maxHttpRetries, DEFAULT_STREAM_NETWORK_STEP_RETRIES)
+                        } else {
+                            maxHttpRetries
+                        }
+                        val retryDelayMs = computeStreamStepRetryDelayMs(
+                            throwable = t,
+                            attempt = streamAttempt,
+                            configuredRetryDelaySeconds = configuredRetryDelaySeconds,
+                        )
                         Log.w(
                             TAG,
-                            "generateInternal(stream): got retryable HTTP/network error, retry ${streamAttempt}/$maxHttpRetries in ${httpRetryDelayMs}ms",
+                            "generateInternal(stream): step #$stepIndex got retryable error (visible=$stepProducedVisibleContent, emittedChunk=$emittedAnyChunk), rollback & retry $streamAttempt/$effectiveMaxRetries in ${retryDelayMs}ms",
                             t,
                         )
-                        delay(httpRetryDelayMs)
+                        // 回滚到本步起点，保留前序所有工具调用结果
+                        messages = stepInitialMessages
+                        if (emittedAnyUiUpdate) {
+                            onUpdateMessages(stepInitialMessages, emptySet())
+                        }
+                        onRetryStatusChanged?.invoke(
+                            GenerationRetryStatus(
+                                attempt = streamAttempt,
+                                maxAttempts = effectiveMaxRetries,
+                                preservedToolRounds = stepIndex,
+                                isContinuingText = false,
+                            )
+                        )
+                        delay(retryDelayMs)
                     }
                 }
 
@@ -2329,6 +2435,7 @@ class GenerationHandler(
                 failure = t
                 throw t
             } finally {
+                onRetryStatusChanged?.invoke(null)
                 requestLogManager.logTextGeneration(
                     source = source,
                     providerSetting = provider,

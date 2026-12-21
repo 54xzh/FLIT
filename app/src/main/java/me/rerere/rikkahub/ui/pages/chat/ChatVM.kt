@@ -42,6 +42,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.GenerationRetryStatus
 import me.rerere.rikkahub.data.datastore.ChatReadPositionStore
 import me.rerere.rikkahub.data.datastore.ConversationReadPosition
 import me.rerere.rikkahub.data.datastore.Settings
@@ -584,6 +585,11 @@ class ChatVM(
 
     // 生成完成 (从ChatService获取)
     val generationDoneFlow: SharedFlow<Uuid> = chatService.generationDoneFlow
+
+    // 网络波动自动重试/续写状态（仅当前会话）
+    val generationRetryStatus: StateFlow<GenerationRetryStatus?> = chatService
+        .getGenerationRetryStatusFlow(_conversationId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     // MCP管理器 (从ChatService获取)
     val mcpManager = chatService.mcpManager

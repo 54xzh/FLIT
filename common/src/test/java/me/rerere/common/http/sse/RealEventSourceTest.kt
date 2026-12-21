@@ -1,5 +1,7 @@
 package me.rerere.common.http.sse
 
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -8,6 +10,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
+import okio.Timeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -244,5 +247,37 @@ class RealEventSourceTest {
         } catch (expected: IllegalStateException) {
             assertTrue(expected.message.orEmpty().contains("Unreadable ResponseBody"))
         }
+    }
+
+    @Test
+    fun `cancel before connect cancels newly created call without enqueueing`() {
+        val request = Request.Builder().url("https://example.com/sse").build()
+        val listener = RecordingListener()
+        val source = RealEventSource(request, listener)
+        var enqueued = false
+        var callCanceled = false
+
+        val fakeCall = object : Call {
+            override fun request(): Request = request
+            override fun execute(): Response = throw UnsupportedOperationException()
+            override fun enqueue(responseCallback: Callback) {
+                enqueued = true
+            }
+
+            override fun cancel() {
+                callCanceled = true
+            }
+
+            override fun isExecuted(): Boolean = false
+            override fun isCanceled(): Boolean = callCanceled
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun clone(): Call = this
+        }
+
+        source.cancel()
+        source.connect(Call.Factory { fakeCall })
+
+        assertTrue(callCanceled)
+        assertFalse(enqueued)
     }
 }

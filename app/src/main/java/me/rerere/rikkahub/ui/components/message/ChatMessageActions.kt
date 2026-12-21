@@ -27,6 +27,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -72,6 +73,7 @@ import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalTTSState
 import me.rerere.rikkahub.ui.hooks.HapticPattern
 import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
+import me.rerere.rikkahub.ui.theme.AppShapes
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.utils.writeClipboardText
 
@@ -85,6 +87,7 @@ fun ColumnScope.ChatMessageActionButtons(
     onRegenerate: () -> Unit,
     onContinue: () -> Unit,
     canContinue: Boolean,
+    isInterrupted: Boolean = false,
     onFork: () -> Unit,
     onOpenActionSheet: () -> Unit,
     onEdit: (() -> Unit)? = null,
@@ -183,6 +186,54 @@ fun ColumnScope.ChatMessageActionButtons(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
+        val showProminentResumePill = message.role == MessageRole.ASSISTANT &&
+            canContinue &&
+            isInterrupted
+        if (showProminentResumePill) {
+            val resumeInteractionSource = remember { MutableInteractionSource() }
+            val isResumePressed by resumeInteractionSource.collectIsPressedAsState()
+            val resumeScale by animateFloatAsState(
+                targetValue = if (isResumePressed) 0.85f else 1f,
+                animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+                label = "message_resume_pill_scale"
+            )
+            Surface(
+                shape = AppShapes.ButtonPill,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier
+                    .graphicsLayer {
+                        scaleX = resumeScale
+                        scaleY = resumeScale
+                    }
+                    .clip(AppShapes.ButtonPill)
+                    .combinedClickable(
+                        interactionSource = resumeInteractionSource,
+                        indication = LocalIndication.current,
+                        onClick = {
+                            haptics.perform(HapticPattern.Pop)
+                            onContinue()
+                        },
+                    )
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardDoubleArrowRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = stringResource(R.string.resume_from_checkpoint),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
+
         // Context stack indicator at the start
         if (showContextStacks) {
             ContextStackIndicator(
@@ -262,6 +313,7 @@ fun ColumnScope.ChatMessageActionButtons(
         if (
             message.role == MessageRole.ASSISTANT &&
                 canContinue &&
+                !showProminentResumePill &&
                 toolbarConfig.isOnToolbar(MessageToolbarButton.CONTINUE)
         ) {
             val continueInteractionSource = remember { MutableInteractionSource() }

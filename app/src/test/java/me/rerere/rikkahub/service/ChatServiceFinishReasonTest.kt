@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.rikkahub.data.datastore.DisplaySetting
+import me.rerere.rikkahub.data.datastore.KeepAliveMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -74,5 +76,39 @@ class ChatServiceFinishReasonTest {
         assertFalse(shouldAutoResumeForPauseTurn(setOf("MAX_TOKENS")))
         assertFalse(shouldAutoResumeForPauseTurn(setOf("MALFORMED_FUNCTION_CALL")))
         assertFalse(shouldAutoResumeForPauseTurn(setOf("SAFETY")))
+    }
+
+    @Test
+    fun `shouldUseKeepAliveDuringGeneration enables foreground service for both live update and compatibility modes`() {
+        assertFalse(
+            shouldUseKeepAliveDuringGeneration(
+                DisplaySetting(
+                    enableNotificationOnMessageGeneration = false,
+                    enableLiveUpdate = false,
+                    enableKeepAliveNotification = false,
+                    keepAliveMode = KeepAliveMode.ALWAYS,
+                )
+            )
+        )
+        assertTrue(
+            shouldUseKeepAliveDuringGeneration(
+                DisplaySetting(
+                    enableNotificationOnMessageGeneration = true,
+                    enableLiveUpdate = true,
+                    enableKeepAliveNotification = false,
+                    keepAliveMode = KeepAliveMode.ALWAYS,
+                )
+            )
+        )
+        assertTrue(
+            shouldUseKeepAliveDuringGeneration(
+                DisplaySetting(
+                    enableNotificationOnMessageGeneration = true,
+                    enableLiveUpdate = false,
+                    enableKeepAliveNotification = true,
+                    keepAliveMode = KeepAliveMode.GENERATION,
+                )
+            )
+        )
     }
 }

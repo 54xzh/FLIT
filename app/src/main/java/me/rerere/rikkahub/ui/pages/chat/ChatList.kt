@@ -118,6 +118,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.ai.GenerationRetryStatus
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -129,6 +130,7 @@ import me.rerere.rikkahub.data.model.Project
 import me.rerere.rikkahub.data.model.WorkspaceFileReferenceContext
 import me.rerere.rikkahub.data.model.buildSeatDisplayNames
 import me.rerere.rikkahub.data.model.resolveEffectiveWorkspaceLocation
+import me.rerere.rikkahub.service.isTrailingTurnInterrupted
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.ChatMessageAssistantAvatar
 import me.rerere.rikkahub.ui.components.message.ChatProcessTimeline
@@ -148,6 +150,7 @@ import me.rerere.rikkahub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkahub.ui.components.ui.ListSelectableItemContentPadding
 import me.rerere.rikkahub.ui.components.ui.Tooltip
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
+import me.rerere.rikkahub.ui.theme.AppShapes
 import me.rerere.rikkahub.utils.plus
 import kotlin.uuid.Uuid
 import androidx.compose.ui.platform.LocalContext
@@ -391,6 +394,7 @@ internal fun ChatList(
     conversationInitialized: Boolean,
     state: LazyListState,
     loading: Boolean,
+    generationRetryStatus: GenerationRetryStatus? = null,
     liveTranscripts: Flow<List<MessageNode>>?,
     previewMode: Boolean,
     settings: Settings,
@@ -469,6 +473,7 @@ internal fun ChatList(
                         conversation = conversation,
                         state = state,
                         loading = loading,
+                        generationRetryStatus = generationRetryStatus,
                         liveTranscripts = liveTranscripts,
                         settings = settings,
                         activeProject = activeProject,
@@ -586,6 +591,7 @@ private fun SharedTransitionScope.ChatListNormal(
     state: LazyListState,
     liveTranscripts: Flow<List<MessageNode>>?,
     loading: Boolean,
+    generationRetryStatus: GenerationRetryStatus? = null,
     settings: Settings,
     activeProject: Project? = null,
     recentlyRestoredNodeIds: Set<Uuid> = emptySet(),
@@ -686,6 +692,9 @@ private fun SharedTransitionScope.ChatListNormal(
             nodes = conversation.messageNodes,
             keepTrailingProcessOwnerVisible = !loading,
         )
+    }
+    val isTrailingInterrupted = remember(conversation.messageNodes) {
+        isTrailingTurnInterrupted(conversation.messageNodes)
     }
     val currentGenerationNodeIndexes = remember(conversation.messageNodes) {
         findCurrentGenerationNodeIndexes(conversation.messageNodes)
@@ -1314,13 +1323,17 @@ private fun SharedTransitionScope.ChatListNormal(
                         ?.let { displayNodes[it].currentMessage }
                     val previousMessage = previousVisibleMessage
                     val isLast = index == displayNodes.lastIndex
+                    val isLastVisible = !isLiveDraft && nextVisibleMessage == null
                     // 工具调用和工具结果会占用多个节点；本轮生成中的助手节点不能
                     // 因为后面追加了 TOOL 节点，就被误判为已经完成并显示工具栏。
                     val messageLoading = isLiveDraft || (loading && index in currentGenerationNodeIndexes)
                     val streamingContentUpdateIntervalMs = if (isLast) streamingTailContentUpdateIntervalMs else 0L
-                    val canContinue = !isLiveDraft && isLast &&
+                    // 断流收尾会在末尾追加隐藏的打断标记节点或附属 TOOL 节点；
+                    // 用 isLastVisible 判断“最后一条可见助手消息”，确保多轮工具调用断流后仍可继续。
+                    val canContinue = isLastVisible &&
                         message.role == MessageRole.ASSISTANT &&
                         groupChatTemplateForConversation == null
+                    val isInterruptedResumeTarget = canContinue && isTrailingInterrupted
                     val hiddenToolCallIds = rememberStableValue(
                         if (
                             index in processDisplayPlan.visibleTrailingProcessOwnerIndexes ||
@@ -1485,6 +1498,7 @@ private fun SharedTransitionScope.ChatListNormal(
                                     onContinueUpdated(message)
                                 },
                                 canContinue = canContinue,
+                                isInterrupted = isInterruptedResumeTarget,
                                 onEdit = {
                                     onEditUpdated(message)
                                 },
@@ -1573,12 +1587,47 @@ private fun SharedTransitionScope.ChatListNormal(
 
             if (loading) {
                 item(LoadingIndicatorKey) {
-                    Box(
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.onSizeChanged { size ->
                             loadingIndicatorHeightPx = size.height
                         }
                     ) {
                         LoadingIndicator()
+                        generationRetryStatus?.let { retryStatus ->
+                            val retryText = when {
+                                retryStatus.isContinuingText -> stringResource(
+                                    R.string.chat_retrying_auto_continue,
+                                    retryStatus.attempt,
+                                    retryStatus.maxAttempts,
+                                )
+
+                                retryStatus.preservedToolRounds > 0 -> stringResource(
+                                    R.string.chat_retrying_connection_with_tools,
+                                    retryStatus.attempt,
+                                    retryStatus.maxAttempts,
+                                    retryStatus.preservedToolRounds,
+                                )
+
+                                else -> stringResource(
+                                    R.string.chat_retrying_connection,
+                                    retryStatus.attempt,
+                                    retryStatus.maxAttempts,
+                                )
+                            }
+                            Surface(
+                                shape = AppShapes.ButtonPill,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            ) {
+                                Text(
+                                    text = retryText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

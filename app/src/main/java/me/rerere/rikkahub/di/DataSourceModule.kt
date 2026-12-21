@@ -37,6 +37,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.sync.ObjectStorageSync
 import me.rerere.rikkahub.data.sync.WebdavSync
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -47,7 +48,9 @@ import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-internal const val DEFAULT_OKHTTP_PING_INTERVAL_SECONDS = 20L
+internal const val DEFAULT_OKHTTP_PING_INTERVAL_SECONDS = 30L
+internal const val DEFAULT_OKHTTP_CONNECTION_POOL_MAX_IDLE = 8
+internal const val DEFAULT_OKHTTP_CONNECTION_POOL_KEEP_ALIVE_SECONDS = 45L
 internal const val DEFAULT_OKHTTP_MAX_REQUESTS = 64
 internal const val DEFAULT_OKHTTP_MAX_REQUESTS_PER_HOST = 16
 
@@ -55,8 +58,17 @@ internal fun OkHttpClient.Builder.applyAppNetworkDefaults(): OkHttpClient.Builde
     return connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(120, TimeUnit.SECONDS)
+        // 缩短空闲连接保活时间（默认 5 分钟），避开 Cloudflare/Nginx/代理 60 秒左右的静默回收窗口，
+        // 降低多轮工具调用等待间隙后复用半开死连接触发 Connection reset 的概率。
+        .connectionPool(
+            ConnectionPool(
+                DEFAULT_OKHTTP_CONNECTION_POOL_MAX_IDLE,
+                DEFAULT_OKHTTP_CONNECTION_POOL_KEEP_ALIVE_SECONDS,
+                TimeUnit.SECONDS,
+            )
+        )
         // HTTP/2 心跳保活：底层 TCP 半断开/假死时可快速感知并踢出连接池，避免后续重试复用死连接；
-        // 健康连接上的慢思考模型会正常回复 PING ACK，不受此间隔影响。
+        // 30 秒间隔兼顾检活与部分代理/后台节流时的容忍度。
         .pingInterval(DEFAULT_OKHTTP_PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
         // 提高单域名并发上限（默认 5），避免取消后尚未彻底退出的旧流或并发请求堵住同一域名的新请求。
         .dispatcher(

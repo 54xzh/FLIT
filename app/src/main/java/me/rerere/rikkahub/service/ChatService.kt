@@ -17,6 +17,8 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
@@ -90,8 +92,11 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.RouteActivity
+import me.rerere.rikkahub.data.ai.DEFAULT_STREAM_NETWORK_STEP_RETRIES
 import me.rerere.rikkahub.data.ai.GenerationChunk
 import me.rerere.rikkahub.data.ai.GenerationHandler
+import me.rerere.rikkahub.data.ai.GenerationRetryStatus
+import me.rerere.rikkahub.data.ai.computeStreamStepRetryDelayMs
 import me.rerere.rikkahub.data.ai.requiresLocalToolResult
 import me.rerere.rikkahub.data.ai.shouldAutoContinueOnNetworkError
 import me.rerere.rikkahub.data.ai.AIRequestLogManager
@@ -126,6 +131,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.clearConversationWorkspace
 import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.getHttpRetryDelaySeconds
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -220,6 +226,18 @@ internal fun shouldAutoResumeForPauseTurn(finishReasons: Set<String>): Boolean {
     return finishReasons.any { reason ->
         reason.trim().lowercase(Locale.US) == "pause_turn"
     }
+}
+
+/**
+ * 判断生成期间是否应启动前台保活服务（KeepAliveService）。
+ * 开启实时更新通知（Live Update）时同样需要前台服务保活，因为 Live Update 只是普通通知，
+ * 无法阻止系统在后台/锁屏期间冻结网络或掐断长连接。
+ */
+internal fun shouldUseKeepAliveDuringGeneration(
+    display: me.rerere.rikkahub.data.datastore.DisplaySetting,
+): Boolean {
+    if (display.enableNotificationOnMessageGeneration && display.enableLiveUpdate) return true
+    return display.enableKeepAliveNotification && display.keepAliveMode == KeepAliveMode.GENERATION
 }
 
 private val inputTransformers by lazy {
@@ -497,6 +515,8 @@ class ChatService(
     // 用户手动取消或发生网络错误后置位，待下次发起生成前清理连接池中的闲置连接，
     // 防止已假死的 HTTP/2 连接在取消单个流后仍被重试复用。
     private val pendingConnectionPoolEviction = AtomicBoolean(false)
+    private val hasObservedInitialNetwork = AtomicBoolean(false)
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val olderHistoryLoadMutexes = ConcurrentHashMap<Uuid, Mutex>()
 
@@ -576,6 +596,10 @@ class ChatService(
     private val _generationJobs = MutableStateFlow<Map<Uuid, Job?>>(emptyMap())
     private val generationJobs: StateFlow<Map<Uuid, Job?>> = _generationJobs
         .asStateFlow()
+    // 存储每个对话当前的网络自动重试状态，供聊天页展示轻量恢复提示
+    private val _generationRetryStatuses = MutableStateFlow<Map<Uuid, GenerationRetryStatus>>(emptyMap())
+    val generationRetryStatuses: StateFlow<Map<Uuid, GenerationRetryStatus>> = _generationRetryStatuses
+        .asStateFlow()
     private val generationCancelReasons = ConcurrentHashMap<Uuid, GenerationCancelReason>()
     private val generationDraftSaveJobs = ConcurrentHashMap<Uuid, Job>()
 
@@ -639,6 +663,29 @@ class ChatService(
     init {
         // 添加生命周期观察者
         ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycleObserver)
+        registerDefaultNetworkCallback()
+    }
+
+    private fun registerDefaultNetworkCallback() {
+        runCatching {
+            val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (hasObservedInitialNetwork.getAndSet(true)) {
+                        // Wi-Fi / 蜂窝 / VPN 切换后主动淘汰旧连接池，避免下次请求撞上死连接报 Connection reset
+                        markConnectionPoolEvictionPending(evictNow = true)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    markConnectionPoolEvictionPending(evictNow = true)
+                }
+            }
+            manager.registerDefaultNetworkCallback(callback)
+            defaultNetworkCallback = callback
+        }.onFailure { error ->
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${error.message}")
+        }
     }
 
     private fun buildMemoryCacheKey(conversationId: Uuid, assistantId: String): String {
@@ -719,6 +766,12 @@ class ChatService(
 
     fun cleanup() = runCatching {
         ProcessLifecycleOwner.get().lifecycle.removeObserver(lifecycleObserver)
+        defaultNetworkCallback?.let { callback ->
+            runCatching {
+                context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            }
+            defaultNetworkCallback = null
+        }
         _generationJobs.value.values.forEach { it?.cancel() }
     }
 
@@ -728,10 +781,7 @@ class ChatService(
     }
 
     private fun shouldUseKeepAliveDuringGeneration(settings: Settings): Boolean {
-        val display = settings.displaySetting
-        if (!display.enableKeepAliveNotification) return false
-        if (display.keepAliveMode != KeepAliveMode.GENERATION) return false
-        return !display.enableLiveUpdate
+        return shouldUseKeepAliveDuringGeneration(settings.displaySetting)
     }
 
     private fun startLiveUpdateSession(conversationId: Uuid): Long {
@@ -1331,6 +1381,21 @@ class ChatService(
         return generationJobs.map { jobs -> jobs[conversationId] }
     }
 
+    // 获取当前对话的网络自动重试状态流
+    fun getGenerationRetryStatusFlow(conversationId: Uuid): Flow<GenerationRetryStatus?> {
+        return generationRetryStatuses.map { statuses -> statuses[conversationId] }
+    }
+
+    private fun setGenerationRetryStatus(conversationId: Uuid, status: GenerationRetryStatus?) {
+        _generationRetryStatuses.update { current ->
+            if (status == null) {
+                if (conversationId !in current) current else current - conversationId
+            } else {
+                if (current[conversationId] == status) current else current + (conversationId to status)
+            }
+        }
+    }
+
     /**
      * 同步更新内存 StateFlow，不落库。供 ChatVM 在编辑等「先改内存、再异步落库」场景使用。
      *
@@ -1577,6 +1642,7 @@ class ChatService(
             remove(conversationId)
         }.toMap() // 确保创建新的不可变Map实例
         generationCancelReasons.remove(conversationId)
+        setGenerationRetryStatus(conversationId, null)
     }
 
     // 初始化对话
@@ -2382,18 +2448,6 @@ class ChatService(
             try {
                 previousJob?.join()
                 val conversation = getConversationFlow(conversationId).value
-                val messageNode = conversation.getMessageNodeByMessageId(message.id)
-                val nodeIndex = messageNode?.let { node -> conversation.messageNodes.indexOf(node) } ?: -1
-                val isLastAssistantMessage =
-                    message.role == MessageRole.ASSISTANT &&
-                        nodeIndex == conversation.messageNodes.lastIndex
-
-                if (!isLastAssistantMessage) {
-                    _errorFlow.emit(
-                        IllegalStateException(context.getString(R.string.chat_continue_only_last_assistant_message))
-                    )
-                    return@launch
-                }
 
                 val settings = settingsStore.settingsFlow.first()
                 val isGroupChat = settings.groupChatTemplates.any { it.id == conversation.assistantId }
@@ -2404,21 +2458,63 @@ class ChatService(
                     return@launch
                 }
 
-                val originalText = message.toContentText()
-                val continuePrompt = buildHiddenContinuePrompt(
-                    previousAssistantText = originalText,
-                    tailChars = CONTINUE_TAIL_CHARS_DEFAULT,
-                )
+                val resumePlan = resolveResumePlan(conversation, message)
+                if (resumePlan == null) {
+                    _errorFlow.emit(
+                        IllegalStateException(context.getString(R.string.chat_continue_only_last_assistant_message))
+                    )
+                    return@launch
+                }
 
-                handleMessageComplete(
-                    conversationId = conversationId,
-                    messageRange = 0..nodeIndex,
-                    continueRequest = HiddenContinueRequestConfig(prompt = continuePrompt),
-                    continuationDedupeConfig = ContinuationDedupeConfig(
-                        targetMessageId = message.id,
-                        originalText = originalText,
-                    ),
-                )
+                when (resumePlan) {
+                    is ResumePlan.ContinueAssistantText -> {
+                        var workingConversation = conversation
+                        if (resumePlan.stripTrailingNodes) {
+                            workingConversation = workingConversation.copy(
+                                messageNodes = workingConversation.messageNodes.subList(0, resumePlan.keepNodeEndIndex + 1),
+                                updateAt = Instant.now(),
+                            )
+                        }
+                        if (resumePlan.stripUnexecutedToolCalls) {
+                            workingConversation = stripUnexecutedToolCallsFromMessage(
+                                conversation = workingConversation,
+                                targetMessageId = resumePlan.targetMessageId,
+                            ).copy(updateAt = Instant.now())
+                        }
+                        if (workingConversation != conversation) {
+                            saveConversation(conversationId, workingConversation)
+                        }
+                        val continuePrompt = buildHiddenContinuePrompt(
+                            previousAssistantText = resumePlan.originalText,
+                            tailChars = CONTINUE_TAIL_CHARS_DEFAULT,
+                        )
+                        handleMessageComplete(
+                            conversationId = conversationId,
+                            messageRange = 0..resumePlan.keepNodeEndIndex,
+                            continueRequest = HiddenContinueRequestConfig(prompt = continuePrompt),
+                            continuationDedupeConfig = ContinuationDedupeConfig(
+                                targetMessageId = resumePlan.targetMessageId,
+                                originalText = resumePlan.originalText,
+                            ),
+                            reuseLastRagMemories = true,
+                        )
+                    }
+
+                    is ResumePlan.ResumeNextStep -> {
+                        if (resumePlan.trimConversationToKeepEnd) {
+                            val trimmedConversation = conversation.copy(
+                                messageNodes = conversation.messageNodes.subList(0, resumePlan.keepNodeEndIndex + 1),
+                                updateAt = Instant.now(),
+                            )
+                            saveConversation(conversationId, trimmedConversation)
+                        }
+                        handleMessageComplete(
+                            conversationId = conversationId,
+                            messageRange = 0..resumePlan.keepNodeEndIndex,
+                            reuseLastRagMemories = true,
+                        )
+                    }
+                }
 
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
@@ -2431,7 +2527,10 @@ class ChatService(
         job.invokeOnCompletion {
             // 只在当前 job 仍是自己时才清空，避免旧任务的回调误清新任务的进度状态
             synchronized(this@ChatService) {
-                if (getGenerationJob(conversationId) == job) setGenerationJob(conversationId, null)
+                if (getGenerationJob(conversationId) == job) {
+                    setGenerationJob(conversationId, null)
+                    setGenerationRetryStatus(conversationId, null)
+                }
             }
             appScope.launch {
                 delay(500)
@@ -2448,6 +2547,7 @@ class ChatService(
         continueRequest: HiddenContinueRequestConfig? = null,
         continuationDedupeConfig: ContinuationDedupeConfig? = null,
         autoContinueAttemptsRemaining: Int = 1,
+        networkAutoRecoverAttemptsRemaining: Int = DEFAULT_STREAM_NETWORK_STEP_RETRIES,
         // 最近一轮重试时复用上次成功注入的记忆，跳过 query embedding + 检索
         reuseLastRagMemories: Boolean = false,
     ) {
@@ -2946,6 +3046,14 @@ class ChatService(
                 source = AIRequestSource.CHAT,
                 toolApprovalHandler = ToolApprovalHandler { request -> awaitToolApproval(request) },
                 askUserHandler = AskUserHandler { request -> awaitAskUserResponse(request.conversationId, request.toolCallId) },
+                onRetryStatusChanged = { status ->
+                    setGenerationRetryStatus(conversationId, status)
+                    if (status != null) {
+                        // 步级自动重试前立刻淘汰旧连接池中的空闲连接，避免复用已死/被重置连接
+                        markConnectionPoolEvictionPending(evictNow = false)
+                        evictIdleConnectionsIfPending()
+                    }
+                },
             ).onCompletion { cause ->
                 finalizeGenerationKeepAlive(cause)
                 if (cause is CancellationException) {
@@ -2954,22 +3062,21 @@ class ChatService(
                     consumeGenerationCancelReason(conversationId)
                 }
 
-                // 网络波动续写判别：非取消异常 + 设置开启 + 仍有续写配额 + 非群聊 + 是网络 IO 错误 +
-                // 半截 assistant 文本存在且没有未完成 tool call。命中则跳过 interrupted 标记收尾，
-                // 改由 onFailure 顶部执行续写。
+                // 网络波动自动续写判别（独立于“超长截断自动续写”开发者开关）：
+                // 若本步已产出半截可见正文后中途因网络 IO 错误断流，且仍有网络恢复配额、非群聊，
+                // 则跳过 interrupted 收尾，改由 onFailure 清连接池 + 短暂退避后无缝续写。
                 if (cause != null && cause !is CancellationException &&
-                    settings.autoContinueOnTruncation &&
-                    autoContinueAttemptsRemaining > 0 &&
+                    networkAutoRecoverAttemptsRemaining > 0 &&
                     shouldAutoContinueForNetworkError(cause)
                 ) {
                     val convNow = getConversationFlow(conversationId).value
                     val isNotGroupChat = settings.groupChatTemplates.none { it.id == convNow.assistantId }
                     val candidate = if (isNotGroupChat) resolveContinueCandidate(convNow) else null
-                    if (candidate != null && candidate.message.getToolCalls().isEmpty()) {
+                    if (candidate != null) {
                         networkAutoContinueTriggered = true
                         Log.i(
                             TAG,
-                            "Network error auto-continue eligible: conversationId=$conversationId error=${cause::class.simpleName}"
+                            "Network error auto-continue eligible: conversationId=$conversationId remaining=$networkAutoRecoverAttemptsRemaining error=${cause::class.simpleName}"
                         )
                     }
                 }
@@ -3036,6 +3143,7 @@ class ChatService(
                 // Set first token time on first chunk arrival (excludes TTFT from tok/s)
                 if (firstTokenTime == null) {
                     firstTokenTime = System.currentTimeMillis()
+                    setGenerationRetryStatus(conversationId, null)
                 }
                 
                 when (chunk) {
@@ -3075,16 +3183,44 @@ class ChatService(
             }
         }.onFailure {
             if (networkAutoContinueTriggered) {
-                // onCompletion 已判别命中网络波动续写，跳过 interrupted 收尾，此处执行续写。
+                // onCompletion 已判别命中网络波动续写，跳过 interrupted 收尾，此处清池 + 退避后执行续写。
+                val recoverAttempt = (DEFAULT_STREAM_NETWORK_STEP_RETRIES - networkAutoRecoverAttemptsRemaining + 1)
+                    .coerceAtLeast(1)
+                setGenerationRetryStatus(
+                    conversationId,
+                    GenerationRetryStatus(
+                        attempt = recoverAttempt,
+                        maxAttempts = DEFAULT_STREAM_NETWORK_STEP_RETRIES,
+                        isContinuingText = true,
+                    ),
+                )
                 markConnectionPoolEvictionPending(evictNow = false)
-                val finalConversation = getConversationFlow(conversationId).value
+                evictIdleConnectionsIfPending()
+                val retryDelayMs = computeStreamStepRetryDelayMs(
+                    throwable = it,
+                    attempt = recoverAttempt,
+                    configuredRetryDelaySeconds = settings.getHttpRetryDelaySeconds(),
+                )
+                delay(retryDelayMs)
+
+                var finalConversation = getConversationFlow(conversationId).value
                 val candidate = resolveContinueCandidate(finalConversation)
-                if (candidate != null && candidate.message.getToolCalls().isEmpty()) {
+                if (candidate != null) {
+                    if (candidate.message.getToolCalls().isNotEmpty()) {
+                        finalConversation = stripUnexecutedToolCallsFromMessage(
+                            conversation = finalConversation,
+                            targetMessageId = candidate.message.id,
+                        ).copy(updateAt = Instant.now())
+                        updateConversation(conversationId, finalConversation)
+                    }
                     val continuePrompt = buildHiddenContinuePrompt(
                         previousAssistantText = candidate.originalText,
                         tailChars = CONTINUE_TAIL_CHARS_DEFAULT,
                     )
-                    Log.i(TAG, "Auto-continue on network error: conversationId=$conversationId")
+                    Log.i(
+                        TAG,
+                        "Auto-continue on network error ($recoverAttempt/$DEFAULT_STREAM_NETWORK_STEP_RETRIES) in ${retryDelayMs}ms: conversationId=$conversationId"
+                    )
                     handleMessageComplete(
                         conversationId = conversationId,
                         messageRange = 0..candidate.nodeIndex,
@@ -3093,11 +3229,16 @@ class ChatService(
                             targetMessageId = candidate.message.id,
                             originalText = candidate.originalText,
                         ),
-                        autoContinueAttemptsRemaining = autoContinueAttemptsRemaining - 1,
+                        autoContinueAttemptsRemaining = autoContinueAttemptsRemaining,
+                        networkAutoRecoverAttemptsRemaining = networkAutoRecoverAttemptsRemaining - 1,
+                        reuseLastRagMemories = true,
                     )
+                } else {
+                    setGenerationRetryStatus(conversationId, null)
                 }
                 return@onFailure
             }
+            setGenerationRetryStatus(conversationId, null)
             finalizeGenerationKeepAlive(it)
             val resolvedCancelReason = if (it is CancellationException) {
                 if (generationCancelReason != GenerationCancelReason.NON_USER) {
@@ -3147,6 +3288,7 @@ class ChatService(
             Logging.log(TAG, it.stackTraceToString())
         }.onSuccess {
             if (networkAutoContinueTriggered) return@onSuccess
+            setGenerationRetryStatus(conversationId, null)
             consumeGenerationCancelReason(conversationId)
             if (useLiveUpdate) {
                 clearLiveUpdateSession(conversationId)

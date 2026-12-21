@@ -20,6 +20,8 @@ class OkHttpClientConfigTest {
             TimeUnit.SECONDS.toMillis(DEFAULT_OKHTTP_PING_INTERVAL_SECONDS),
             client.pingIntervalMillis.toLong(),
         )
+        assertEquals(30L, DEFAULT_OKHTTP_PING_INTERVAL_SECONDS)
+        assertEquals(45L, DEFAULT_OKHTTP_CONNECTION_POOL_KEEP_ALIVE_SECONDS)
         assertEquals(DEFAULT_OKHTTP_MAX_REQUESTS, client.dispatcher.maxRequests)
         assertEquals(DEFAULT_OKHTTP_MAX_REQUESTS_PER_HOST, client.dispatcher.maxRequestsPerHost)
         assertTrue(client.retryOnConnectionFailure)

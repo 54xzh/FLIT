@@ -1349,6 +1349,7 @@ private fun ChatPageContent(
                     state = chatListState,
                     liveTranscripts = if (showLiveTranscripts) vm.liveTranscriptNodes else null,
                     loading = loadingJob != null,
+                    generationRetryStatus = vm.generationRetryStatus.collectAsStateWithLifecycle().value,
                     previewMode = previewMode,
                     settings = setting,
                     activeProject = activeProject,
