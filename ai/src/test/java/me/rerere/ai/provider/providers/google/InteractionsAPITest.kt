@@ -614,8 +614,11 @@ class InteractionsAPITest {
     fun `background Interactions requests choose the lowest documented thinking level`() {
         val cases = mapOf(
             "Gemini4hydrogen" to "low",
+            "gemini-helium" to "minimal",
             "gemini-4-neon" to "low",
             "gemini-4-carbon" to "low",
+            "gemini-carbon" to "low",
+            "gemini-krypton" to "low",
             "gemini-3.8-flash" to "low",
             "gemini-3.1-pro-preview" to "low",
             "gemini-3.6-flash" to "minimal",

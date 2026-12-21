@@ -76,6 +76,7 @@ class GoogleProviderTest {
         val standard = listOf("low", null, "low", "medium", "high", "high", "high")
         val minimal = listOf("minimal", null, "low", "medium", "high", "high", "high")
         val extended = listOf("low", null, "low", "medium", "high", "xhigh", "xhigh")
+        val allFive = listOf("minimal", null, "low", "medium", "high", "xhigh", "xhigh")
         val image = listOf("minimal", null, "minimal", "minimal", "high", "high", "high")
         mapOf(
             "gemini-3-pro-preview" to listOf("low", null, "low", "low", "high", "high", "high"),
@@ -90,6 +91,13 @@ class GoogleProviderTest {
             "gemini-4-carbon" to standard,
             "gemini-4-neon" to extended,
             "google/Gemini4hydrogen" to extended,
+            "gemini-helium" to allFive,
+            "google/gemini-helium-preview" to allFive,
+            "gemini-4-helium" to allFive,
+            "gemini-neon" to extended,
+            "gemini-hydrogen" to extended,
+            "gemini-carbon" to standard,
+            "gemini-krypton" to standard,
             "gemini-flash-latest" to List(ReasoningLevel.entries.size) { null },
             "gemini-3.9-pro" to List(ReasoningLevel.entries.size) { null },
         ).forEach { (modelId, expectedLevels) ->
@@ -130,6 +138,15 @@ class GoogleProviderTest {
     @Test
     fun `Gemini 4 search requests include google search tool`() {
         val model = Model(modelId = "gemini-4-pro").ensureBuiltInSearchTool()
+        assertTrue(model.tools.contains(BuiltInTools.Search))
+        val body = buildCompletionRequestBody(model, ReasoningLevel.AUTO)
+        val tools = body["tools"] as? JsonArray ?: error("Missing built-in search tools")
+        assertTrue(tools.any { (it as? JsonObject)?.containsKey("googleSearch") == true })
+    }
+
+    @Test
+    fun `Gemini Helium search requests include google search tool`() {
+        val model = Model(modelId = "gemini-helium").ensureBuiltInSearchTool()
         assertTrue(model.tools.contains(BuiltInTools.Search))
         val body = buildCompletionRequestBody(model, ReasoningLevel.AUTO)
         val tools = body["tools"] as? JsonArray ?: error("Missing built-in search tools")

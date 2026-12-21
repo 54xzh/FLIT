@@ -339,7 +339,7 @@ private fun getProviderSlugFromName(name: String): String? {
         lowerName.contains("siliconflow") || lowerName.contains("silicon") -> "siliconflow"
         lowerName.contains("cerebras") -> "cerebras"
         lowerName.contains("cloudflare") -> "cloudflare"
-        lowerName.contains("hunyuan") || lowerName.contains("tencent") -> "hunyuan"
+        PATTERN_HUNYUAN.containsMatchIn(lowerName) -> "hunyuan"
         lowerName.contains("meituan") || lowerName.contains("美团") || lowerName.contains("longcat") -> "longcat"
         lowerName.contains("xiaomi") || lowerName.contains("小米") || lowerName.contains("mimo") -> "xiaomimimo"
         lowerName.contains("baai") -> "baai"
@@ -583,8 +583,7 @@ private fun hasGoodLocalIcon(name: String): Boolean {
            lowerName.contains("baai") ||
            lowerName.contains("kwaipilot") ||
            lowerName.contains("kolors") ||
-           lowerName.contains("hunyuan") ||
-           lowerName.contains("混元")
+           PATTERN_HUNYUAN.containsMatchIn(lowerName)
 }
 
 /**
@@ -717,7 +716,7 @@ private fun PreviewAutoAIIcon() {
 }
 
 // https://lobehub.com/zh/icons
-private fun computeAIIconByName(name: String): String? {
+internal fun computeAIIconByName(name: String): String? {
     // 检查缓存
     ICON_CACHE[name]?.let { return it }
 
@@ -766,7 +765,7 @@ private fun matchProviderPattern(providerName: String): String? {
         providerName.contains("baai") -> "baai.svg"
         providerName.contains("kwaipilot") -> "kwaipilot-color.svg"
         providerName.contains("kolors") -> "kolors-color.svg"
-        providerName.contains("hunyuan") || providerName.contains("混元") || providerName.contains("tencent") -> "hunyuan-color.svg"
+        PATTERN_HUNYUAN.containsMatchIn(providerName) -> "hunyuan-color.svg"
         
         // Companies with their own icons
         providerName == "openai" -> "openai.svg"
@@ -956,7 +955,7 @@ private val PATTERN_OPENROUTER = Regex("openrouter")
 private val PATTERN_ZHIPU = Regex("zhipu|智谱|glm")
 private val PATTERN_MISTRAL = Regex("mistral")
 private val PATTERN_META = Regex("meta\\b|(?<!o)llama")
-private val PATTERN_HUNYUAN = Regex("hunyuan|混元|tencent")
+private val PATTERN_HUNYUAN = Regex("hunyuan|混元|tencent|(?:^|[^a-z0-9])hy[-_.]?[34](?:\$|[^a-z0-9])")
 private val PATTERN_GEMMA = Regex("gemma")
 private val PATTERN_PERPLEXITY = Regex("perplexity")
 private val PATTERN_BYTEDANCE = Regex("bytedance|火山")

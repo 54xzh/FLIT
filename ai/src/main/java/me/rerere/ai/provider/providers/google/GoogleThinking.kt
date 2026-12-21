@@ -12,7 +12,15 @@ private enum class ThinkingLevel {
     MINIMAL, LOW, MEDIUM, HIGH, XHIGH
 }
 
-private val gemini4WithXhigh = defineModel { tokens("gemini", "4", "hydrogen|neon") }
+private val geminiWithXhigh = defineModel {
+    tokens("gemini", "hydrogen|neon")
+    notTokens("image")
+    notTokens("live")
+    notTokens("native", "audio")
+    notTokens("embedding")
+    notTokens("embed")
+    notTokens("tts")
+}
 private val gemini38Or37Flash = defineModel { tokens("gemini", "3", "7|8", "flash") }
 private val gemini36Or35Flash = defineModel { tokens("gemini", "3", "5|6", "flash") }
 private val gemini31Pro = defineModel { tokens("gemini", "3", "1", "pro") }
@@ -31,6 +39,7 @@ private val gemini25FlashLite = defineModel { tokens("gemini", "2", "5", "flash"
 private val standardLevels = listOf(ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH)
 private val levelsWithMinimal = listOf(ThinkingLevel.MINIMAL) + standardLevels
 private val levelsWithXhigh = standardLevels + ThinkingLevel.XHIGH
+private val levelsWithMinimalAndXhigh = levelsWithMinimal + ThinkingLevel.XHIGH
 
 internal fun googleThinkingLevel(modelId: String, level: ReasoningLevel): String? {
     val requested = when (level) {
@@ -42,10 +51,12 @@ internal fun googleThinkingLevel(modelId: String, level: ReasoningLevel): String
         ReasoningLevel.XHIGH, ReasoningLevel.MAX -> ThinkingLevel.XHIGH
     }
     val supported = when {
-        gemini4WithXhigh.match(modelId) -> levelsWithXhigh
+        ModelRegistry.GEMINI_HELIUM.match(modelId) -> levelsWithMinimalAndXhigh
         LiveInteractionModel.resolve(modelId) == LiveInteractionModel.DUPLEX_1 -> standardLevels
         ModelRegistry.IS_GEMINI_LIVE_MODEL.getData(modelId) -> levelsWithMinimal
+        geminiWithXhigh.match(modelId) -> levelsWithXhigh
         ModelRegistry.GEMINI_4_SERIES.match(modelId) -> standardLevels
+        ModelRegistry.GEMINI_NAMED_SERIES.match(modelId) -> standardLevels
         ModelRegistry.GEMINI_3_PRO_IMAGE.match(modelId) -> listOf(ThinkingLevel.HIGH)
         ModelRegistry.GEMINI_3_1_FLASH_IMAGE.match(modelId) ->
             listOf(ThinkingLevel.MINIMAL, ThinkingLevel.HIGH)

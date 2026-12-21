@@ -58,6 +58,25 @@ class BuiltInSearchTest {
     }
 
     @Test
+    fun testGeminiHeliumAndVersionlessBuiltInSearch() {
+        listOf(
+            "gemini-helium",
+            "gemini-4-helium",
+            "google/gemini-helium-preview",
+            "gemini-carbon",
+            "gemini-krypton",
+        ).forEach { modelId ->
+            val model = Model(modelId = modelId)
+            assertTrue(modelId, model.supportsBuiltInSearch())
+            assertEquals(BuiltInTools.Search, model.preferredBuiltInSearchTool())
+            assertTrue(model.ensureBuiltInSearchTool().tools.contains(BuiltInTools.Search))
+        }
+        assertFalse(Model(modelId = "gemini-embedding-001").supportsBuiltInSearch())
+        assertFalse(Model(modelId = "gemini-helium-image").supportsBuiltInSearch())
+        assertFalse(Model(modelId = "gemini-helium-tts").supportsBuiltInSearch())
+    }
+
+    @Test
     fun testExplicitGenericSearchToolAlwaysSupported() {
         val model = Model(
             modelId = "unknown-model",

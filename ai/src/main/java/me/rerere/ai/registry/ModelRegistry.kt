@@ -186,7 +186,33 @@ object ModelRegistry {
     }
 
     val GEMINI_4_ARGON = defineModel {
-        tokens("gemini", "4", "argon")
+        tokens("gemini", "argon")
+        notTokens("image")
+        notTokens("live")
+        notTokens("native", "audio")
+        notTokens("embedding")
+        notTokens("embed")
+        notTokens("tts")
+        visionInput()
+        toolReasoningAbility()
+    }
+
+    val GEMINI_HELIUM = defineModel {
+        tokens("gemini", "helium")
+        notTokens("image")
+        notTokens("live")
+        notTokens("native", "audio")
+        notTokens("embedding")
+        notTokens("embed")
+        notTokens("tts")
+        audioVisionInput()
+        toolReasoningAbility()
+    }
+
+    // 兼容 Google 去掉大版本号后的新命名策略 (如 gemini-helium / gemini-carbon / 未来新代号)
+    // 使用低优先级兜底分数 (1), 确保具体的型号/图片/实时语音规则优先匹配
+    val GEMINI_NAMED_SERIES = defineModel {
+        matches(score = 1, predicate = ::isVersionlessGeminiChatModel)
         visionInput()
         toolReasoningAbility()
     }
@@ -226,7 +252,16 @@ object ModelRegistry {
     }
 
     val GEMINI_SERIES = defineGroup {
-        add(GEMINI_20_FLASH, GEMINI_2_5_FLASH, GEMINI_2_5_PRO, GEMINI_3_SERIES, GEMINI_4_SERIES, GEMINI_LATEST)
+        add(
+            GEMINI_20_FLASH,
+            GEMINI_2_5_FLASH,
+            GEMINI_2_5_PRO,
+            GEMINI_3_SERIES,
+            GEMINI_4_SERIES,
+            GEMINI_HELIUM,
+            GEMINI_NAMED_SERIES,
+            GEMINI_LATEST,
+        )
     }
 
     private val CLAUDE_SONNET_3_5 = defineModel {
@@ -459,6 +494,8 @@ object ModelRegistry {
         GEMINI_GENERIC_LIVE,
         GEMINI_NATIVE_AUDIO_LIVE,
         GEMINI_4_SERIES,
+        GEMINI_HELIUM,
+        GEMINI_NAMED_SERIES,
         GEMINI_FLASH_LATEST,
         GEMINI_PRO_LATEST,
         CLAUDE_SONNET_3_5,
@@ -630,5 +667,66 @@ object ModelRegistry {
 
     private fun ModelDefinitionBuilder.toolReasoningAbility() {
         ability(ModelAbility.TOOL, ModelAbility.REASONING)
+    }
+
+    private val GEMINI_CODENAME_AFTER_PREFIX = Regex(
+        """(?:^|[/:_\s-])gemini[-_/\s]([a-z]{2,})(?=$|[-_./:\s])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val GEMINI_LEGACY_OR_NON_CHAT_HEADS = setOf(
+        "pro",
+        "flash",
+        "ultra",
+        "nano",
+        "lite",
+        "vision",
+        "exp",
+        "experimental",
+        "thinking",
+        "learnlm",
+        "embedding",
+        "embed",
+        "tts",
+        "image",
+        "imagen",
+        "veo",
+        "live",
+        "native",
+        "audio",
+        "robotics",
+        "aqa",
+        "tuned",
+        "moderation",
+        "safety",
+        "gemma",
+        "computer",
+    )
+
+    private val GEMINI_EXCLUDED_TOKENS = setOf(
+        "image",
+        "imagen",
+        "veo",
+        "live",
+        "embedding",
+        "embed",
+        "tts",
+        "audio",
+        "robotics",
+        "aqa",
+        "tuned",
+        "moderation",
+        "safety",
+    )
+
+    private fun isVersionlessGeminiChatModel(modelId: String): Boolean {
+        val match = GEMINI_CODENAME_AFTER_PREFIX.find(modelId) ?: return false
+        val head = match.groupValues[1].lowercase()
+        if (head in GEMINI_LEGACY_OR_NON_CHAT_HEADS) return false
+        val tokens = modelId
+            .lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotEmpty() }
+        return tokens.none { it in GEMINI_EXCLUDED_TOKENS }
     }
 }

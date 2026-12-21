@@ -67,6 +67,10 @@ class ModelDefinitionBuilder {
         matchers += ExactIdMatcher(id)
     }
 
+    fun matches(score: Int = 1, predicate: (String) -> Boolean) {
+        matchers += PredicateMatcher(score, predicate)
+    }
+
     fun input(vararg modalities: Modality) {
         inputModalities.clear()
         inputModalities.addAll(modalities)
@@ -148,6 +152,15 @@ private class ExactIdMatcher(
         } else {
             null
         }
+    }
+}
+
+private class PredicateMatcher(
+    private val matchScore: Int,
+    private val predicate: (String) -> Boolean,
+) : TokenMatcher {
+    override fun score(modelId: String, tokens: List<String>): Int? {
+        return if (predicate(modelId)) matchScore else null
     }
 }
 

@@ -1361,7 +1361,8 @@ private fun resolveAiIconAssetPath(name: String): String? {
         "cloudflare" in lowerName -> "cloudflare-color.svg"
         "cerebras" in lowerName -> "cerebras-color.svg"
         "siliconflow" in lowerName -> "siliconflow.svg"
-        "hunyuan" in lowerName || "tencent" in lowerName -> "hunyuan-color.svg"
+        "hunyuan" in lowerName || "tencent" in lowerName || "混元" in lowerName ||
+            Regex("(?:^|[^a-z0-9])hy[-_.]?[34](?:\$|[^a-z0-9])").containsMatchIn(lowerName) -> "hunyuan-color.svg"
         else -> null
     }
 }

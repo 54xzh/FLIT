@@ -58,6 +58,80 @@ class ModelRegistryTest {
     }
 
     @Test
+    fun testGeminiHeliumAndVersionlessNamingStrategy() {
+        listOf(
+            "gemini-helium",
+            "google/gemini-helium",
+            "publishers/google/models/gemini-helium-preview",
+            "gemini-helium-001",
+            "gemini-4-helium",
+        ).forEach { modelId ->
+            assertTrue(modelId, ModelRegistry.GEMINI_HELIUM.match(modelId))
+            assertTrue(modelId, ModelRegistry.GEMINI_SERIES.match(modelId))
+            assertEquals(
+                modelId,
+                listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                ModelRegistry.MODEL_ABILITIES.getData(modelId),
+            )
+            assertEquals(
+                modelId,
+                listOf(Modality.TEXT, Modality.IMAGE, Modality.AUDIO),
+                ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
+            )
+        }
+
+        // 未来去掉版本号的 Gemini 新代号模型
+        listOf(
+            "gemini-carbon",
+            "gemini-neon",
+            "gemini-hydrogen",
+            "gemini-argon",
+            "gemini-krypton",
+            "google/Gemini-Xenon-Preview",
+            "vertex/gemini-lithium:free",
+        ).forEach { modelId ->
+            assertTrue(modelId, ModelRegistry.GEMINI_NAMED_SERIES.match(modelId))
+            assertTrue(modelId, ModelRegistry.GEMINI_SERIES.match(modelId))
+            assertEquals(
+                modelId,
+                listOf(ModelAbility.TOOL, ModelAbility.REASONING),
+                ModelRegistry.MODEL_ABILITIES.getData(modelId),
+            )
+            assertEquals(
+                modelId,
+                listOf(Modality.TEXT, Modality.IMAGE),
+                ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
+            )
+        }
+
+        // 非对话/旧版命名不得被无版本号规则误匹配
+        listOf(
+            "gemini-40-pro",
+            "gemini-2.5-flash",
+            "gemini-3.8-flash",
+            "gemini-pro",
+            "gemini-flash",
+            "gemini-flash-latest",
+            "gemini-pro-latest",
+            "gemini-embedding-001",
+            "gemini-helium-image",
+            "gemini-helium-live",
+            "gemini-helium-tts",
+            "gemini-helium-embedding",
+            "gemini-live-1",
+            "gemini-exp-1206",
+            "gemini-robotics-er-1.5",
+        ).forEach { modelId ->
+            assertFalse(modelId, ModelRegistry.GEMINI_NAMED_SERIES.match(modelId))
+        }
+        assertFalse(ModelRegistry.GEMINI_HELIUM.match("gemini-helium-image"))
+        assertFalse(ModelRegistry.GEMINI_HELIUM.match("gemini-helium-live"))
+        assertFalse(ModelRegistry.GEMINI_HELIUM.match("gemini-helium-tts"))
+        assertFalse(ModelRegistry.GEMINI_HELIUM.match("gemini-helium-embedding"))
+        assertTrue(ModelRegistry.GEMINI_4_ARGON.match("gemini-argon"))
+    }
+
+    @Test
     fun testClaudeSeries() {
         assertTrue(ModelRegistry.CLAUDE_SERIES.match("claude-sonnet-4.5-20250929"))
         assertTrue(ModelRegistry.CLAUDE_SERIES.match("claude-4.5-sonnet"))
