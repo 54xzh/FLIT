@@ -420,31 +420,20 @@ internal fun ChatList(
     onQuoteFollowUp: (String) -> Unit = {},
     onReferenceImage: (UIMessagePart.Image) -> Unit = {},
 ) {
-    val initialWorkspaceFileReferenceEntryKeys = remember(
-        conversation.id,
-        conversationInitialized,
-        conversation.messageNodes,
-        conversation.workspaceOverrideId,
-        activeProject?.workspaceId,
-        settings.assistants,
-        settings.groupChatTemplates,
-    ) {
-        initialWorkspaceFileReferenceEntryKeys(
-            messageNodes = conversation.messageNodes,
-            conversationInitialized = conversationInitialized,
-            workspaceIdForMessage = { message ->
-                resolveWorkspaceFileReferenceFallbackWorkspaceId(
-                    message = message,
-                    conversation = conversation,
-                    settings = settings,
-                    activeProject = activeProject,
-                )
-            },
-        )
-    }
     val workspaceFileReferenceEntryTracker = remember(conversation.id, conversationInitialized) {
         WorkspaceFileReferenceEntryTracker(
-            initiallyEnteredKeys = initialWorkspaceFileReferenceEntryKeys,
+            initiallyEnteredKeys = initialWorkspaceFileReferenceEntryKeys(
+                messageNodes = conversation.messageNodes,
+                conversationInitialized = conversationInitialized,
+                workspaceIdForMessage = { message ->
+                    resolveWorkspaceFileReferenceFallbackWorkspaceId(
+                        message = message,
+                        conversation = conversation,
+                        settings = settings,
+                        activeProject = activeProject,
+                    )
+                },
+            ),
         )
     }
     CompositionLocalProvider(
@@ -634,7 +623,6 @@ private fun SharedTransitionScope.ChatListNormal(
     var autoFollowState by remember(conversation.id) { mutableStateOf(ChatAutoFollowState()) }
     var isUserTouching by remember(conversation.id) { mutableStateOf(false) }
     var sendScrollDetachedByUser by remember(conversation.id) { mutableStateOf(false) }
-    var wasLoadingForSendScroll by remember(conversation.id) { mutableStateOf(loading) }
     var activeSendScrollAnchor by remember(conversation.id) { mutableStateOf<ChatSendScrollAnchor?>(null) }
     var animatedSendScrollRequestId by remember(conversation.id) { mutableStateOf<Long?>(null) }
     var sendScrollAnimationRetryCount by remember(conversation.id) { mutableStateOf(0) }
@@ -661,6 +649,15 @@ private fun SharedTransitionScope.ChatListNormal(
         settings.groupChatTemplates.firstOrNull { it.id == conversation.assistantId }
     }
     val assistantsById = remember(settings.assistants) { settings.assistants.associateBy { it.id } }
+    val modelsById = remember(settings.providers) {
+        buildMap<Uuid, Model> {
+            settings.providers.forEach { provider ->
+                provider.models.forEach { model ->
+                    putIfAbsent(model.id, model)
+                }
+            }
+        }
+    }
     val seatDisplayNames = remember(groupChatTemplateForConversation, assistantsById, defaultAssistantName) {
         groupChatTemplateForConversation?.buildSeatDisplayNames(
             assistantsById = assistantsById,
@@ -770,8 +767,8 @@ private fun SharedTransitionScope.ChatListNormal(
                 }
             }
             ?: message.speakerAssistantId
-                ?.let { speakerId -> settings.getAssistantById(speakerId) }
-            ?: settings.getAssistantById(conversation.assistantId)
+                ?.let { speakerId -> assistantsById[speakerId] }
+            ?: assistantsById[conversation.assistantId]
     }
 
     fun resolveWorkspaceFileReferenceContextForMessage(
@@ -875,6 +872,21 @@ private fun SharedTransitionScope.ChatListNormal(
         sendScrollAnimationRetryCount = 0
     }
 
+    fun detachSendScrollByUser(markScrolledAway: Boolean = true) {
+        val anchor = activeSendScrollAnchor
+        if (anchor != null) {
+            sendScrollDetachedByUser = true
+            animatedSendScrollRequestId = anchor.requestId
+            sendScrollAnimationRetryCount = 0
+        }
+        if (markScrolledAway && streamingState) {
+            autoFollowState = ChatAutoFollowState(
+                userScrolledAway = true,
+                shouldAutoFollowGeneration = false,
+            )
+        }
+    }
+
     fun LazyListState.isCloseToBottom(): Boolean {
         val layout = layoutInfo
         val lastItem = layout.visibleItemsInfo.lastOrNull()
@@ -911,13 +923,6 @@ private fun SharedTransitionScope.ChatListNormal(
         onSendScrollRequestHandled(request.id)
     }
 
-    LaunchedEffect(loading, conversation.id) {
-        if (wasLoadingForSendScroll && !loading && activeSendScrollAnchor != null) {
-            clearSendScrollAnchor()
-        }
-        wasLoadingForSendScroll = loading
-    }
-
     val sendScrollAnchor = activeSendScrollAnchor
     val sendScrollAnchorIndex = sendScrollAnchor
         ?.nodeId
@@ -927,6 +932,7 @@ private fun SharedTransitionScope.ChatListNormal(
     LaunchedEffect(sendScrollAnchor?.nodeId, sendScrollAnchorIndex) {
         if (sendScrollAnchor != null && sendScrollAnchorIndex < 0) {
             clearSendScrollAnchor()
+            sendScrollDetachedByUser = false
         }
     }
 
@@ -958,20 +964,53 @@ private fun SharedTransitionScope.ChatListNormal(
     }
     val sendScrollTotalItemsCount = sendScrollMetrics?.totalItemsCount ?: 0
     val sendScrollViewportHeightPx = sendScrollMetrics?.viewportHeightPx ?: 0
-    val sendScrollLayout = sendScrollMetrics?.let { metrics ->
-        if (metrics.userMessageHeightPx > 0 && metrics.viewportHeightPx > 0) {
-            resolveSendScrollLayout(
-                viewportHeightPx = metrics.viewportHeightPx,
-                userMessageHeightPx = metrics.userMessageHeightPx,
-                trailingContentHeightPx = metrics.trailingContentHeightPx,
-                afterContentPaddingPx = metrics.afterContentPaddingPx,
-            )
-        } else {
-            null
+    val sendScrollLayout by remember(state, conversation.id) {
+        derivedStateOf {
+            sendScrollMetrics?.let { metrics ->
+                if (metrics.userMessageHeightPx > 0 && metrics.viewportHeightPx > 0) {
+                    resolveSendScrollLayout(
+                        viewportHeightPx = metrics.viewportHeightPx,
+                        userMessageHeightPx = metrics.userMessageHeightPx,
+                        trailingContentHeightPx = metrics.trailingContentHeightPx,
+                        afterContentPaddingPx = metrics.afterContentPaddingPx,
+                    )
+                } else {
+                    null
+                }
+            }
         }
     }
     val sendScrollDynamicSpacerHeight = with(density) {
         (sendScrollLayout?.dynamicSpacerHeightPx ?: 0).toDp()
+    }
+    // 仅在零跳动条件下回收底部透明垫片：
+    // 1) 回复已自然撑满屏幕（垫片归零）；2) 用户已脱离且向上翻远到垫片完全滑出视口之外。
+    // 流式且未脱离时的溢出交接仍由下方 handoff 逻辑接管，避免两者竞态。
+    val canReleaseSendScrollAnchorWithoutJump by remember(state, conversation.id) {
+        derivedStateOf {
+            val anchor = activeSendScrollAnchor ?: return@derivedStateOf false
+            if (streamingState && !sendScrollDetachedByUser) return@derivedStateOf false
+            val layout = sendScrollLayout
+            val layoutInfo = state.layoutInfo
+            val bottomSpacerVisible = layoutInfo.visibleItemsInfo.any { it.key == ScrollBottomKey }
+            shouldReleaseSendScrollAnchorWithoutJump(
+                hasActiveAnchor = true,
+                initialAnimationDone = animatedSendScrollRequestId == anchor.requestId,
+                detachedByUser = sendScrollDetachedByUser,
+                dynamicSpacerHeightPx = layout?.dynamicSpacerHeightPx ?: 0,
+                replyAreaOverflowing = layout?.replyAreaOverflowing,
+                bottomSpacerVisible = bottomSpacerVisible,
+                hasVisibleItems = layoutInfo.visibleItemsInfo.isNotEmpty(),
+            )
+        }
+    }
+    LaunchedEffect(canReleaseSendScrollAnchorWithoutJump) {
+        if (canReleaseSendScrollAnchorWithoutJump) {
+            clearSendScrollAnchor()
+            if (!streamingState) {
+                sendScrollDetachedByUser = false
+            }
+        }
     }
     // 流式更新间隔只取决于最后一条消息是否在屏内，整表共用一份派生状态，
     // 避免每个可见条目各自订阅每帧变化的布局信息。
@@ -997,6 +1036,7 @@ private fun SharedTransitionScope.ChatListNormal(
         hasActiveAnchor = sendScrollAnchor != null,
         initialAnimationDone = sendScrollInitialAnimationDone,
         replyAreaOverflowing = sendScrollLayout?.replyAreaOverflowing,
+        detachedByUser = sendScrollDetachedByUser,
     )
 
     // key 保持与旧版等价的子集：metrics 里的 trailingContentHeightPx 会随流式回复长高而变化，
@@ -1012,17 +1052,13 @@ private fun SharedTransitionScope.ChatListNormal(
     ) {
         val anchor = sendScrollAnchor ?: return@LaunchedEffect
         if (sendScrollAnchorIndex < 0) return@LaunchedEffect
+        if (sendScrollDetachedByUser) return@LaunchedEffect
         if (animatedSendScrollRequestId == anchor.requestId) return@LaunchedEffect
 
         repeat(2) { withFrameNanos { } }
         if (activeSendScrollAnchor?.requestId != anchor.requestId) return@LaunchedEffect
-        if (isUserTouching || state.isScrollInProgress) {
-            sendScrollDetachedByUser = true
-            autoFollowState = ChatAutoFollowState(
-                userScrolledAway = true,
-                shouldAutoFollowGeneration = false,
-            )
-            clearSendScrollAnchor()
+        if (sendScrollDetachedByUser || isUserTouching) {
+            detachSendScrollByUser(markScrolledAway = true)
             return@LaunchedEffect
         }
         if (
@@ -1033,7 +1069,8 @@ private fun SharedTransitionScope.ChatListNormal(
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                clearSendScrollAnchor()
+                animatedSendScrollRequestId = anchor.requestId
+                sendScrollAnimationRetryCount = 0
             }
             return@LaunchedEffect
         }
@@ -1046,18 +1083,14 @@ private fun SharedTransitionScope.ChatListNormal(
         )
         if (activeSendScrollAnchor?.requestId != anchor.requestId) return@LaunchedEffect
         if (!animated) {
-            if (isUserTouching || state.isScrollInProgress) {
-                sendScrollDetachedByUser = true
-                autoFollowState = ChatAutoFollowState(
-                    userScrolledAway = true,
-                    shouldAutoFollowGeneration = false,
-                )
-                clearSendScrollAnchor()
+            if (sendScrollDetachedByUser || isUserTouching || state.isScrollInProgress) {
+                detachSendScrollByUser(markScrolledAway = true)
             } else if (sendScrollAnimationRetryCount < SendScrollMaxAnimationRetryCount) {
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                clearSendScrollAnchor()
+                animatedSendScrollRequestId = anchor.requestId
+                sendScrollAnimationRetryCount = 0
             }
             return@LaunchedEffect
         }
@@ -1067,7 +1100,8 @@ private fun SharedTransitionScope.ChatListNormal(
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                clearSendScrollAnchor()
+                animatedSendScrollRequestId = anchor.requestId
+                sendScrollAnimationRetryCount = 0
             }
             return@LaunchedEffect
         }
@@ -1075,18 +1109,14 @@ private fun SharedTransitionScope.ChatListNormal(
         val reachedTarget = state.firstVisibleItemIndex == sendScrollAnchorIndex &&
             abs(state.firstVisibleItemScrollOffset - scrollOffset) <= 2
         if (!reachedTarget) {
-            if (isUserTouching || state.isScrollInProgress) {
-                sendScrollDetachedByUser = true
-                autoFollowState = ChatAutoFollowState(
-                    userScrolledAway = true,
-                    shouldAutoFollowGeneration = false,
-                )
-                clearSendScrollAnchor()
+            if (sendScrollDetachedByUser || isUserTouching || state.isScrollInProgress) {
+                detachSendScrollByUser(markScrolledAway = true)
             } else if (sendScrollAnimationRetryCount < SendScrollMaxAnimationRetryCount) {
                 delay(SendScrollAnimationRetryDelayMs)
                 sendScrollAnimationRetryCount += 1
             } else {
-                clearSendScrollAnchor()
+                animatedSendScrollRequestId = anchor.requestId
+                sendScrollAnimationRetryCount = 0
             }
             return@LaunchedEffect
         }
@@ -1100,10 +1130,16 @@ private fun SharedTransitionScope.ChatListNormal(
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
                     if (available.y > 0f && activeSendScrollAnchor != null) {
-                        sendScrollDetachedByUser = true
-                        clearSendScrollAnchor()
+                        // 手指向下滑（向上翻看历史）：只交出定位控制并禁止自动跟随拉回，
+                        // 保留底部透明垫片高度，列表只移动手指滑过的距离，不会瞬间掉回底部。
+                        detachSendScrollByUser(markScrolledAway = true)
                     } else if (available.y < 0f && activeSendScrollAnchor != null) {
-                        clearSendScrollAnchor()
+                        // 手指向上滑：仅中止未完成的初始定位动画，不抽空可见垫片避免反向闪掉。
+                        val anchor = activeSendScrollAnchor
+                        if (anchor != null && animatedSendScrollRequestId != anchor.requestId) {
+                            animatedSendScrollRequestId = anchor.requestId
+                            sendScrollAnimationRetryCount = 0
+                        }
                     }
                     if (streamingState) {
                         autoFollowState = autoFollowState.onUserScrollInput(
@@ -1121,6 +1157,62 @@ private fun SharedTransitionScope.ChatListNormal(
     val selectedItems = remember { mutableStateListOf<Uuid>() }
     var selecting by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+
+    // 与单条消息无关的回调提到列表外常驻，避免每条可见消息在流式 tick 中因捕获
+    // navController / selectedItems 等不稳定对象而击穿 strong skipping 重组跳过。
+    val handleUpdateMessageCallback: (MessageNode) -> Unit = remember {
+        { updatedNode -> onUpdateMessageUpdated(updatedNode) }
+    }
+    val handleEditLorebookEntry: (me.rerere.ai.ui.UsedLorebookEntry) -> Unit = remember(navController) {
+        { entry ->
+            navController.navigate(Screen.SettingLorebookDetail(entry.lorebookId, entry.entryId))
+        }
+    }
+    val handleModeClick: (me.rerere.ai.ui.UsedMode) -> Unit = remember(navController) {
+        { mode ->
+            // Navigate to Modes page and scroll to the specific mode
+            navController.navigate(Screen.SettingModes(scrollToModeId = mode.modeId))
+        }
+    }
+    val handleUpdateSessionMemory: (Int, String) -> Unit = remember(conversation.id) {
+        { memoryId, content ->
+            val currentConversation = conversationUpdated
+            val updatedConversation = currentConversation.updateSessionMemoryContent(
+                memoryId = memoryId,
+                content = content
+            )
+            if (updatedConversation != currentConversation) {
+                onUpdateConversationUpdated(updatedConversation)
+            }
+        }
+    }
+    val handleDeleteSessionMemory: (Int) -> Unit = remember(conversation.id) {
+        { memoryId ->
+            val currentConversation = conversationUpdated
+            val updatedConversation = currentConversation.deleteSessionMemory(memoryId)
+            if (updatedConversation != currentConversation) {
+                onUpdateConversationUpdated(updatedConversation)
+            }
+        }
+    }
+    val handleQuoteFollowUpCallback: (String) -> Unit = remember {
+        { quoted -> onQuoteFollowUpUpdated(quoted) }
+    }
+    val handleReferenceImageCallback: (UIMessagePart.Image) -> Unit = remember {
+        { image -> onReferenceImageUpdated(image) }
+    }
+    val startShareFromNode: (Uuid) -> Unit = remember(conversation.id) {
+        { targetNodeId ->
+            selecting = true
+            selectedItems.clear()
+            val nodes = conversationUpdated.messageNodes
+            val nodeIndex = nodes.indexOfFirst { it.id == targetNodeId }
+            // 节点已从最新会话中移除时不做选择，避免静默选中空集
+            if (nodeIndex >= 0) {
+                selectedItems.addAll(nodes.map { it.id }.subList(0, nodeIndex + 1))
+            }
+        }
+    }
 
     // 自动跟随键盘滚动
     ImeLazyListAutoScroller(
@@ -1145,12 +1237,13 @@ private fun SharedTransitionScope.ChatListNormal(
 
             if (!streaming || !effectiveDisplay.autoScrollOnMessageGeneration) {
                 autoFollowState = ChatAutoFollowState()
-                sendScrollDetachedByUser = false
+                if (activeSendScrollAnchor == null) {
+                    sendScrollDetachedByUser = false
+                }
                 return@LaunchedEffect
             }
 
             if (sendScrollDetachedByUser) {
-                sendScrollDetachedByUser = false
                 autoFollowState = ChatAutoFollowState(
                     userScrolledAway = true,
                     shouldAutoFollowGeneration = false,
@@ -1282,11 +1375,28 @@ private fun SharedTransitionScope.ChatListNormal(
         ) {
             itemsIndexed(
                 items = displayNodes,
-                key = { index, item -> item.id },
+                key = { _, item -> item.id },
+                contentType = { index, item ->
+                    when {
+                        index in processDisplayPlan.hiddenNodeIndexes -> {
+                            if (processDisplayPlan.standaloneProcessSegmentsByIndex[index].isNullOrEmpty()) {
+                                "hidden_node"
+                            } else {
+                                "standalone_process"
+                            }
+                        }
+
+                        item.currentMessage.role == MessageRole.USER -> "user_message"
+                        item.currentMessage.role == MessageRole.ASSISTANT -> "assistant_message"
+                        else -> "other_message"
+                    }
+                },
             ) { index, node ->
                 Column(
                     modifier = Modifier.onSizeChanged { size ->
-                        messageItemHeightsPx[node.id] = size.height
+                        if (messageItemHeightsPx[node.id] != size.height) {
+                            messageItemHeightsPx[node.id] = size.height
+                        }
                     }
                 ) {
                     val message = node.currentMessage
@@ -1353,12 +1463,12 @@ private fun SharedTransitionScope.ChatListNormal(
                                 .orEmpty()
                         }
                     )
-                    val modelForMessage = message.modelId?.let { settings.findModelById(it) }
+                    val modelForMessage = message.modelId?.let { modelsById[it] }
                     // 群聊改名场景下 resolve 可能每次返回新 copy，实例稳定化以支持跳过
                     val assistantForMessage = rememberStableValue(resolveAssistantForMessage(message))
                     val standaloneModelForMessage = standaloneAssistantOwnerMessage
                         ?.modelId
-                        ?.let { settings.findModelById(it) }
+                        ?.let { modelsById[it] }
                     val standaloneAssistantForMessage = rememberStableValue(
                         standaloneAssistantOwnerMessage?.let(::resolveAssistantForMessage)
                     )
@@ -1383,7 +1493,7 @@ private fun SharedTransitionScope.ChatListNormal(
                         previousVisibleMessage?.let { visibleMessage ->
                             buildAssistantDisplayIdentity(
                                 message = visibleMessage,
-                                model = visibleMessage.modelId?.let { settings.findModelById(it) },
+                                model = visibleMessage.modelId?.let { modelsById[it] },
                                 assistant = resolveAssistantForMessage(visibleMessage),
                             )
                         }
@@ -1509,46 +1619,17 @@ private fun SharedTransitionScope.ChatListNormal(
                                     onDeleteUpdated(message)
                                 },
                                 onShare = {
-                                    selecting = true  // 使用 CoroutineScope 延迟状态更新
-                                    selectedItems.clear()
-                                    val nodes = conversationUpdated.messageNodes
-                                    val nodeIndex = nodes.indexOfFirst { it.id == node.id }
-                                    // 节点已从最新会话中移除时不做选择，避免静默选中空集
-                                    if (nodeIndex >= 0) {
-                                        selectedItems.addAll(nodes.map { it.id }.subList(0, nodeIndex + 1))
-                                    }
+                                    startShareFromNode(node.id)
                                 },
-                                onUpdate = {
-                                    onUpdateMessageUpdated(it)
-                                },
-                                onEditLorebookEntry = { entry ->
-                                    navController.navigate(Screen.SettingLorebookDetail(entry.lorebookId, entry.entryId))
-                                },
-                                onModeClick = { mode ->
-                                    // Navigate to Modes page and scroll to the specific mode
-                                    navController.navigate(Screen.SettingModes(scrollToModeId = mode.modeId))
-                                },
+                                onUpdate = handleUpdateMessageCallback,
+                                onEditLorebookEntry = handleEditLorebookEntry,
+                                onModeClick = handleModeClick,
                                 currentSessionMemories = conversation.sessionMemories,
-                                onUpdateSessionMemory = { memoryId, content ->
-                                    val currentConversation = conversationUpdated
-                                    val updatedConversation = currentConversation.updateSessionMemoryContent(
-                                        memoryId = memoryId,
-                                        content = content
-                                    )
-                                    if (updatedConversation != currentConversation) {
-                                        onUpdateConversationUpdated(updatedConversation)
-                                    }
-                                },
-                                onDeleteSessionMemory = { memoryId ->
-                                    val currentConversation = conversationUpdated
-                                    val updatedConversation = currentConversation.deleteSessionMemory(memoryId)
-                                    if (updatedConversation != currentConversation) {
-                                        onUpdateConversationUpdated(updatedConversation)
-                                    }
-                                },
+                                onUpdateSessionMemory = handleUpdateSessionMemory,
+                                onDeleteSessionMemory = handleDeleteSessionMemory,
                                 streamingContentUpdateIntervalMs = streamingContentUpdateIntervalMs,
-                                onQuoteFollowUp = { onQuoteFollowUpUpdated(it) },
-                                onReferenceImage = { onReferenceImageUpdated(it) },
+                                onQuoteFollowUp = handleQuoteFollowUpCallback,
+                                onReferenceImage = handleReferenceImageCallback,
                             )
                         }
                     }
@@ -1586,12 +1667,17 @@ private fun SharedTransitionScope.ChatListNormal(
             }
 
             if (loading) {
-                item(LoadingIndicatorKey) {
+                item(
+                    key = LoadingIndicatorKey,
+                    contentType = "loading_indicator",
+                ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.onSizeChanged { size ->
-                            loadingIndicatorHeightPx = size.height
+                            if (loadingIndicatorHeightPx != size.height) {
+                                loadingIndicatorHeightPx = size.height
+                            }
                         }
                     ) {
                         LoadingIndicator()
@@ -1633,7 +1719,10 @@ private fun SharedTransitionScope.ChatListNormal(
             }
 
             // 为了能正确滚动到这
-            item(ScrollBottomKey) {
+            item(
+                key = ScrollBottomKey,
+                contentType = "scroll_bottom",
+            ) {
                 Spacer(
                     Modifier
                         .fillMaxWidth()
@@ -1731,17 +1820,21 @@ private fun SharedTransitionScope.ChatListNormal(
                 }
             }
 
-            // 导出对话框
-            ChatExportSheet(
-                visible = showExportSheet,
-                onDismissRequest = {
-                    showExportSheet = false
-                    selectedItems.clear()
-                },
-                conversation = conversation,
-                selectedMessages = conversation.messageNodes.filter { it.id in selectedItems }
-                    .map { it.currentMessage }
-            )
+            // 导出对话框：未打开时跳过整表过滤与弹窗组合开销
+            if (showExportSheet) {
+                val selectedIdSet = selectedItems.toHashSet()
+                ChatExportSheet(
+                    visible = true,
+                    onDismissRequest = {
+                        showExportSheet = false
+                        selectedItems.clear()
+                    },
+                    conversation = conversation,
+                    selectedMessages = conversation.messageNodes
+                        .filter { it.id in selectedIdSet }
+                        .map { it.currentMessage }
+                )
+            }
 
             val captureProgress = LocalScrollCaptureInProgress.current
 
@@ -1752,20 +1845,13 @@ private fun SharedTransitionScope.ChatListNormal(
                 scope = scope,
                 state = state,
                 onJumpAwayFromBottom = {
-                    if (activeSendScrollAnchor != null) {
-                        sendScrollDetachedByUser = true
-                        clearSendScrollAnchor()
-                    }
-                    if (streamingState) {
-                        autoFollowState = ChatAutoFollowState(
-                            userScrolledAway = true,
-                            shouldAutoFollowGeneration = false,
-                        )
-                    }
+                    detachSendScrollByUser(markScrolledAway = true)
                 },
                 onJumpTowardBottomStart = {
-                    if (activeSendScrollAnchor != null) {
-                        clearSendScrollAnchor()
+                    val anchor = activeSendScrollAnchor
+                    if (anchor != null && animatedSendScrollRequestId != anchor.requestId) {
+                        animatedSendScrollRequestId = anchor.requestId
+                        sendScrollAnimationRetryCount = 0
                     }
                 },
                 onJumpStepDownCompleted = {
@@ -1777,8 +1863,9 @@ private fun SharedTransitionScope.ChatListNormal(
                     }
                 },
                 onJumpToBottomCompleted = {
-                    if (activeSendScrollAnchor != null) {
+                    if (sendScrollLayout?.replyAreaOverflowing == true) {
                         clearSendScrollAnchor()
+                        sendScrollDetachedByUser = false
                     }
                     if (streamingState && !isUserTouching) {
                         autoFollowState = ChatAutoFollowState(

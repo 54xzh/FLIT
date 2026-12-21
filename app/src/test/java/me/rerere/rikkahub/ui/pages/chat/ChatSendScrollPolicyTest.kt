@@ -133,4 +133,80 @@ class ChatSendScrollPolicyTest {
             )
         )
     }
+
+    @Test
+    fun shouldLockSendScrollPosition_unlocksWhenDetachedByUserEvenBeforeOverflow() {
+        assertFalse(
+            shouldLockSendScrollPosition(
+                hasPendingRequest = false,
+                hasActiveAnchor = true,
+                initialAnimationDone = true,
+                replyAreaOverflowing = false,
+                detachedByUser = true,
+            )
+        )
+    }
+
+    @Test
+    fun shouldReleaseSendScrollAnchorWithoutJump_keepsVisibleSpacerWhenUserDragsDown() {
+        // 用户手指向下滑脱离控制，但底部透明垫片仍在屏幕内且高度 > 0：不能清掉垫片，避免掉回底部
+        assertFalse(
+            shouldReleaseSendScrollAnchorWithoutJump(
+                hasActiveAnchor = true,
+                initialAnimationDone = true,
+                detachedByUser = true,
+                dynamicSpacerHeightPx = 420,
+                replyAreaOverflowing = false,
+                bottomSpacerVisible = true,
+                hasVisibleItems = true,
+            )
+        )
+    }
+
+    @Test
+    fun shouldReleaseSendScrollAnchorWithoutJump_releasesWhenSpacerScrolledOffscreen() {
+        // 用户已脱离并向上翻远，底部垫片完全滚出视口外：可安全回收，0 像素跳动
+        assertTrue(
+            shouldReleaseSendScrollAnchorWithoutJump(
+                hasActiveAnchor = true,
+                initialAnimationDone = true,
+                detachedByUser = true,
+                dynamicSpacerHeightPx = 420,
+                replyAreaOverflowing = false,
+                bottomSpacerVisible = false,
+                hasVisibleItems = true,
+            )
+        )
+    }
+
+    @Test
+    fun shouldReleaseSendScrollAnchorWithoutJump_releasesWhenReplyOverflowsAndSpacerIsZero() {
+        assertTrue(
+            shouldReleaseSendScrollAnchorWithoutJump(
+                hasActiveAnchor = true,
+                initialAnimationDone = true,
+                detachedByUser = false,
+                dynamicSpacerHeightPx = 0,
+                replyAreaOverflowing = true,
+                bottomSpacerVisible = true,
+                hasVisibleItems = true,
+            )
+        )
+    }
+
+    @Test
+    fun shouldReleaseSendScrollAnchorWithoutJump_keepsShortFinishedReplySpacer() {
+        // 短回复生成结束且用户未翻走：垫片仍在屏内撑住顶部定位，不瞬间清零
+        assertFalse(
+            shouldReleaseSendScrollAnchorWithoutJump(
+                hasActiveAnchor = true,
+                initialAnimationDone = true,
+                detachedByUser = false,
+                dynamicSpacerHeightPx = 480,
+                replyAreaOverflowing = false,
+                bottomSpacerVisible = true,
+                hasVisibleItems = true,
+            )
+        )
+    }
 }

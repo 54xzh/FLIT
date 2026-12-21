@@ -146,7 +146,8 @@ private val LimitedTextGrowthAnimationSpec = spring<Float>(
 )
 
 private class LimitedTextGrowthAnimationState {
-    var lastMeasuredHeightPx: Int = 0
+    var lastMeasuredHeightPx: Int = -1
+    var initialAnimationHeightPx: Int = 0
 }
 
 private fun Modifier.limitedTextGrowthAnimation(contentLength: Int): Modifier = composed {
@@ -155,15 +156,20 @@ private fun Modifier.limitedTextGrowthAnimation(contentLength: Int): Modifier = 
     val animatedHeight = remember { Animatable(0f) }
     // 测量块里只写不读，避免形成"写状态→布局失效→再测量"的自激循环
     val targetHeightPx = remember { mutableIntStateOf(0) }
+    var animationActivated by remember { mutableStateOf(false) }
     val maxAnimatedDeltaPx = with(density) {
         LimitedTextGrowthMaxAnimatedDelta.toPx()
     }
     val latestContentLength by rememberUpdatedState(contentLength)
     val latestMaxAnimatedDeltaPx by rememberUpdatedState(maxAnimatedDeltaPx)
 
-    // 单一常驻协程追踪最新目标高度；流式期间目标频繁更新时，
-    // Animatable 保留当前值与速度，弹簧衔接平滑，无需每次测量都取消再新建协程
-    LaunchedEffect(Unit) {
+    // 静态历史消息只会测量一次高度，不启动常驻协程；只有高度真正发生二次变化（如流式增长、
+    // 正文编辑等）才激活单一常驻弹簧协程，保持原有丝滑过渡同时消除静态条目协程开销。
+    LaunchedEffect(animationActivated) {
+        if (!animationActivated) return@LaunchedEffect
+        if (state.initialAnimationHeightPx > 0 && animatedHeight.value <= 0f) {
+            animatedHeight.snapTo(state.initialAnimationHeightPx.toFloat())
+        }
         snapshotFlow { targetHeightPx.intValue }
             .collectLatest { target ->
                 if (target <= 0) {
@@ -197,14 +203,21 @@ private fun Modifier.limitedTextGrowthAnimation(contentLength: Int): Modifier = 
             val placeable = measurable.measure(constraints)
             val measuredHeight = placeable.height
 
-            if (measuredHeight != state.lastMeasuredHeightPx) {
+            if (state.lastMeasuredHeightPx < 0) {
+                state.lastMeasuredHeightPx = measuredHeight
+            } else if (measuredHeight != state.lastMeasuredHeightPx) {
+                if (!animationActivated) {
+                    state.initialAnimationHeightPx = state.lastMeasuredHeightPx
+                    animationActivated = true
+                }
                 state.lastMeasuredHeightPx = measuredHeight
                 targetHeightPx.intValue = measuredHeight
             }
 
-            // 协程尚未首发时 animatedHeight 仍为 0，直接回退到实测高度，首帧不会闪旧值
+            // 未激活或协程尚未首发时直接回退到实测高度，静态历史消息不订阅动画状态且首帧不闪旧值
             val displayedHeight = when {
                 measuredHeight <= 0 -> 0
+                !animationActivated -> measuredHeight
                 animatedHeight.value <= 0f -> measuredHeight
                 else -> animatedHeight.value.roundToInt().coerceAtLeast(0)
             }
@@ -659,15 +672,17 @@ private fun MessagePartsBlock(
     val currentOnCitationClick by rememberUpdatedState(onCitationClick)
     val handleClickCitation: (String) -> Unit = remember { { citationId -> currentOnCitationClick(citationId) } }
 
-    // 消息输出HapticFeedback
+    // 消息输出HapticFeedback：仅在流式生成且开启震动时启动监听协程，避免静态历史消息空挂协程
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
     val partsState by rememberUpdatedState(parts)
-    LaunchedEffect(settings.displaySetting) {
+    val enableGenerationHaptic = loading && settings.displaySetting.enableMessageGenerationHapticEffect
+    LaunchedEffect(enableGenerationHaptic) {
+        if (!enableGenerationHaptic) return@LaunchedEffect
         snapshotFlow { partsState }
             .debounce(50.milliseconds)
-            .collect { parts ->
-                if (parts.isNotEmpty() && loading && settings.displaySetting.enableMessageGenerationHapticEffect) {
+            .collect { latestParts ->
+                if (latestParts.isNotEmpty()) {
                     hapticFeedback.performHapticFeedback(HapticFeedbackType.KeyboardTap)
                 }
             }

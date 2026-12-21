@@ -40,6 +40,21 @@ fun ListSelectableItem(
     enabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
+    // 非多选且未选中态（聊天页日常浏览）跳过交互监听与两套弹簧动画状态，减少每条消息的组合开销
+    if (!enabled && !isSelected) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(
+                    horizontal = ListSelectableItemContentPadding,
+                    vertical = ListSelectableItemContentPadding,
+                ),
+        ) {
+            content()
+        }
+        return
+    }
+
     val haptics = rememberPremiumHaptics()
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()

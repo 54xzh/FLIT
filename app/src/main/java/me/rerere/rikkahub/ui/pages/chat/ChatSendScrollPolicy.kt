@@ -32,9 +32,30 @@ internal fun shouldLockSendScrollPosition(
     hasActiveAnchor: Boolean,
     initialAnimationDone: Boolean,
     replyAreaOverflowing: Boolean?,
+    detachedByUser: Boolean = false,
 ): Boolean {
-    return hasPendingRequest ||
-        (hasActiveAnchor && (!initialAnimationDone || replyAreaOverflowing != true))
+    if (hasPendingRequest) return true
+    if (detachedByUser) return false
+    return hasActiveAnchor && (!initialAnimationDone || replyAreaOverflowing != true)
+}
+
+internal fun shouldReleaseSendScrollAnchorWithoutJump(
+    hasActiveAnchor: Boolean,
+    initialAnimationDone: Boolean,
+    detachedByUser: Boolean,
+    dynamicSpacerHeightPx: Int,
+    replyAreaOverflowing: Boolean?,
+    bottomSpacerVisible: Boolean,
+    hasVisibleItems: Boolean,
+): Boolean {
+    if (!hasActiveAnchor) return false
+    if ((initialAnimationDone || detachedByUser) && replyAreaOverflowing == true && dynamicSpacerHeightPx <= 0) {
+        return true
+    }
+    if (detachedByUser && hasVisibleItems && !bottomSpacerVisible) {
+        return true
+    }
+    return false
 }
 
 internal fun resolveSendScrollLayout(
