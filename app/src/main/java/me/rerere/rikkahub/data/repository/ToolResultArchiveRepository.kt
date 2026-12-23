@@ -30,6 +30,7 @@ import me.rerere.rikkahub.data.db.entity.ToolResultArchiveChunkEntity
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class ToolResultArchiveRepository(
     private val dao: ToolResultArchiveDao,
@@ -38,12 +39,21 @@ class ToolResultArchiveRepository(
     private val embeddingCacheDAO: EmbeddingCacheDAO,
     private val appScope: AppScope,
     private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
+    private val maxCachedConversations: Int = DEFAULT_MAX_CACHED_CONVERSATIONS,
+    private val maxTotalCachedToolCallIds: Int = DEFAULT_MAX_TOTAL_CACHED_IDS,
 ) {
     private companion object {
         const val TAG = "ToolResultArchiveRepo"
+        const val DEFAULT_MAX_CACHED_CONVERSATIONS = 64
+        const val DEFAULT_MAX_TOTAL_CACHED_IDS = 16_384
     }
 
     private val internalToolNames = setOf("create_memory", "edit_memory", "delete_memory")
+
+    private val archivedIdsLock = Any()
+    private val archivedIdsByConversation = LinkedHashMap<String, MutableSet<String>>(16, 0.75f, true)
+    private var totalCachedToolCallIds = 0
+    private val cacheInvalidationVersion = AtomicLong(0L)
 
     private data class ChunkIndexTask(
         val conversationId: String,
@@ -73,62 +83,222 @@ class ToolResultArchiveRepository(
         }
     }
 
+    fun invalidateConversationCache(conversationId: String) {
+        if (conversationId.isBlank()) return
+        synchronized(archivedIdsLock) {
+            cacheInvalidationVersion.incrementAndGet()
+            val removed = archivedIdsByConversation.remove(conversationId)
+            if (removed != null) {
+                totalCachedToolCallIds -= removed.size
+            }
+        }
+    }
+
+    internal fun clearArchivedToolCallIdCache() {
+        synchronized(archivedIdsLock) {
+            cacheInvalidationVersion.incrementAndGet()
+            archivedIdsByConversation.clear()
+            totalCachedToolCallIds = 0
+        }
+    }
+
+    internal fun cachedConversationCount(): Int = synchronized(archivedIdsLock) {
+        archivedIdsByConversation.size
+    }
+
+    private fun getCachedArchivedToolCallIds(conversationId: String): Set<String>? =
+        synchronized(archivedIdsLock) {
+            archivedIdsByConversation[conversationId]
+        }
+
+    private fun putCachedArchivedToolCallIdsIfCurrent(
+        conversationId: String,
+        toolCallIds: Collection<String>,
+        expectedVersion: Long,
+    ): Set<String> {
+        val nextSet = ConcurrentHashMap.newKeySet<String>(toolCallIds.size.coerceAtLeast(16)).apply {
+            addAll(toolCallIds)
+        }
+        if (maxCachedConversations <= 0 || maxTotalCachedToolCallIds <= 0) return nextSet
+        synchronized(archivedIdsLock) {
+            if (cacheInvalidationVersion.get() != expectedVersion) return nextSet
+            val previous = archivedIdsByConversation.remove(conversationId)
+            if (previous != null) {
+                totalCachedToolCallIds -= previous.size
+            }
+            if (nextSet.size > maxTotalCachedToolCallIds) return nextSet
+            archivedIdsByConversation[conversationId] = nextSet
+            totalCachedToolCallIds += nextSet.size
+            trimArchivedIdCacheLocked()
+        }
+        return nextSet
+    }
+
+    private fun addCachedArchivedToolCallIdsIfCurrent(
+        conversationId: String,
+        toolCallIds: Collection<String>,
+        expectedVersion: Long,
+    ) {
+        if (toolCallIds.isEmpty()) return
+        if (maxCachedConversations <= 0 || maxTotalCachedToolCallIds <= 0) return
+        synchronized(archivedIdsLock) {
+            if (cacheInvalidationVersion.get() != expectedVersion) return
+            val existing = archivedIdsByConversation[conversationId] ?: return
+            var addedCount = 0
+            for (id in toolCallIds) {
+                if (existing.add(id)) {
+                    addedCount++
+                }
+            }
+            totalCachedToolCallIds += addedCount
+            trimArchivedIdCacheLocked()
+        }
+    }
+
+    private fun trimArchivedIdCacheLocked() {
+        val iterator = archivedIdsByConversation.entries.iterator()
+        while (
+            iterator.hasNext() &&
+            (archivedIdsByConversation.size > maxCachedConversations || totalCachedToolCallIds > maxTotalCachedToolCallIds)
+        ) {
+            val eldest = iterator.next()
+            totalCachedToolCallIds -= eldest.value.size
+            iterator.remove()
+        }
+    }
+
+    private fun hasUnarchivedToolResult(
+        messages: List<UIMessage>,
+        archivedIds: Set<String>,
+    ): Boolean {
+        for (i in messages.indices) {
+            val message = messages[i]
+            if (message.role != MessageRole.TOOL) continue
+            val parts = message.parts
+            var toolResultIndex = 0
+            for (j in parts.indices) {
+                val result = parts[j] as? UIMessagePart.ToolResult ?: continue
+                val currentIndex = toolResultIndex++
+                if (result.toolName in internalToolNames) continue
+                val resolvedToolCallId = result.toolCallId.ifBlank {
+                    "msg_${message.id}_$currentIndex"
+                }
+                if (resolvedToolCallId !in archivedIds) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     suspend fun backfillFromMessages(
         conversationId: String,
         assistantId: String,
         messages: List<UIMessage>,
         enableRagIndexing: Boolean = true,
-    ) = withContext(Dispatchers.IO) {
-        if (conversationId.isBlank()) return@withContext
-        if (assistantId.isBlank()) return@withContext
-        if (messages.isEmpty()) return@withContext
+    ) {
+        if (conversationId.isBlank()) return
+        if (assistantId.isBlank()) return
+        if (messages.isEmpty()) return
 
-        var userTurnIndex = 0
-        val chunkTasks = mutableListOf<ChunkIndexTask>()
-        val entities = buildList {
-            messages.forEach { message ->
+        var hasToolMessage = false
+        for (i in messages.indices) {
+            if (messages[i].role == MessageRole.TOOL) {
+                hasToolMessage = true
+                break
+            }
+        }
+        if (!hasToolMessage) return
+
+        val cachedArchivedIds = getCachedArchivedToolCallIds(conversationId)
+        if (!enableRagIndexing && cachedArchivedIds != null && !hasUnarchivedToolResult(messages, cachedArchivedIds)) {
+            return
+        }
+
+        withContext(Dispatchers.IO) {
+            val archivedIds = cachedArchivedIds ?: run {
+                val versionBeforeLoad = cacheInvalidationVersion.get()
+                val loaded = dao.getToolCallIdsByConversationId(conversationId)
+                putCachedArchivedToolCallIdsIfCurrent(
+                    conversationId = conversationId,
+                    toolCallIds = loaded,
+                    expectedVersion = versionBeforeLoad,
+                )
+            }
+
+            var userTurnIndex = 0
+            val chunkTasks = if (enableRagIndexing) mutableListOf<ChunkIndexTask>() else null
+            val newToolCallIds = HashSet<String>()
+            val entities = mutableListOf<ToolResultArchiveEntity>()
+
+            for (i in messages.indices) {
+                val message = messages[i]
                 if (message.role == MessageRole.USER) userTurnIndex++
-                if (message.role != MessageRole.TOOL) return@forEach
-                message.getToolResults().forEachIndexed { index, result ->
-                    if (result.toolName in internalToolNames) return@forEach
+                if (message.role != MessageRole.TOOL) continue
+                val parts = message.parts
+                var toolResultIndex = 0
+                for (j in parts.indices) {
+                    val result = parts[j] as? UIMessagePart.ToolResult ?: continue
+                    val currentIndex = toolResultIndex++
+                    if (result.toolName in internalToolNames) continue
                     val resolvedToolCallId = result.toolCallId.ifBlank {
-                        "msg_${message.id}_$index"
+                        "msg_${message.id}_$currentIndex"
                     }
-                    chunkTasks.add(
-                        ChunkIndexTask(
-                            conversationId = conversationId,
-                            assistantId = assistantId,
-                            toolCallId = resolvedToolCallId,
-                            toolName = result.toolName,
-                            userTurnIndex = userTurnIndex,
-                            arguments = result.arguments,
-                            content = result.content,
+                    if (chunkTasks != null) {
+                        chunkTasks.add(
+                            ChunkIndexTask(
+                                conversationId = conversationId,
+                                assistantId = assistantId,
+                                toolCallId = resolvedToolCallId,
+                                toolName = result.toolName,
+                                userTurnIndex = userTurnIndex,
+                                arguments = result.arguments,
+                                content = result.content,
+                            )
                         )
-                    )
-                    add(
+                    }
+                    if (resolvedToolCallId in archivedIds || !newToolCallIds.add(resolvedToolCallId)) {
+                        continue
+                    }
+                    val argumentsJson = result.arguments.toString()
+                    val contentJson = result.content.toString()
+                    val metadataJson = result.metadata?.toString()
+                    entities.add(
                         ToolResultArchiveEntity(
                             conversationId = conversationId,
                             assistantId = assistantId,
                             toolCallId = resolvedToolCallId,
                             toolName = result.toolName,
-                            argumentsJson = result.arguments.toString(),
-                            contentJson = result.content.toString(),
-                            metadataJson = result.metadata?.toString(),
-                            extractText = buildExtractText(result.toolName, result.arguments, result.content),
+                            argumentsJson = argumentsJson,
+                            contentJson = contentJson,
+                            metadataJson = metadataJson,
+                            extractText = buildExtractText(
+                                toolName = result.toolName,
+                                arguments = result.arguments,
+                                content = result.content,
+                                argumentsJson = argumentsJson,
+                                contentJson = contentJson,
+                            ),
                             userTurnIndex = userTurnIndex,
                         )
                     )
                 }
             }
-        }
 
-        if (entities.isNotEmpty()) {
-            dao.insertAll(entities)
-        }
+            if (entities.isNotEmpty()) {
+                val versionBeforeInsert = cacheInvalidationVersion.get()
+                dao.insertAll(entities)
+                addCachedArchivedToolCallIdsIfCurrent(
+                    conversationId = conversationId,
+                    toolCallIds = newToolCallIds,
+                    expectedVersion = versionBeforeInsert,
+                )
+            }
 
-        if (enableRagIndexing) {
-            ensureChunkRowsExist(chunkTasks)
-            enqueueChunkIndexing(chunkTasks)
+            if (enableRagIndexing && !chunkTasks.isNullOrEmpty()) {
+                ensureChunkRowsExist(chunkTasks)
+                enqueueChunkIndexing(chunkTasks)
+            }
         }
     }
 
@@ -144,25 +314,45 @@ class ToolResultArchiveRepository(
         if (results.isEmpty()) return@withContext
 
         val filtered = results.filter { it.toolName !in internalToolNames }
+        if (filtered.isEmpty()) return@withContext
+
+        val clampedTurnIndex = userTurnIndex.coerceAtLeast(0)
+        val insertedToolCallIds = ArrayList<String>(filtered.size)
         val entities = filtered.mapIndexed { index, result ->
             val resolvedToolCallId = result.toolCallId.ifBlank {
                 "gen_${result.toolName}_${userTurnIndex}_$index"
             }
+            insertedToolCallIds.add(resolvedToolCallId)
+            val argumentsJson = result.arguments.toString()
+            val contentJson = result.content.toString()
+            val metadataJson = result.metadata?.toString()
             ToolResultArchiveEntity(
                 conversationId = conversationId,
                 assistantId = assistantId,
                 toolCallId = resolvedToolCallId,
                 toolName = result.toolName,
-                argumentsJson = result.arguments.toString(),
-                contentJson = result.content.toString(),
-                metadataJson = result.metadata?.toString(),
-                extractText = buildExtractText(result.toolName, result.arguments, result.content),
-                userTurnIndex = userTurnIndex.coerceAtLeast(0),
+                argumentsJson = argumentsJson,
+                contentJson = contentJson,
+                metadataJson = metadataJson,
+                extractText = buildExtractText(
+                    toolName = result.toolName,
+                    arguments = result.arguments,
+                    content = result.content,
+                    argumentsJson = argumentsJson,
+                    contentJson = contentJson,
+                ),
+                userTurnIndex = clampedTurnIndex,
             )
         }
 
         if (entities.isNotEmpty()) {
+            val versionBeforeInsert = cacheInvalidationVersion.get()
             dao.insertAll(entities)
+            addCachedArchivedToolCallIdsIfCurrent(
+                conversationId = conversationId,
+                toolCallIds = insertedToolCallIds,
+                expectedVersion = versionBeforeInsert,
+            )
         }
 
         if (enableRagIndexing) {
@@ -176,7 +366,7 @@ class ToolResultArchiveRepository(
                         assistantId = assistantId,
                         toolCallId = resolvedToolCallId,
                         toolName = result.toolName,
-                        userTurnIndex = userTurnIndex.coerceAtLeast(0),
+                        userTurnIndex = clampedTurnIndex,
                         arguments = result.arguments,
                         content = result.content,
                     )
@@ -881,16 +1071,24 @@ class ToolResultArchiveRepository(
         results
     }
 
-    private fun buildExtractText(
+    internal fun buildExtractText(
         toolName: String,
         arguments: JsonElement,
         content: JsonElement,
+        argumentsJson: String? = null,
+        contentJson: String? = null,
     ): String {
         val raw = when (toolName) {
             "search_agent" -> buildSearchAgentExtract(arguments, content)
             "search_web" -> buildSearchWebExtract(arguments, content)
             "scrape_web" -> buildScrapeWebExtract(arguments, content)
-            else -> buildGenericExtract(toolName, arguments, content)
+            else -> buildGenericExtract(
+                toolName = toolName,
+                arguments = arguments,
+                content = content,
+                argumentsJson = argumentsJson,
+                contentJson = contentJson,
+            )
         }
         return raw.trim().take(12_000)
     }
@@ -983,13 +1181,21 @@ class ToolResultArchiveRepository(
         }
     }
 
-    private fun buildGenericExtract(toolName: String, arguments: JsonElement, content: JsonElement): String {
+    private fun buildGenericExtract(
+        toolName: String,
+        arguments: JsonElement,
+        content: JsonElement,
+        argumentsJson: String? = null,
+        contentJson: String? = null,
+    ): String {
+        val resolvedArgumentsJson = argumentsJson ?: arguments.toString()
+        val resolvedContentJson = contentJson ?: content.toString()
         return buildString {
             appendLine("tool: $toolName")
             appendLine("arguments:")
-            appendLine(arguments.toString().take(2000))
+            appendLine(resolvedArgumentsJson.take(2000))
             appendLine("result:")
-            appendLine(content.toString().take(8000))
+            appendLine(resolvedContentJson.take(8000))
         }
     }
 }
