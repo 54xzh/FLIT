@@ -21,6 +21,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.ai.AIRequestSource
 import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
+import me.rerere.rikkahub.data.ai.rag.EmbeddingResult
 import me.rerere.rikkahub.data.ai.rag.EmbeddingService
 import me.rerere.rikkahub.data.ai.rag.EmbeddingTimeoutPolicy
 import me.rerere.rikkahub.data.ai.rag.VectorEngine
@@ -109,18 +110,115 @@ private data class EmbeddingBackfillTarget(
     val originalModelId: String?,
 )
 
-class MemoryRepository internal constructor(
+private data class PendingBackfilledEmbedding(
+    val target: EmbeddingBackfillTarget,
+    val embedding: List<Float>,
+    val embeddingJson: String,
+    val modelId: String,
+)
+
+internal interface MemoryEmbeddingClient {
+    fun getRetrievalTimeoutMillis(): Long = 5_000L
+    fun getEmbeddingModelId(assistantId: String? = null): String
+    suspend fun embed(
+        text: String,
+        assistantId: String? = null,
+        source: AIRequestSource = AIRequestSource.OTHER,
+        timeoutPolicy: EmbeddingTimeoutPolicy = EmbeddingTimeoutPolicy.DEFAULT,
+    ): List<Float> = embedBatch(listOf(text), assistantId, source, timeoutPolicy).embeddings.first()
+
+    suspend fun embedWithModelId(
+        text: String,
+        assistantId: String? = null,
+        source: AIRequestSource = AIRequestSource.OTHER,
+        timeoutPolicy: EmbeddingTimeoutPolicy = EmbeddingTimeoutPolicy.DEFAULT,
+    ): EmbeddingResult = embedBatch(listOf(text), assistantId, source, timeoutPolicy)
+
+    suspend fun embedBatch(
+        texts: List<String>,
+        assistantId: String? = null,
+        source: AIRequestSource = AIRequestSource.OTHER,
+        timeoutPolicy: EmbeddingTimeoutPolicy = EmbeddingTimeoutPolicy.DEFAULT,
+    ): EmbeddingResult
+}
+
+internal interface DatabaseTransactionRunner {
+    suspend fun <T> runInTransaction(block: suspend () -> T): T
+}
+
+private class EmbeddingServiceClientAdapter(
+    private val delegate: EmbeddingService,
+) : MemoryEmbeddingClient {
+    override fun getRetrievalTimeoutMillis(): Long = delegate.getRetrievalTimeoutMillis()
+
+    override fun getEmbeddingModelId(assistantId: String?): String =
+        delegate.getEmbeddingModelId(assistantId)
+
+    override suspend fun embed(
+        text: String,
+        assistantId: String?,
+        source: AIRequestSource,
+        timeoutPolicy: EmbeddingTimeoutPolicy,
+    ): List<Float> = delegate.embed(text, assistantId, source, timeoutPolicy)
+
+    override suspend fun embedWithModelId(
+        text: String,
+        assistantId: String?,
+        source: AIRequestSource,
+        timeoutPolicy: EmbeddingTimeoutPolicy,
+    ): EmbeddingResult = delegate.embedWithModelId(text, assistantId, source, timeoutPolicy)
+
+    override suspend fun embedBatch(
+        texts: List<String>,
+        assistantId: String?,
+        source: AIRequestSource,
+        timeoutPolicy: EmbeddingTimeoutPolicy,
+    ): EmbeddingResult = delegate.embedBatch(texts, assistantId, source, timeoutPolicy)
+}
+
+private class RoomDatabaseTransactionRunner(
+    private val database: AppDatabase,
+) : DatabaseTransactionRunner {
+    override suspend fun <T> runInTransaction(block: suspend () -> T): T =
+        database.withTransaction(block)
+}
+
+class MemoryRepository private constructor(
     private val memoryDAO: MemoryDAO,
     private val chatEpisodeDAO: ChatEpisodeDAO,
-    private val embeddingService: EmbeddingService,
+    private val embeddingService: MemoryEmbeddingClient,
     private val embeddingCacheDAO: EmbeddingCacheDAO,
-    private val embeddingBackfillScheduler: MemoryEmbeddingBackfillScheduler,
-    private val database: AppDatabase,
+    private val embeddingBackfillScheduler: MemoryEmbeddingBackfillScheduler?,
+    private val transactionRunner: DatabaseTransactionRunner,
     private val appScope: AppScope,
     private val keywordTokenizer: MemoryKeywordTokenizer,
     private val memorySummaryRepository: MemorySummaryRepository? = null,
     private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
 ) {
+    internal constructor(
+        memoryDAO: MemoryDAO,
+        chatEpisodeDAO: ChatEpisodeDAO,
+        embeddingService: EmbeddingService,
+        embeddingCacheDAO: EmbeddingCacheDAO,
+        embeddingBackfillScheduler: MemoryEmbeddingBackfillScheduler,
+        database: AppDatabase,
+        appScope: AppScope,
+        keywordTokenizer: MemoryKeywordTokenizer,
+        memorySummaryRepository: MemorySummaryRepository? = null,
+        decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
+    ) : this(
+        memoryDAO = memoryDAO,
+        chatEpisodeDAO = chatEpisodeDAO,
+        embeddingService = EmbeddingServiceClientAdapter(embeddingService),
+        embeddingCacheDAO = embeddingCacheDAO,
+        embeddingBackfillScheduler = embeddingBackfillScheduler,
+        transactionRunner = RoomDatabaseTransactionRunner(database),
+        appScope = appScope,
+        keywordTokenizer = keywordTokenizer,
+        memorySummaryRepository = memorySummaryRepository,
+        decodedEmbeddingCache = decodedEmbeddingCache,
+    )
+
     constructor(
         memoryDAO: MemoryDAO,
         chatEpisodeDAO: ChatEpisodeDAO,
@@ -161,6 +259,26 @@ class MemoryRepository internal constructor(
         private const val PREVIEW_CORE_LIMIT = 6
         private const val PREVIEW_EPISODE_LIMIT = 6
         private const val PREVIEW_EPISODE_CONTENT_LIMIT = 240
+
+        internal fun createForTest(
+            memoryDAO: MemoryDAO,
+            chatEpisodeDAO: ChatEpisodeDAO,
+            embeddingCacheDAO: EmbeddingCacheDAO,
+            embeddingClient: MemoryEmbeddingClient,
+            transactionRunner: DatabaseTransactionRunner,
+            decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
+        ): MemoryRepository = MemoryRepository(
+            memoryDAO = memoryDAO,
+            chatEpisodeDAO = chatEpisodeDAO,
+            embeddingService = embeddingClient,
+            embeddingCacheDAO = embeddingCacheDAO,
+            embeddingBackfillScheduler = null,
+            transactionRunner = transactionRunner,
+            appScope = AppScope(),
+            keywordTokenizer = KeywordMemoryTokenizer(),
+            memorySummaryRepository = null,
+            decodedEmbeddingCache = decodedEmbeddingCache,
+        )
     }
 
     private suspend fun recordProjectSummaryChange(
@@ -1074,7 +1192,7 @@ class MemoryRepository internal constructor(
         val episodeIdsByAssistant = episodes
             .groupBy { it.assistantId }
             .mapValues { (_, values) -> values.map { it.id } }
-        database.withTransaction {
+        transactionRunner.runInTransaction {
             oldEpisodeCleanupBatches(episodeIds).forEach { ids ->
                 embeddingCacheDAO.deleteByMemoryIds(MemoryType.EPISODIC, ids)
                 chatEpisodeDAO.deleteEpisodesByIds(ids)
@@ -1165,7 +1283,7 @@ class MemoryRepository internal constructor(
                     includeEpisodes = includeEpisodes,
                 ) > 0
                 if (shouldEnqueue) {
-                    embeddingBackfillScheduler.enqueue(
+                    embeddingBackfillScheduler?.enqueue(
                         assistantId = assistantId,
                         includeCore = includeCore,
                         includeEpisodes = includeEpisodes,
@@ -1684,110 +1802,39 @@ class MemoryRepository internal constructor(
      * Only processes memories that:
      * - Have no embedding
      * - Have an embedding from a different model
-     * 
+     *
+     * Delegates to [embedMissingMemories] so both flows share mutex serialization,
+     * embedding cache preloading, batched HTTP requests, binary-split fallback,
+     * and chunk-level Room transactions.
+     *
      * @param assistantId The assistant ID to regenerate embeddings for
      * @return Pair of (successCount, failureCount)
      */
     suspend fun regenerateEmbeddings(
         assistantId: String,
-        onProgress: (Int, Int) -> Unit
-    ): Pair<Int, Int> {
-        val allMemories = memoryDAO.getMemoriesOfAssistant(assistantId)
-        val allEpisodes = chatEpisodeDAO.getEpisodesOfAssistant(assistantId)
-        
-        // Get current embedding model ID
-        val currentModelId = embeddingService.getEmbeddingModelId(assistantId)
-        
-        // Filter to only memories that need embedding
-        val memoriesNeedingEmbedding = allMemories.filter {
-            needsEmbeddingBackfill(it.content, it.embedding, it.embeddingModelId, currentModelId)
-        }
-        val episodesNeedingEmbedding = allEpisodes.filter {
-            needsEmbeddingBackfill(it.content, it.embedding, it.embeddingModelId, currentModelId)
-        }
-        
-        val total = memoriesNeedingEmbedding.size + episodesNeedingEmbedding.size
-        var current = 0
-        var successCount = 0
-        var failureCount = 0
-
-        onProgress(0, total)
-        if (total == 0) return 0 to 0
-
-        // Process Core Memories that need embedding
-        memoriesNeedingEmbedding.forEach { memory ->
-            current++
-            try {
-                val embedding = embeddingService.embed(
-                    text = memory.content,
-                    assistantId = assistantId,
-                    source = AIRequestSource.MEMORY_EMBEDDING,
-                )
-                val embeddingJson = JsonInstant.encodeToString(embedding)
-                // Store in entity for backward compatibility
-                memoryDAO.updateMemory(memory.copy(embedding = embeddingJson, embeddingModelId = currentModelId))
-                // Store in cache for model-based persistence
-                embeddingCacheDAO.insertEmbedding(
-                    EmbeddingCacheEntity(
-                        memoryId = memory.id,
-                        memoryType = MemoryType.CORE,
-                        modelId = currentModelId,
-                        embedding = embeddingJson
-                    )
-                )
-                decodedEmbeddingCache.put(MemoryType.CORE, memory.id, currentModelId, embedding)
-                successCount++
-            } catch (e: Exception) {
-                e.printStackTrace()
-                failureCount++
-            }
-            onProgress(current, total)
-        }
-
-        // Process Episodes that need embedding
-        episodesNeedingEmbedding.forEach { episode ->
-            current++
-            try {
-                val embedding = embeddingService.embed(
-                    text = episode.content,
-                    assistantId = assistantId,
-                    source = AIRequestSource.MEMORY_EMBEDDING,
-                )
-                val embeddingJson = JsonInstant.encodeToString(embedding)
-                // Store in entity for backward compatibility
-                chatEpisodeDAO.insertEpisode(episode.copy(embedding = embeddingJson, embeddingModelId = currentModelId))
-                // Store in cache for model-based persistence
-                embeddingCacheDAO.insertEmbedding(
-                    EmbeddingCacheEntity(
-                        memoryId = episode.id,
-                        memoryType = MemoryType.EPISODIC,
-                        modelId = currentModelId,
-                        embedding = embeddingJson
-                    )
-                )
-                decodedEmbeddingCache.put(MemoryType.EPISODIC, episode.id, currentModelId, embedding)
-                successCount++
-            } catch (e: Exception) {
-                e.printStackTrace()
-                failureCount++
-            }
-            onProgress(current, total)
-        }
-        
-        return successCount to failureCount
-    }
+        onProgress: (Int, Int) -> Unit,
+    ): Pair<Int, Int> = embedMissingMemories(
+        assistantId = assistantId,
+        includeCore = true,
+        includeEpisodes = true,
+        onProgress = onProgress,
+    )
 
     /**
      * Embed only memories that are missing embeddings or have wrong model.
-     * Called during consolidation to fix any gaps without regenerating everything.
-     * 
+     * Called during consolidation, background backfill, and user-initiated regeneration.
+     *
      * @param assistantId The assistant ID to fix embeddings for
+     * @param includeCore Whether to include core memories
+     * @param includeEpisodes Whether to include episodic memories
+     * @param onProgress Optional callback invoked with `(processed, total)` as work progresses
      * @return Pair of (successCount, failureCount)
      */
     suspend fun embedMissingMemories(
         assistantId: String,
         includeCore: Boolean = true,
         includeEpisodes: Boolean = true,
+        onProgress: ((Int, Int) -> Unit)? = null,
     ): Pair<Int, Int> = embeddingBackfillMutex.withLock {
         val memories = if (includeCore) memoryDAO.getMemoriesOfAssistant(assistantId) else emptyList()
         val episodes = if (includeEpisodes) chatEpisodeDAO.getEpisodesOfAssistant(assistantId) else emptyList()
@@ -1816,7 +1863,10 @@ class MemoryRepository internal constructor(
                 null
             }
         }
-        if (targets.isEmpty()) return@withLock 0 to 0
+
+        val total = targets.size
+        onProgress?.invoke(0, total)
+        if (total == 0) return@withLock 0 to 0
 
         val cachedEmbeddings = targets.groupBy { it.memoryType }
             .flatMap { (memoryType, typedTargets) ->
@@ -1828,47 +1878,63 @@ class MemoryRepository internal constructor(
             }
             .toMap()
 
+        var processed = 0
         var successCount = 0
         var failureCount = 0
 
-        suspend fun persist(
-            target: EmbeddingBackfillTarget,
-            embedding: List<Float>,
-            modelId: String,
-        ) {
-            val embeddingJson = JsonInstant.encodeToString(embedding)
+        suspend fun persistChunk(items: List<PendingBackfilledEmbedding>) {
+            if (items.isEmpty()) return
             runCatching {
-                persistBackfilledEmbedding(
-                    target = target,
-                    embeddingJson = embeddingJson,
-                    modelId = modelId,
-                )
-            }.onSuccess { persisted ->
-                if (persisted) {
-                    decodedEmbeddingCache.put(target.memoryType, target.id, modelId, embedding)
-                    successCount++
+                persistBackfilledEmbeddings(items)
+            }.onSuccess { persistedItems ->
+                persistedItems.forEach { item ->
+                    decodedEmbeddingCache.put(
+                        item.target.memoryType,
+                        item.target.id,
+                        item.modelId,
+                        item.embedding,
+                    )
                 }
+                successCount += persistedItems.size
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                failureCount++
+                failureCount += items.size
             }
         }
 
+        val cachedRestorations = mutableListOf<PendingBackfilledEmbedding>()
         val targetsNeedingRequest = mutableListOf<EmbeddingBackfillTarget>()
         targets.forEach { target ->
-            val cached = cachedEmbeddings[target.memoryType to target.id]
+            val cachedEntry = cachedEmbeddings[target.memoryType to target.id]
+            val cachedVector = cachedEntry
                 ?.embedding
                 ?.let { encoded ->
-                    runCatching { JsonInstant.decodeFromString<List<Float>>(encoded) }.getOrNull()
+                    runCatching { JsonInstant.decodeFromString<List<Float>>(encoded) }
+                        .getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
                 }
-            if (cached != null) {
-                persist(target, cached, currentModelId)
+            if (cachedEntry != null && cachedVector != null) {
+                cachedRestorations.add(
+                    PendingBackfilledEmbedding(
+                        target = target,
+                        embedding = cachedVector,
+                        embeddingJson = cachedEntry.embedding,
+                        modelId = currentModelId,
+                    )
+                )
             } else {
                 targetsNeedingRequest.add(target)
             }
         }
 
+        if (cachedRestorations.isNotEmpty()) {
+            persistChunk(cachedRestorations)
+            processed += cachedRestorations.size
+            onProgress?.invoke(processed, total)
+        }
+
         suspend fun requestAndPersist(chunk: List<EmbeddingBackfillTarget>) {
+            currentCoroutineContext().ensureActive()
             val batchResult = try {
                 embeddingService.embedBatch(
                     texts = chunk.map { it.content },
@@ -1887,13 +1953,23 @@ class MemoryRepository internal constructor(
                     requestAndPersist(chunk.subList(midpoint, chunk.size))
                 } else {
                     failureCount += chunk.size
+                    processed += chunk.size
+                    onProgress?.invoke(processed, total)
                 }
                 return
             }
 
-            chunk.zip(batchResult.embeddings).forEach { (target, embedding) ->
-                persist(target, embedding, batchResult.modelId)
+            val pendingItems = chunk.zip(batchResult.embeddings).map { (target, embedding) ->
+                PendingBackfilledEmbedding(
+                    target = target,
+                    embedding = embedding,
+                    embeddingJson = JsonInstant.encodeToString(embedding),
+                    modelId = batchResult.modelId,
+                )
             }
+            persistChunk(pendingItems)
+            processed += chunk.size
+            onProgress?.invoke(processed, total)
         }
 
         targetsNeedingRequest.chunked(EMBEDDING_BACKFILL_BATCH_SIZE).forEach { chunk ->
@@ -1903,42 +1979,50 @@ class MemoryRepository internal constructor(
         successCount to failureCount
     }
 
-    private suspend fun persistBackfilledEmbedding(
-        target: EmbeddingBackfillTarget,
-        embeddingJson: String,
-        modelId: String,
-    ): Boolean {
-        return database.withTransaction {
-            val updated = when (target.memoryType) {
-                MemoryType.CORE -> memoryDAO.updateEmbeddingIfContentMatches(
-                    id = target.id,
-                    expectedContent = target.content,
-                    expectedModelId = target.originalModelId,
-                    embedding = embeddingJson,
-                    modelId = modelId,
-                )
+    private suspend fun persistBackfilledEmbeddings(
+        items: List<PendingBackfilledEmbedding>,
+    ): List<PendingBackfilledEmbedding> {
+        if (items.isEmpty()) return emptyList()
+        return transactionRunner.runInTransaction {
+            val persistedItems = ArrayList<PendingBackfilledEmbedding>(items.size)
+            val cacheRows = ArrayList<EmbeddingCacheEntity>(items.size)
+            items.forEach { item ->
+                val target = item.target
+                val updated = when (target.memoryType) {
+                    MemoryType.CORE -> memoryDAO.updateEmbeddingIfContentMatches(
+                        id = target.id,
+                        expectedContent = target.content,
+                        expectedModelId = target.originalModelId,
+                        embedding = item.embeddingJson,
+                        modelId = item.modelId,
+                    )
 
-                MemoryType.EPISODIC -> chatEpisodeDAO.updateEmbeddingIfContentMatches(
-                    id = target.id,
-                    expectedContent = target.content,
-                    expectedModelId = target.originalModelId,
-                    embedding = embeddingJson,
-                    modelId = modelId,
-                )
+                    MemoryType.EPISODIC -> chatEpisodeDAO.updateEmbeddingIfContentMatches(
+                        id = target.id,
+                        expectedContent = target.content,
+                        expectedModelId = target.originalModelId,
+                        embedding = item.embeddingJson,
+                        modelId = item.modelId,
+                    )
 
-                else -> 0
+                    else -> 0
+                }
+                if (updated > 0) {
+                    persistedItems.add(item)
+                    cacheRows.add(
+                        EmbeddingCacheEntity(
+                            memoryId = target.id,
+                            memoryType = target.memoryType,
+                            modelId = item.modelId,
+                            embedding = item.embeddingJson,
+                        )
+                    )
+                }
             }
-            if (updated <= 0) return@withTransaction false
-
-            embeddingCacheDAO.insertEmbedding(
-                EmbeddingCacheEntity(
-                    memoryId = target.id,
-                    memoryType = target.memoryType,
-                    modelId = modelId,
-                    embedding = embeddingJson,
-                )
-            )
-            true
+            if (cacheRows.isNotEmpty()) {
+                embeddingCacheDAO.insertEmbeddings(cacheRows)
+            }
+            persistedItems
         }
     }
 
