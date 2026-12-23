@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -160,10 +162,10 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 )
             }
 
-            // General Settings Section
+            // Appearance & Display Section
             item {
                 SettingsGroup(
-                    title = stringResource(R.string.setting_page_general_settings)
+                    title = stringResource(R.string.setting_page_appearance_and_display)
                 ) {
                     SettingGroupItem(
                         title = stringResource(R.string.setting_page_display_setting),
@@ -171,12 +173,34 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         contentPadding = mainSettingItemPadding,
                         onClick = { navController.navigate(Screen.SettingDisplay) }
                     )
+                }
+            }
+
+            // Chat & Behavior Section
+            item {
+                SettingsGroup(
+                    title = stringResource(R.string.setting_page_chat_and_behavior)
+                ) {
                     SettingGroupItem(
                         title = stringResource(R.string.setting_page_advanced_settings),
                         icon = { Icon(Icons.Rounded.Settings, null, modifier = Modifier.size(20.dp)) },
                         contentPadding = mainSettingItemPadding,
                         onClick = { navController.navigate(Screen.SettingAdvanced) }
                     )
+                    SettingGroupItem(
+                        title = stringResource(R.string.setting_display_page_rp_optimizations_title),
+                        icon = { Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(20.dp)) },
+                        contentPadding = mainSettingItemPadding,
+                        onClick = { navController.navigate(Screen.SettingRpOptimizations) }
+                    )
+                }
+            }
+
+            // Assistants & Extensions Section
+            item {
+                SettingsGroup(
+                    title = stringResource(R.string.setting_page_assistants_and_extensions)
+                ) {
                     SettingGroupItem(
                         title = stringResource(R.string.setting_page_assistant),
                         icon = { Icon(Icons.Rounded.Group, null, modifier = Modifier.size(20.dp)) },
@@ -188,6 +212,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         icon = { Icon(Icons.Rounded.Extension, null, modifier = Modifier.size(20.dp)) },
                         contentPadding = mainSettingItemPadding,
                         onClick = { navController.navigate(Screen.Extensions) }
+                    )
+                    SettingGroupItem(
+                        title = stringResource(R.string.setting_page_mcp),
+                        icon = { Icon(Icons.Rounded.Code, null, modifier = Modifier.size(20.dp)) },
+                        contentPadding = mainSettingItemPadding,
+                        onClick = { navController.navigate(Screen.SettingMcp) }
                     )
                 }
             }
@@ -212,6 +242,13 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     )
 
                     SettingGroupItem(
+                        title = stringResource(R.string.setting_page_media),
+                        icon = { Icon(Icons.Rounded.Image, null, modifier = Modifier.size(20.dp)) },
+                        contentPadding = mainSettingItemPadding,
+                        onClick = { navController.navigate(Screen.SettingMedia) }
+                    )
+
+                    SettingGroupItem(
                         title = stringResource(R.string.setting_page_search_service),
                         icon = { Icon(Icons.Rounded.Public, null, modifier = Modifier.size(20.dp)) },
                         contentPadding = mainSettingItemPadding,
@@ -223,13 +260,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         icon = { Icon(Icons.Rounded.RecordVoiceOver, null, modifier = Modifier.size(20.dp)) },
                         contentPadding = mainSettingItemPadding,
                         onClick = { navController.navigate(Screen.SettingTTS) }
-                    )
-
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_page_mcp),
-                        icon = { Icon(Icons.Rounded.Code, null, modifier = Modifier.size(20.dp)) },
-                        contentPadding = mainSettingItemPadding,
-                        onClick = { navController.navigate(Screen.SettingMcp) }
                     )
 
                     SettingGroupItem(
@@ -248,10 +278,10 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-            // Data Section
+            // Data & About Section
             item {
                 SettingsGroup(
-                    title = stringResource(R.string.setting_page_data_settings)
+                    title = stringResource(R.string.setting_page_data_and_about)
                 ) {
                     SettingGroupItem(
                         title = stringResource(R.string.setting_page_data_backup),
@@ -265,21 +295,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         contentPadding = mainSettingItemPadding,
                         onClick = { navController.navigate(Screen.StorageManager) }
                     )
-                }
-            }
-
-            // About Section
-            item {
-                SettingsGroup(
-                    title = stringResource(R.string.setting_page_about)
-                ) {
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_page_about),
-                        icon = { Icon(Icons.Rounded.Info, null, modifier = Modifier.size(20.dp)) },
-                        contentPadding = mainSettingItemPadding,
-                        onClick = { navController.navigate(Screen.SettingAbout) }
-                    )
-                    
                     SettingGroupItem(
                         title = stringResource(R.string.developer_page_tab_request_logs),
                         icon = { Icon(Icons.Rounded.History, null, modifier = Modifier.size(20.dp)) },
@@ -287,6 +302,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         onClick = {
                             navController.navigate(Screen.RequestLogs)
                         }
+                    )
+                    SettingGroupItem(
+                        title = stringResource(R.string.setting_page_about),
+                        icon = { Icon(Icons.Rounded.Info, null, modifier = Modifier.size(20.dp)) },
+                        contentPadding = mainSettingItemPadding,
+                        onClick = { navController.navigate(Screen.SettingAbout) }
                     )
                 }
             }

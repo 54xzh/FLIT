@@ -3108,4 +3108,10 @@
   <string name="generation_aborted_malformed_tool_call">模型中斷了工具呼叫（%1$s），請重試</string>
   <string name="generation_blocked_safety">回覆已被模型安全策略攔截（%1$s）</string>
   <string name="generation_blocked_recitation">回覆因版權或引用限制被中止（%1$s）</string>
+  <string name="setting_page_appearance_and_display">外觀與顯示</string>
+  <string name="setting_page_chat_and_behavior">聊天與行為</string>
+  <string name="setting_page_assistants_and_extensions">助手與擴充功能</string>
+  <string name="setting_page_data_and_about">資料與關於</string>
+  <string name="setting_advanced_page_behavior_title">啟動與通知</string>
+  <string name="menu_page_image_generation_legacy">圖片生成（舊版）</string>
 </resources>

@@ -1,23 +1,15 @@
 package me.rerere.rikkahub.ui.pages.setting
 
-import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.LargeTopAppBar
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import me.rerere.rikkahub.ui.components.ui.HapticSwitch
@@ -30,7 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -38,45 +29,23 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.AppLanguage
 import me.rerere.rikkahub.data.datastore.DisplaySetting
-import me.rerere.rikkahub.data.datastore.KeepAliveMode
 import me.rerere.rikkahub.data.datastore.MessageInputStyle
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.nav.OneUITopAppBar
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.ui.Select
-import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
-import me.rerere.rikkahub.ui.components.ui.permission.PermissionNotification
-import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
-import me.rerere.rikkahub.ui.hooks.rememberAmoledDarkMode
 import me.rerere.rikkahub.ui.hooks.rememberColorMode
-import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceBoolean
 import me.rerere.rikkahub.ui.theme.ColorMode
 import me.rerere.rikkahub.ui.pages.setting.components.PresetThemeButtonGroup
 import me.rerere.rikkahub.ui.pages.setting.components.SettingsGroup
 import me.rerere.rikkahub.ui.pages.setting.components.SettingGroupItem
 import me.rerere.rikkahub.utils.applyAppLanguage
-import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
-
-private enum class LiveUpdateUiOption {
-    OFF,
-    DEFAULT,
-    COMPATIBILITY,
-}
-
-private fun DisplaySetting.toLiveUpdateUiOption(): LiveUpdateUiOption {
-    return when {
-        enableLiveUpdate -> LiveUpdateUiOption.DEFAULT
-        enableKeepAliveNotification -> LiveUpdateUiOption.COMPATIBILITY
-        else -> LiveUpdateUiOption.OFF
-    }
-}
 
 @Composable
 fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
-    var amoledDarkMode by rememberAmoledDarkMode()
     val navController = me.rerere.rikkahub.ui.context.LocalNavController.current
 
     fun updateDisplaySetting(setting: DisplaySetting) {
@@ -90,13 +59,6 @@ fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val lazyListState = rememberLazyListState()
-
-    val permissionState = rememberPermissionState(
-        permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setOf(
-            PermissionNotification
-        ) else emptySet(),
-    )
-    PermissionManager(permissionState = permissionState)
 
     Scaffold(
         topBar = {
@@ -160,31 +122,6 @@ fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
                         subtitle = stringResource(R.string.setting_display_page_fonts_desc),
                         onClick = { navController.navigate(me.rerere.rikkahub.Screen.SettingFonts) }
                     )
-                }
-            }
-
-            if (!settings.dynamicColor) {
-                item {
-                    PresetThemeButtonGroup(
-                        themeId = settings.themeId,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        onChangeTheme = {
-                            vm.updateSettings(settings.copy(themeId = it))
-                        }
-                    )
-                }
-            }
-
-
-            // Basic Settings
-            item {
-                var createNewConversationOnStart by rememberSharedPreferenceBoolean(
-                    "create_new_conversation_on_start",
-                    true
-                )
-                SettingsGroup(
-                    title = stringResource(R.string.setting_page_basic_settings)
-                ) {
                     SettingGroupItem(
                         title = stringResource(R.string.setting_display_page_language_title),
                         subtitle = stringResource(R.string.setting_display_page_language_desc),
@@ -210,102 +147,16 @@ fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
                             )
                         }
                     )
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_create_new_conversation_on_start_title),
-                        subtitle = stringResource(R.string.setting_display_page_create_new_conversation_on_start_desc),
-                        trailing = {
-                            HapticSwitch(
-                                checked = createNewConversationOnStart,
-                                onCheckedChange = {
-                                    createNewConversationOnStart = it
-                                }
-                            )
-                        }
-                    )
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_notification_message_generated),
-                        subtitle = stringResource(R.string.setting_display_page_notification_message_generated_desc),
-                        trailing = {
-                            HapticSwitch(
-                                checked = displaySetting.enableNotificationOnMessageGeneration,
-                                onCheckedChange = {
-                                    if (it && !permissionState.allPermissionsGranted) {
-                                        permissionState.requestPermissions()
-                                    }
-                                    updateDisplaySetting(displaySetting.copy(enableNotificationOnMessageGeneration = it))
-                                }
-                            )
-                        }
-                    )
-                    if (displaySetting.enableNotificationOnMessageGeneration) {
-                        SettingGroupItem(
-                            title = stringResource(R.string.setting_display_page_notification_live_update),
-                            subtitle = stringResource(R.string.setting_display_page_notification_live_update_desc),
-                            trailing = {
-                                val options = remember { LiveUpdateUiOption.entries.toList() }
-                                val selected = remember(displaySetting) { displaySetting.toLiveUpdateUiOption() }
-                                Select(
-                                    options = options,
-                                    selectedOption = selected,
-                                    onOptionSelected = { option ->
-                                        when (option) {
-                                            LiveUpdateUiOption.OFF -> updateDisplaySetting(
-                                                displaySetting.copy(
-                                                    enableLiveUpdate = false,
-                                                    enableKeepAliveNotification = false,
-                                                    keepAliveMode = KeepAliveMode.ALWAYS
-                                                )
-                                            )
+                }
+            }
 
-                                            LiveUpdateUiOption.DEFAULT -> {
-                                                if (!permissionState.allPermissionsGranted) {
-                                                    permissionState.requestPermissions()
-                                                }
-                                                updateDisplaySetting(
-                                                    displaySetting.copy(
-                                                        enableLiveUpdate = true,
-                                                        enableKeepAliveNotification = false,
-                                                        keepAliveMode = KeepAliveMode.ALWAYS
-                                                    )
-                                                )
-                                            }
-
-                                            LiveUpdateUiOption.COMPATIBILITY -> {
-                                                if (!permissionState.allPermissionsGranted) {
-                                                    permissionState.requestPermissions()
-                                                }
-                                                updateDisplaySetting(
-                                                    displaySetting.copy(
-                                                        enableLiveUpdate = false,
-                                                        enableKeepAliveNotification = true,
-                                                        keepAliveMode = KeepAliveMode.GENERATION
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    },
-                                    optionToString = { option ->
-                                        when (option) {
-                                            LiveUpdateUiOption.OFF -> stringResource(R.string.setting_live_update_mode_off)
-                                            LiveUpdateUiOption.DEFAULT -> stringResource(R.string.setting_live_update_mode_default)
-                                            LiveUpdateUiOption.COMPATIBILITY -> stringResource(R.string.setting_live_update_mode_compatibility)
-                                        }
-                                    },
-                                    modifier = Modifier.widthIn(min = 64.dp, max = 120.dp)
-                                )
-                            }
-                        )
-                    }
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_check_updates_title),
-                        subtitle = stringResource(R.string.setting_display_page_check_updates_desc),
-                        trailing = {
-                            HapticSwitch(
-                                checked = displaySetting.checkForUpdates,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(checkForUpdates = it))
-                                }
-                            )
+            if (!settings.dynamicColor) {
+                item {
+                    PresetThemeButtonGroup(
+                        themeId = settings.themeId,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        onChangeTheme = {
+                            vm.updateSettings(settings.copy(themeId = it))
                         }
                     )
                 }
@@ -529,58 +380,6 @@ fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-            // Haptics Settings
-            item {
-                SettingsGroup(
-                    title = stringResource(R.string.setting_display_page_section_haptics)
-                ) {
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_title),
-                        subtitle = stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_desc),
-                        trailing = {
-                            HapticSwitch(
-                                checked = displaySetting.enableMessageGenerationHapticEffect,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableMessageGenerationHapticEffect = it))
-                                }
-                            )
-                        }
-                    )
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_ui_haptics_title),
-                        subtitle = stringResource(R.string.setting_display_page_ui_haptics_desc),
-                        trailing = {
-                            HapticSwitch(
-                                checked = displaySetting.enableUIHaptics,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableUIHaptics = it))
-                                }
-                            )
-                        }
-                    )
-                }
-            }
-
-            // Media Settings
-            item {
-                SettingsGroup(
-                    title = stringResource(R.string.setting_display_page_section_media)
-                ) {
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_skip_crop_image_title),
-                        subtitle = stringResource(R.string.setting_display_page_skip_crop_image_desc),
-                        trailing = {
-                            HapticSwitch(
-                                checked = displaySetting.skipCropImage,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(skipCropImage = it))
-                                }
-                            )
-                        }
-                    )
-                }
-            }
-
             // Code Blocks Settings
             item {
                 SettingsGroup(
@@ -609,19 +408,6 @@ fun SettingDisplayPage(vm: SettingVM = koinViewModel()) {
                                 }
                             )
                         }
-                    )
-                }
-            }
-
-            // Advanced Settings (RP Optimizations & Font Size)
-            item {
-                SettingsGroup(
-                    title = stringResource(R.string.setting_display_page_section_advanced)
-                ) {
-                    SettingGroupItem(
-                        title = stringResource(R.string.setting_display_page_rp_optimizations_title),
-                        subtitle = stringResource(R.string.setting_display_page_rp_optimizations_desc),
-                        onClick = { navController.navigate(me.rerere.rikkahub.Screen.SettingRpOptimizations) }
                     )
                 }
             }

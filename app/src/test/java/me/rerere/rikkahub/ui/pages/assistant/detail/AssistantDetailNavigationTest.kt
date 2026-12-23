@@ -59,11 +59,12 @@ class AssistantDetailNavigationTest {
                                 assistant = assistant,
                                 startRoute = startRoute,
                                 navController = nested,
-                                homeContent = { onProfile, onModel, onPrompts, onContext, onTools, onMemory, onUi, onAdvanced ->
+                                homeContent = { onProfile, onModel, onPrompts, onContext, onLorebooks, onTools, onMemory, onUi, onAdvanced ->
                                     Column {
                                         Text("Home Screen")
                                         Button(onClick = onProfile) { Text("Open Profile") }
                                         Button(onClick = onContext) { Text("Open Context") }
+                                        Button(onClick = onLorebooks) { Text("Open Home Lorebooks") }
                                         Button(onClick = onModel) { Text("Open Model") }
                                         Button(onClick = onPrompts) { Text("Open Prompts") }
                                         Button(onClick = onTools) { Text("Open Tools") }
@@ -155,6 +156,21 @@ class AssistantDetailNavigationTest {
         tapBackButton()
         assertEquals("assistant_list", rootNavController.currentDestination?.route)
         compose.onNodeWithText("Assistant List").assertIsDisplayed()
+    }
+
+    @Test
+    fun `direct lorebooks navigation from home pops back to home`() {
+        setDetailContent()
+
+        compose.onNodeWithText("Open Home Lorebooks").performClick()
+        compose.waitForIdle()
+        assertEquals(AssistantDetailRoutes.LOREBOOKS, nestedNavController.currentDestination?.route)
+        compose.onNodeWithText("Lorebooks").assertIsDisplayed()
+
+        tapBackButton()
+        assertEquals("assistant_detail", rootNavController.currentDestination?.route)
+        assertEquals(AssistantDetailRoutes.HOME, nestedNavController.currentDestination?.route)
+        compose.onNodeWithText("Home Screen").assertIsDisplayed()
     }
 
     @Test

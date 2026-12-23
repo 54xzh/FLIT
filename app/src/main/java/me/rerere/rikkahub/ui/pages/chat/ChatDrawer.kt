@@ -56,8 +56,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Group
-import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Edit
 import me.rerere.common.android.appTempFolder
@@ -485,10 +485,13 @@ fun ChatDrawerContent(
 
                 DrawerAction(
                     icon = {
-                        Icon(Icons.Rounded.Home, contentDescription = stringResource(R.string.menu))
+                        Icon(
+                            Icons.Rounded.Build,
+                            contentDescription = stringResource(R.string.menu_page_tools_section_title)
+                        )
                     },
                     label = {
-                        Text(stringResource(R.string.menu))
+                        Text(stringResource(R.string.menu_page_tools_section_title))
                     },
                     onClick = {
                         navController.navigate(Screen.Menu)
