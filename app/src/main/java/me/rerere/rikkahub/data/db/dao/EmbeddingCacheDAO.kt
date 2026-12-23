@@ -27,6 +27,12 @@ interface EmbeddingCacheDAO {
      */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertEmbedding(embedding: EmbeddingCacheEntity)
+
+    /**
+     * Batch insert or replace embeddings in the cache.
+     */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertEmbeddings(embeddings: List<EmbeddingCacheEntity>)
     
     /**
      * Check if an embedding exists for a specific memory and model.
