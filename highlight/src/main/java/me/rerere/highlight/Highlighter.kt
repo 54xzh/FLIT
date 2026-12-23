@@ -2,7 +2,6 @@ package me.rerere.highlight
 
 import android.content.Context
 import com.whl.quickjs.android.QuickJSLoader
-import com.whl.quickjs.wrapper.QuickJSArray
 import com.whl.quickjs.wrapper.QuickJSContext
 import com.whl.quickjs.wrapper.QuickJSObject
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -51,11 +50,12 @@ class Highlighter(ctx: Context) {
     private val context: QuickJSContext by lazy {
         QuickJSContext.create().also {
             it.evaluate(script)
+            it.evaluate(HIGHLIGHT_JSON_WRAPPER)
         }
     }
 
     private val highlightFn by lazy {
-        context.globalObject.getJSFunction("highlight")
+        context.globalObject.getJSFunction("highlightJson")
     }
 
     // 移除已知为流式中间态的缓存条目（键不存在时为空操作）
@@ -71,6 +71,9 @@ class Highlighter(ctx: Context) {
      * @param cacheable 编辑器逐键高亮等一次性场景传 false，避免把大量瞬时文本挤进缓存
      */
     suspend fun highlight(code: String, language: String, cacheable: Boolean = true): List<HighlightToken> {
+        if (code.isEmpty()) {
+            return emptyList()
+        }
         val cacheKey = cacheKey(code, language)
         if (cacheable) {
             resultCache.get(cacheKey)?.let { return it }
@@ -79,34 +82,19 @@ class Highlighter(ctx: Context) {
             executor.submit {
                 runCatching {
                     val result = highlightFn.call(code, language)
-                    require(result is QuickJSArray) {
-                        "highlight result must be an array"
-                    }
-                    val tokens = arrayListOf<HighlightToken>()
-                    for (i in 0 until result.length()) {
-                        when (val element = result[i]) {
-                            is String -> tokens.add(
-                                HighlightToken.Plain(
-                                    content = element,
-                                )
-                            )
-
-                            is QuickJSObject -> {
-                                val json = element.stringify()
-                                val token = format.decodeFromString<HighlightToken.Token>(
-                                    HighlightTokenSerializer, json
-                                )
-                                tokens.add(token)
-                            }
-
-                            else -> error("Unknown type: ${element::class.java.name}")
+                    if (result !is String) {
+                        if (result is QuickJSObject) {
+                            result.release()
                         }
+                        throw IllegalArgumentException("highlight result must be a JSON string")
                     }
-                    result.release()
+                    val tokens = decodeHighlightTokens(result)
                     if (cacheable) {
                         resultCache.put(cacheKey, tokens)
                     }
-                    continuation.resume(tokens)
+                    if (continuation.isActive) {
+                        continuation.resume(tokens)
+                    }
                 }.onFailure {
                     it.printStackTrace()
                     if (continuation.isActive) {
@@ -122,10 +110,459 @@ class Highlighter(ctx: Context) {
     }
 }
 
+private const val HIGHLIGHT_JSON_WRAPPER = """
+function highlightJson(code, lang) {
+  const tokens = highlight(code, lang);
+  if (!Array.isArray(tokens)) {
+    throw new Error("highlight result must be an array");
+  }
+  return JSON.stringify(tokens);
+}
+"""
+
 private val format by lazy {
     Json {
         ignoreUnknownKeys = true
-        prettyPrint = true
+    }
+}
+
+internal fun decodeHighlightTokens(json: String): List<HighlightToken> =
+    HighlightTokenJsonParser(json).parseTopLevelArray()
+
+private class HighlightTokenJsonParser(private val json: String) {
+    private val len = json.length
+    private var pos = 0
+    private val stringBuffer = StringBuilder()
+
+    fun parseTopLevelArray(): List<HighlightToken> {
+        skipWhitespace()
+        expectChar('[')
+        skipWhitespace()
+        if (pos < len && json[pos] == ']') {
+            pos++
+            skipWhitespace()
+            ensureEnd()
+            return emptyList()
+        }
+
+        val tokens = ArrayList<HighlightToken>()
+        while (true) {
+            skipWhitespace()
+            when (peekChar()) {
+                '"' -> tokens.add(HighlightToken.Plain(content = parseString()))
+                '{' -> tokens.add(parseTokenObject(depth = 1))
+                else -> fail("Unexpected token element at index $pos")
+            }
+            skipWhitespace()
+            when (peekChar()) {
+                ',' -> pos++
+                ']' -> {
+                    pos++
+                    break
+                }
+                else -> fail("Expected ',' or ']' at index $pos")
+            }
+        }
+        skipWhitespace()
+        ensureEnd()
+        return tokens
+    }
+
+    private fun parseTokenObject(depth: Int): HighlightToken.Token {
+        checkDepth(depth)
+        expectChar('{')
+        skipWhitespace()
+
+        var type: String? = null
+        var length: Int? = null
+        var stringContent: String? = null
+        var nestedParts: ArrayList<Any>? = null
+
+        if (pos < len && json[pos] == '}') {
+            pos++
+        } else {
+            while (true) {
+                skipWhitespace()
+                val key = parseString()
+                skipWhitespace()
+                expectChar(':')
+                skipWhitespace()
+
+                when (key) {
+                    "type" -> type = parseString()
+                    "length" -> length = parseInt()
+                    "content" -> {
+                        when (peekChar()) {
+                            '"' -> {
+                                stringContent = parseString()
+                                nestedParts = null
+                            }
+                            '[' -> {
+                                nestedParts = parseNestedContentArray(depth + 1)
+                                stringContent = null
+                            }
+                            else -> fail("Unknown content type at index $pos")
+                        }
+                    }
+                    else -> skipValue(depth + 1)
+                }
+
+                skipWhitespace()
+                when (peekChar()) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        break
+                    }
+                    else -> fail("Expected ',' or '}' at index $pos")
+                }
+            }
+        }
+
+        val resolvedType = type ?: error("Missing type field in HighlightToken.Token")
+        val resolvedLength = length ?: error("Missing length field in HighlightToken.Token")
+
+        stringContent?.let {
+            return HighlightToken.Token.StringContent(
+                content = it,
+                type = resolvedType,
+                length = resolvedLength,
+            )
+        }
+
+        val rawParts = nestedParts ?: error("Missing content field in HighlightToken.Token")
+        val nestedContent = ArrayList<HighlightToken.Token>(rawParts.size)
+        for (i in 0 until rawParts.size) {
+            when (val part = rawParts[i]) {
+                is String -> nestedContent.add(
+                    HighlightToken.Token.StringContent(
+                        content = part,
+                        type = resolvedType,
+                        length = resolvedLength,
+                    )
+                )
+                is HighlightToken.Token -> nestedContent.add(part)
+            }
+        }
+        return HighlightToken.Token.Nested(
+            content = nestedContent,
+            type = resolvedType,
+            length = resolvedLength,
+        )
+    }
+
+    private fun parseNestedContentArray(depth: Int): ArrayList<Any> {
+        checkDepth(depth)
+        expectChar('[')
+        skipWhitespace()
+
+        val parts = ArrayList<Any>()
+        if (pos < len && json[pos] == ']') {
+            pos++
+            return parts
+        }
+
+        while (true) {
+            skipWhitespace()
+            when (peekChar()) {
+                '"' -> parts.add(parseString())
+                '{' -> parts.add(parseTokenObject(depth + 1))
+                else -> fail("Unknown content part type at index $pos")
+            }
+            skipWhitespace()
+            when (peekChar()) {
+                ',' -> pos++
+                ']' -> {
+                    pos++
+                    break
+                }
+                else -> fail("Expected ',' or ']' at index $pos")
+            }
+        }
+        return parts
+    }
+
+    private fun parseString(): String {
+        expectChar('"')
+        val start = pos
+        while (pos < len) {
+            val c = json[pos]
+            if (c == '"') {
+                val result = json.substring(start, pos)
+                pos++
+                return result
+            }
+            if (c == '\\') {
+                break
+            }
+            if (c < '\u0020') {
+                fail("Unescaped control character in string at index $pos")
+            }
+            pos++
+        }
+        if (pos >= len) {
+            fail("Unterminated string")
+        }
+
+        stringBuffer.setLength(0)
+        stringBuffer.append(json, start, pos)
+        while (pos < len) {
+            val c = json[pos++]
+            when (c) {
+                '"' -> return stringBuffer.toString()
+                '\\' -> {
+                    if (pos >= len) {
+                        fail("Unterminated escape sequence")
+                    }
+                    when (val esc = json[pos++]) {
+                        '"', '\\', '/' -> stringBuffer.append(esc)
+                        'b' -> stringBuffer.append('\b')
+                        'f' -> stringBuffer.append('\u000C')
+                        'n' -> stringBuffer.append('\n')
+                        'r' -> stringBuffer.append('\r')
+                        't' -> stringBuffer.append('\t')
+                        'u' -> stringBuffer.append(parseUnicodeEscape())
+                        else -> fail("Invalid escape character '\\$esc' at index ${pos - 1}")
+                    }
+                }
+                else -> {
+                    if (c < '\u0020') {
+                        fail("Unescaped control character in string at index ${pos - 1}")
+                    }
+                    stringBuffer.append(c)
+                }
+            }
+        }
+        fail("Unterminated string")
+    }
+
+    private fun parseUnicodeEscape(): Char {
+        if (pos + 4 > len) {
+            fail("Truncated unicode escape at index $pos")
+        }
+        var code = 0
+        for (i in 0 until 4) {
+            val digit = hexDigitValue(json[pos++])
+            if (digit < 0) {
+                fail("Invalid hex digit in unicode escape at index ${pos - 1}")
+            }
+            code = (code shl 4) or digit
+        }
+        return code.toChar()
+    }
+
+    private fun parseInt(): Int {
+        if (pos >= len) {
+            fail("Unexpected end of JSON while reading integer")
+        }
+        val negative = json[pos] == '-'
+        if (negative) {
+            pos++
+        }
+        if (pos >= len || json[pos] !in '0'..'9') {
+            fail("Expected integer at index $pos")
+        }
+        if (json[pos] == '0' && pos + 1 < len && json[pos + 1] in '0'..'9') {
+            fail("Leading zeros are not allowed in JSON numbers at index $pos")
+        }
+        var value = 0L
+        while (pos < len && json[pos] in '0'..'9') {
+            value = value * 10 + (json[pos] - '0')
+            if ((!negative && value > Int.MAX_VALUE) || (negative && -value < Int.MIN_VALUE)) {
+                fail("Integer overflow at index $pos")
+            }
+            pos++
+        }
+        if (pos < len && (json[pos] == '.' || json[pos] == 'e' || json[pos] == 'E')) {
+            fail("Expected integer, found floating-point number at index $pos")
+        }
+        return if (negative) (-value).toInt() else value.toInt()
+    }
+
+    private fun skipValue(depth: Int) {
+        checkDepth(depth)
+        skipWhitespace()
+        when (peekChar()) {
+            '"' -> skipString()
+            '{' -> skipObject(depth + 1)
+            '[' -> skipArray(depth + 1)
+            't' -> expectLiteral("true")
+            'f' -> expectLiteral("false")
+            'n' -> expectLiteral("null")
+            '-', in '0'..'9' -> skipNumber()
+            else -> fail("Unexpected JSON value at index $pos")
+        }
+    }
+
+    private fun skipString() {
+        expectChar('"')
+        while (pos < len) {
+            val c = json[pos++]
+            when (c) {
+                '"' -> return
+                '\\' -> {
+                    if (pos >= len) {
+                        fail("Unterminated escape sequence")
+                    }
+                    when (val esc = json[pos++]) {
+                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> Unit
+                        'u' -> parseUnicodeEscape()
+                        else -> fail("Invalid escape character '\\$esc' at index ${pos - 1}")
+                    }
+                }
+                else -> {
+                    if (c < '\u0020') {
+                        fail("Unescaped control character in string at index ${pos - 1}")
+                    }
+                }
+            }
+        }
+        fail("Unterminated string")
+    }
+
+    private fun skipObject(depth: Int) {
+        checkDepth(depth)
+        expectChar('{')
+        skipWhitespace()
+        if (pos < len && json[pos] == '}') {
+            pos++
+            return
+        }
+        while (true) {
+            skipWhitespace()
+            skipString()
+            skipWhitespace()
+            expectChar(':')
+            skipValue(depth + 1)
+            skipWhitespace()
+            when (peekChar()) {
+                ',' -> pos++
+                '}' -> {
+                    pos++
+                    return
+                }
+                else -> fail("Expected ',' or '}' at index $pos")
+            }
+        }
+    }
+
+    private fun skipArray(depth: Int) {
+        checkDepth(depth)
+        expectChar('[')
+        skipWhitespace()
+        if (pos < len && json[pos] == ']') {
+            pos++
+            return
+        }
+        while (true) {
+            skipValue(depth + 1)
+            skipWhitespace()
+            when (peekChar()) {
+                ',' -> pos++
+                ']' -> {
+                    pos++
+                    return
+                }
+                else -> fail("Expected ',' or ']' at index $pos")
+            }
+        }
+    }
+
+    private fun skipNumber() {
+        if (pos < len && json[pos] == '-') {
+            pos++
+        }
+        if (pos >= len || json[pos] !in '0'..'9') {
+            fail("Invalid number at index $pos")
+        }
+        if (json[pos] == '0') {
+            pos++
+            if (pos < len && json[pos] in '0'..'9') {
+                fail("Leading zeros are not allowed in JSON numbers at index $pos")
+            }
+        } else {
+            while (pos < len && json[pos] in '0'..'9') {
+                pos++
+            }
+        }
+        if (pos < len && json[pos] == '.') {
+            pos++
+            if (pos >= len || json[pos] !in '0'..'9') {
+                fail("Expected digit after decimal point at index $pos")
+            }
+            while (pos < len && json[pos] in '0'..'9') {
+                pos++
+            }
+        }
+        if (pos < len && (json[pos] == 'e' || json[pos] == 'E')) {
+            pos++
+            if (pos < len && (json[pos] == '+' || json[pos] == '-')) {
+                pos++
+            }
+            if (pos >= len || json[pos] !in '0'..'9') {
+                fail("Expected digit in exponent at index $pos")
+            }
+            while (pos < len && json[pos] in '0'..'9') {
+                pos++
+            }
+        }
+    }
+
+    private fun expectLiteral(literal: String) {
+        if (!json.regionMatches(pos, literal, 0, literal.length)) {
+            fail("Expected '$literal' at index $pos")
+        }
+        pos += literal.length
+    }
+
+    private fun skipWhitespace() {
+        while (pos < len) {
+            when (json[pos]) {
+                ' ', '\t', '\n', '\r' -> pos++
+                else -> return
+            }
+        }
+    }
+
+    private fun peekChar(): Char {
+        if (pos >= len) {
+            fail("Unexpected end of JSON")
+        }
+        return json[pos]
+    }
+
+    private fun expectChar(expected: Char) {
+        if (pos >= len || json[pos] != expected) {
+            fail("Expected '$expected' at index $pos")
+        }
+        pos++
+    }
+
+    private fun ensureEnd() {
+        if (pos != len) {
+            fail("Unexpected trailing character '${json[pos]}' at index $pos")
+        }
+    }
+
+    private fun checkDepth(depth: Int) {
+        if (depth > MAX_DEPTH) {
+            fail("Maximum JSON nesting depth ($MAX_DEPTH) exceeded")
+        }
+    }
+
+    private fun hexDigitValue(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        in 'a'..'f' -> c - 'a' + 10
+        in 'A'..'F' -> c - 'A' + 10
+        else -> -1
+    }
+
+    private fun fail(message: String): Nothing {
+        throw IllegalArgumentException(message)
+    }
+
+    private companion object {
+        const val MAX_DEPTH = 256
     }
 }
 
