@@ -32,6 +32,9 @@ interface ToolResultArchiveDao {
     @Query("SELECT id FROM tool_result_archive WHERE conversation_id = :conversationId")
     suspend fun getIdsByConversationId(conversationId: String): List<Int>
 
+    @Query("SELECT tool_call_id FROM tool_result_archive WHERE conversation_id = :conversationId")
+    suspend fun getToolCallIdsByConversationId(conversationId: String): List<String>
+
     @Query(
         """
         SELECT * FROM tool_result_archive

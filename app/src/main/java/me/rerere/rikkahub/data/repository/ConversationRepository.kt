@@ -74,6 +74,7 @@ class ConversationRepository(
     private val usageStatsDAO: UsageStatsDAO,
     private val memorySummaryRepository: MemorySummaryRepository? = null,
     private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
+    private val toolResultArchiveRepository: ToolResultArchiveRepository? = null,
 ) {
     private val conversationWriteMutex = Mutex()
     private val unavailableWorkspaceOverrideIds = ConcurrentHashMap.newKeySet<String>()
@@ -472,6 +473,7 @@ class ConversationRepository(
 
         val toolResultIds = toolResultArchiveDao.getIdsByConversationId(conversation.id.toString())
         toolResultArchiveDao.deleteByConversationId(conversation.id.toString())
+        toolResultArchiveRepository?.invalidateConversationCache(conversation.id.toString())
         if (toolResultIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
             decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
@@ -513,6 +515,7 @@ class ConversationRepository(
 
         val toolResultIds = toolResultArchiveDao.getIdsByConversationId(conversationId)
         toolResultArchiveDao.deleteByConversationId(conversationId)
+        toolResultArchiveRepository?.invalidateConversationCache(conversationId)
         if (toolResultIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
             decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
