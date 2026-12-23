@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -66,19 +67,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.nav.OneUITopAppBar
 import me.rerere.rikkahub.ui.components.ui.FormItem
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
-import me.rerere.rikkahub.ui.components.nav.OneUITopAppBar
-import me.rerere.rikkahub.ui.components.ui.FormItem
 import me.rerere.rikkahub.ui.components.ui.HapticSwitch
 import me.rerere.rikkahub.ui.components.ui.ItemPosition
 import me.rerere.rikkahub.ui.components.ui.PhysicsSwipeToDelete
@@ -86,6 +87,7 @@ import me.rerere.rikkahub.ui.components.ui.ToastAction
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.HapticPattern
+import me.rerere.rikkahub.ui.hooks.PremiumHaptics
 import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
 import me.rerere.rikkahub.ui.theme.AppShapes
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
@@ -100,40 +102,15 @@ fun SettingLorebooksPage(vm: SettingVM = koinViewModel()) {
     val navController = LocalNavController.current
     val settings by vm.settings.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val lazyListState = rememberLazyListState()
     val haptics = rememberPremiumHaptics()
-    val toaster = LocalToaster.current
-    val context = LocalContext.current
-    
+
     var showAddDialog by remember { mutableStateOf(false) }
-    
-    // Track drag state for neighbor offset
-    var draggingIndex by remember { mutableStateOf(-1) }
-    var dragOffset by remember { mutableStateOf(0f) }
-    var isUnlocked by remember { mutableStateOf(false) }
-    
-    // File picker for import
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            when (val result = LorebookExportImport.importFromUri(context, uri)) {
-                is LorebookExportImport.ImportResult.Success -> {
-                    vm.updateSettings(settings.copy(lorebooks = settings.lorebooks + result.lorebook))
-                    haptics.perform(HapticPattern.Success)
-                    toaster.show(
-                        message = context.getString(R.string.lorebook_import_success, result.lorebook.name),
-                    )
-                }
-                is LorebookExportImport.ImportResult.Error -> {
-                    haptics.perform(HapticPattern.Error)
-                    toaster.show(
-                        message = result.message,
-                    )
-                }
-            }
-        }
-    }
+
+    val launchImport = rememberLorebookImportLauncher(
+        settings = settings,
+        vm = vm,
+        haptics = haptics
+    )
 
     Scaffold(
         topBar = {
@@ -147,7 +124,7 @@ fun SettingLorebooksPage(vm: SettingVM = koinViewModel()) {
                     IconButton(
                         onClick = {
                             haptics.perform(HapticPattern.Tick)
-                            importLauncher.launch(arrayOf("application/json", "*/*"))
+                            launchImport()
                         }
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.import_label))
@@ -229,15 +206,88 @@ fun SettingLorebooksPage(vm: SettingVM = koinViewModel()) {
         },
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection)
     ) { contentPadding ->
-        Box(modifier = Modifier.fillMaxSize()) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .consumeWindowInsets(contentPadding),
-                state = lazyListState,
-                contentPadding = contentPadding + PaddingValues(16.dp) + PaddingValues(bottom = 40.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+        LorebooksListContent(
+            settings = settings,
+            vm = vm,
+            haptics = haptics,
+            contentPadding = contentPadding
+        )
+    }
+
+    // Add Lorebook Dialog
+    if (showAddDialog) {
+        LorebookCreatorSheet(
+            onDismiss = { showAddDialog = false },
+            onSave = { lorebook ->
+                vm.updateSettings(settings.copy(lorebooks = settings.lorebooks + lorebook))
+                showAddDialog = false
+                // Navigate to detail page to add entries
+                navController.navigate(Screen.SettingLorebookDetail(lorebook.id.toString()))
+            }
+        )
+    }
+}
+
+@Composable
+internal fun rememberLorebookImportLauncher(
+    settings: Settings,
+    vm: SettingVM,
+    haptics: PremiumHaptics
+): () -> Unit {
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            when (val result = LorebookExportImport.importFromUri(context, uri)) {
+                is LorebookExportImport.ImportResult.Success -> {
+                    vm.updateSettings(settings.copy(lorebooks = settings.lorebooks + result.lorebook))
+                    haptics.perform(HapticPattern.Success)
+                    toaster.show(
+                        message = context.getString(R.string.lorebook_import_success, result.lorebook.name),
+                    )
+                }
+                is LorebookExportImport.ImportResult.Error -> {
+                    haptics.perform(HapticPattern.Error)
+                    toaster.show(
+                        message = result.message,
+                    )
+                }
+            }
+        }
+    }
+    return { importLauncher.launch(arrayOf("application/json", "*/*")) }
+}
+
+@Composable
+internal fun LorebooksListContent(
+    settings: Settings,
+    vm: SettingVM,
+    haptics: PremiumHaptics,
+    contentPadding: PaddingValues,
+    extraBottomPadding: Dp = 40.dp,
+    overlayContent: @Composable BoxScope.() -> Unit = {}
+) {
+    val navController = LocalNavController.current
+    val toaster = LocalToaster.current
+    val context = LocalContext.current
+    val lazyListState = rememberLazyListState()
+
+    // Track drag state for neighbor offset
+    var draggingIndex by remember { mutableStateOf(-1) }
+    var dragOffset by remember { mutableStateOf(0f) }
+    var isUnlocked by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .consumeWindowInsets(contentPadding),
+            state = lazyListState,
+            contentPadding = contentPadding + PaddingValues(16.dp) + PaddingValues(bottom = extraBottomPadding),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
             // Description card
             item(key = "description") {
                 Card(
@@ -264,7 +314,7 @@ fun SettingLorebooksPage(vm: SettingVM = koinViewModel()) {
                 }
                 Spacer(Modifier.height(8.dp))
             }
-            
+
             if (settings.lorebooks.isEmpty()) {
                 item(key = "empty") {
                     Card(
@@ -309,7 +359,7 @@ fun SettingLorebooksPage(vm: SettingVM = koinViewModel()) {
                         index == settings.lorebooks.lastIndex -> ItemPosition.LAST
                         else -> ItemPosition.MIDDLE
                     }
-                    
+
                     val neighborOffset = when {
                         draggingIndex == -1 -> 0f
                         index == draggingIndex - 1 && isUnlocked -> dragOffset * 0.15f
@@ -364,42 +414,30 @@ fun SettingLorebooksPage(vm: SettingVM = koinViewModel()) {
                     }
                 }
             }
-            }
-            
-            // Bottom fade gradient
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(120.dp)
-                    .background(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                MaterialTheme.colorScheme.background
-                            )
+        }
+
+        // Bottom fade gradient
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(120.dp)
+                .background(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            MaterialTheme.colorScheme.background
                         )
                     )
-            )
-        }
-    }
-
-    // Add Lorebook Dialog
-    if (showAddDialog) {
-        LorebookCreatorSheet(
-            onDismiss = { showAddDialog = false },
-            onSave = { lorebook ->
-                vm.updateSettings(settings.copy(lorebooks = settings.lorebooks + lorebook))
-                showAddDialog = false
-                // Navigate to detail page to add entries
-                navController.navigate(Screen.SettingLorebookDetail(lorebook.id.toString()))
-            }
+                )
         )
+
+        overlayContent()
     }
 }
 
 @Composable
-private fun LorebookCard(
+internal fun LorebookCard(
     lorebook: Lorebook,
     position: ItemPosition,
     onClick: () -> Unit

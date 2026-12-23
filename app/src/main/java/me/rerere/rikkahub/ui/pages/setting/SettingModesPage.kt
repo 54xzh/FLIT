@@ -43,7 +43,6 @@ import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DragIndicator
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Card
@@ -84,15 +83,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.InjectionPosition
-import me.rerere.rikkahub.data.model.Lorebook
-import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Mode
 import me.rerere.rikkahub.data.model.ModeAttachment
 import me.rerere.rikkahub.data.model.ModeAttachmentType
@@ -113,7 +109,6 @@ import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.createChatFilesByContents
 import me.rerere.rikkahub.utils.getFileNameFromUri
 import me.rerere.rikkahub.utils.getFileMimeType
-import me.rerere.rikkahub.utils.LorebookExportImport
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
@@ -158,27 +153,11 @@ fun SettingModesPage(
     }
     
     // File picker for lorebook import
-    val lorebookImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            when (val result = LorebookExportImport.importFromUri(context, uri)) {
-                is LorebookExportImport.ImportResult.Success -> {
-                    vm.updateSettings(settings.copy(lorebooks = settings.lorebooks + result.lorebook))
-                    haptics.perform(HapticPattern.Success)
-                    toaster.show(
-                        message = context.getString(R.string.lorebook_import_success, result.lorebook.name),
-                    )
-                }
-                is LorebookExportImport.ImportResult.Error -> {
-                    haptics.perform(HapticPattern.Error)
-                    toaster.show(
-                        message = result.message,
-                    )
-                }
-            }
-        }
-    }
+    val launchLorebookImport = rememberLorebookImportLauncher(
+        settings = settings,
+        vm = vm,
+        haptics = haptics
+    )
     
     // Track drag state for neighbor offset
     var draggingIndex by remember { mutableStateOf(-1) }
@@ -480,13 +459,31 @@ fun SettingModesPage(
                     }
                 }
                 1 -> {
-                    // LOREBOOKS PAGE - Call the lorebooks content
-                    LorebooksPageContent(
+                    // LOREBOOKS PAGE - Call the shared lorebooks content
+                    LorebooksListContent(
                         settings = settings,
                         vm = vm,
                         haptics = haptics,
                         contentPadding = contentPadding,
-                        onImport = { lorebookImportLauncher.launch(arrayOf("application/json", "*/*")) }
+                        extraBottomPadding = 45.dp,
+                        overlayContent = {
+                            // Import FAB only - Add button is in bottomBar
+                            FloatingActionButton(
+                                onClick = {
+                                    haptics.perform(HapticPattern.Tick)
+                                    launchLorebookImport()
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(16.dp)
+                                    .offset(y = -ScreenOffset - 68.dp),  // Extra offset to appear above Add FAB
+                                shape = AppShapes.CardLarge,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.import_label))
+                            }
+                        }
                     )
                 }
             }
@@ -1017,304 +1014,5 @@ private fun ModeAttachmentItem(
                 .background(MaterialTheme.colorScheme.secondary),
             tint = MaterialTheme.colorScheme.onSecondary
         )
-    }
-}
-
-
-@Composable
-private fun LorebooksPageContent(
-    settings: me.rerere.rikkahub.data.datastore.Settings,
-    vm: SettingVM,
-    haptics: me.rerere.rikkahub.ui.hooks.PremiumHaptics,
-    contentPadding: PaddingValues,
-    onImport: () -> Unit
-) {
-    val navController = LocalNavController.current
-    val toaster = LocalToaster.current
-    val context = LocalContext.current
-    val lazyListState = rememberLazyListState()
-    
-    // Track drag state for neighbor offset
-    var draggingIndex by remember { mutableStateOf(-1) }
-    var dragOffset by remember { mutableStateOf(0f) }
-    var isUnlocked by remember { mutableStateOf(false) }
-    
-    Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .consumeWindowInsets(contentPadding),
-            state = lazyListState,
-            contentPadding = contentPadding + PaddingValues(16.dp) + PaddingValues(bottom = 45.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            // Description card
-            item(key = "lorebooks_description") {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (LocalDarkMode.current) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerHigh
-                    ),
-                    shape = AppShapes.CardLarge
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.lorebooks_page_description_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = stringResource(R.string.lorebooks_page_description_text),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-            }
-            
-            if (settings.lorebooks.isEmpty()) {
-                item(key = "lorebooks_empty") {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (LocalDarkMode.current) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerHigh
-                        ),
-                        shape = AppShapes.CardLarge
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(32.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Book,
-                                contentDescription = null,
-                                modifier = Modifier.size(48.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                            )
-                            Text(
-                                text = stringResource(R.string.lorebooks_page_empty_title),
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = stringResource(R.string.lorebooks_page_empty_desc),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            } else {
-                itemsIndexed(
-                    items = settings.lorebooks,
-                    key = { _, lorebook -> "lorebook_${lorebook.id}" }
-                ) { index, lorebook ->
-                    val position = when {
-                        settings.lorebooks.size == 1 -> ItemPosition.ONLY
-                        index == 0 -> ItemPosition.FIRST
-                        index == settings.lorebooks.lastIndex -> ItemPosition.LAST
-                        else -> ItemPosition.MIDDLE
-                    }
-                    
-                    val neighborOffset = when {
-                        draggingIndex == -1 -> 0f
-                        index == draggingIndex - 1 && isUnlocked -> dragOffset * 0.15f
-                        index == draggingIndex + 1 && isUnlocked -> dragOffset * 0.15f
-                        else -> 0f
-                    }
-
-                    PhysicsSwipeToDelete(
-                        position = position,
-                        deleteEnabled = true,
-                        neighborOffset = neighborOffset,
-                        onDragProgress = { offset, unlocked ->
-                            draggingIndex = index
-                            dragOffset = offset
-                            isUnlocked = unlocked
-                        },
-                        onDragEnd = {
-                            if (draggingIndex == index) {
-                                draggingIndex = -1
-                                dragOffset = 0f
-                            }
-                        },
-                        onDelete = {
-                            val deletedLorebook = lorebook
-                            vm.updateSettings(
-                                settings.copy(lorebooks = settings.lorebooks.filter { it.id != lorebook.id })
-                            )
-                            toaster.show(
-                                message = context.getString(R.string.lorebooks_page_deleted, lorebook.name.ifEmpty { context.getString(R.string.lorebooks_page_unnamed) }),
-                                action = ToastAction(
-                                    label = context.getString(R.string.undo),
-                                    onClick = {
-                                        vm.updateSettings(
-                                            settings.copy(lorebooks = settings.lorebooks.toMutableList().apply {
-                                                add(index.coerceAtMost(size), deletedLorebook)
-                                            })
-                                        )
-                                    }
-                                )
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        LorebookListCard(
-                            lorebook = lorebook,
-                            position = position,
-                            onClick = {
-                                haptics.perform(HapticPattern.Tick)
-                                navController.navigate(Screen.SettingLorebookDetail(lorebook.id.toString()))
-                            }
-                        )
-                    }
-                }
-            }
-        }
-        
-        // Bottom fade gradient
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(120.dp)
-                .background(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            MaterialTheme.colorScheme.background
-                        )
-                    )
-                )
-        )
-        
-        // Import FAB only - Add button is in bottomBar
-        FloatingActionButton(
-            onClick = {
-                haptics.perform(HapticPattern.Tick)
-                onImport()
-            },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp)
-                .offset(y = -ScreenOffset - 68.dp),  // Extra offset to appear above Add FAB
-            shape = AppShapes.CardLarge,
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface
-        ) {
-            Icon(Icons.Rounded.Download, contentDescription = stringResource(R.string.import_label))
-        }
-    }
-}
-
-@Composable
-private fun LorebookListCard(
-    lorebook: Lorebook,
-    position: ItemPosition,
-    onClick: () -> Unit
-) {
-    val bookShape = when (position) {
-        ItemPosition.ONLY -> RoundedCornerShape(
-            topStart = 16.dp, topEnd = 6.dp,
-            bottomStart = 16.dp, bottomEnd = 6.dp
-        )
-        ItemPosition.FIRST -> RoundedCornerShape(
-            topStart = 16.dp, topEnd = 6.dp,
-            bottomStart = 6.dp, bottomEnd = 6.dp
-        )
-        ItemPosition.MIDDLE -> RoundedCornerShape(6.dp)
-        ItemPosition.LAST -> RoundedCornerShape(
-            topStart = 6.dp, topEnd = 6.dp,
-            bottomStart = 16.dp, bottomEnd = 6.dp
-        )
-    }
-    
-    Card(
-        onClick = onClick,
-        colors = CardDefaults.cardColors(
-            containerColor = if (LocalDarkMode.current) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerHigh
-        ),
-        shape = AppShapes.CardLarge
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Book cover or placeholder
-            Surface(
-                shape = bookShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                modifier = Modifier.size(width = 50.dp, height = 70.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    when (val cover = lorebook.cover) {
-                        is Avatar.Image -> {
-                            coil3.compose.AsyncImage(
-                                model = cover.url,
-                                contentDescription = null,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = androidx.compose.ui.layout.ContentScale.Crop
-                            )
-                        }
-                        is Avatar.Emoji -> {
-                            Text(
-                                text = cover.content,
-                                fontSize = 24.sp
-                            )
-                        }
-                        else -> {
-                            Icon(
-                                Icons.Rounded.Book,
-                                contentDescription = null,
-                                modifier = Modifier.size(28.dp),
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Book info
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = lorebook.name.ifEmpty { stringResource(R.string.lorebooks_page_unnamed) },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = lorebook.description.ifEmpty { 
-                        stringResource(R.string.lorebooks_page_no_description) 
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = stringResource(R.string.lorebooks_page_entries_count, lorebook.entries.size),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            // Arrow indicator for navigation
-            Icon(
-                Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
     }
 }
