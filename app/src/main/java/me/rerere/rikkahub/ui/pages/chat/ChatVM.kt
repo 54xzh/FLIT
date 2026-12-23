@@ -1187,17 +1187,15 @@ class ChatVM(
         viewModelScope.launch {
             // 分支判定: 仅当破坏了「分支N · 」前缀才脱离原树、提升为独立根;
             // 只动后缀(前缀还在)则不解绑, 继续属于原分支树。脱离不可逆。
-            if (conversation.value.branchNumber != null && keepsBranchPrefix(conversation.value, title)) {
-                val updatedConversation = conversation.value.copy(title = title)
-                saveCurrentConversation(updatedConversation)
-            } else {
-                conversationRepo.detachBranch(conversation.value.id)
-                val updatedConversation = conversation.value.copy(
-                    title = title,
-                    rootId = conversation.value.id,
-                    branchNumber = null,
-                )
-                saveCurrentConversation(updatedConversation)
+            val current = conversation.value
+            val detachBranch = !(current.branchNumber != null && keepsBranchPrefix(current, title))
+            chatService.updateConversationTitle(
+                conversationId = current.id,
+                title = title,
+                detachBranch = detachBranch,
+            )
+            if (title.isNotBlank() || current.messageNodes.isNotEmpty()) {
+                _conversationExistsInStorage.value = true
             }
         }
     }

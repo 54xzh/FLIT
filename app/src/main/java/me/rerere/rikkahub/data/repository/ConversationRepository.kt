@@ -31,6 +31,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.rikkahub.data.db.dao.ChatSearchResultRow
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
+import me.rerere.rikkahub.data.db.dao.ConversationPinAndBranchRow
 import me.rerere.rikkahub.data.db.dao.DailyActivityDAO
 import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
 import me.rerere.rikkahub.data.db.dao.EmbeddingCacheDAO
@@ -57,6 +58,7 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
 
 private const val HISTORY_STATS_SCAN_BATCH_SIZE = 32
@@ -77,13 +79,258 @@ class ConversationRepository(
 ) {
     private val conversationWriteMutex = Mutex()
     private val unavailableWorkspaceOverrideIds = ConcurrentHashMap.newKeySet<String>()
+    private val prefixSearchTextCache = ConcurrentHashMap<String, CachedPrefixSearchText>()
+
+    internal data class PersistenceMetrics(
+        val conversationToConversationEntityCount: AtomicInteger = AtomicInteger(0),
+        val messageNodesEncodeCount: AtomicInteger = AtomicInteger(0),
+        val decodeMessageNodesFromJsonCount: AtomicInteger = AtomicInteger(0),
+        val searchTextBuildCount: AtomicInteger = AtomicInteger(0),
+        val rawPrefixSpliceCount: AtomicInteger = AtomicInteger(0),
+        val rawPrefixSpliceFallbackCount: AtomicInteger = AtomicInteger(0),
+    ) {
+        fun reset() {
+            conversationToConversationEntityCount.set(0)
+            messageNodesEncodeCount.set(0)
+            decodeMessageNodesFromJsonCount.set(0)
+            searchTextBuildCount.set(0)
+            rawPrefixSpliceCount.set(0)
+            rawPrefixSpliceFallbackCount.set(0)
+        }
+    }
+
+    internal var persistenceMetrics: PersistenceMetrics? = null
+
+    private data class CachedPrefixSearchText(
+        val prefixNodeCount: Int,
+        val prefixSearchText: String,
+    )
+
+    private data class StorageNodesPayload(
+        val nodesJson: String,
+        val searchText: String?,
+        val existingNodesJson: String?,
+        val fallbackFullNodes: List<MessageNode>?,
+    )
+
+    internal data class RawNodesSpliceResult(
+        val mergedNodesJson: String,
+        val prefixRanges: List<IntRange>,
+        val prefixEndExclusive: Int,
+        val totalNodeCount: Int,
+    )
 
     companion object {
         private const val TAG = "ConversationRepository"
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
         private const val MAX_LOADED_MESSAGE_NODES_FOR_HUGE_CHAT = 320
+        private const val MAX_PREFIX_SEARCH_TEXT_CACHE_ENTRIES = 64
         private val ISO_DATE_REGEX = Regex("\\d{4}-\\d{2}-\\d{2}")
+
+        internal fun parseJsonArrayElementRanges(json: String): List<IntRange>? {
+            val start = json.indexOfFirst { !it.isWhitespace() }
+            val end = json.indexOfLast { !it.isWhitespace() }
+            if (start < 0 || end <= start || json[start] != '[' || json[end] != ']') {
+                return null
+            }
+
+            val ranges = mutableListOf<IntRange>()
+            var inString = false
+            var escaped = false
+            var depth = 0
+            var elementStart = -1
+
+            for (index in (start + 1) until end) {
+                val char = json[index]
+
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (char == '\\') {
+                        escaped = true
+                    } else if (char == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+
+                when (char) {
+                    '"' -> {
+                        if (elementStart < 0) {
+                            elementStart = index
+                        }
+                        inString = true
+                    }
+
+                    '{', '[' -> {
+                        if (elementStart < 0) {
+                            elementStart = index
+                        }
+                        depth += 1
+                    }
+
+                    '}', ']' -> {
+                        if (depth <= 0) {
+                            return null
+                        }
+                        depth -= 1
+                    }
+
+                    ',' -> {
+                        if (depth == 0) {
+                            if (elementStart >= 0) {
+                                var elementEnd = index - 1
+                                while (elementEnd >= elementStart && json[elementEnd].isWhitespace()) {
+                                    elementEnd -= 1
+                                }
+                                if (elementEnd >= elementStart) {
+                                    ranges.add(elementStart..elementEnd)
+                                }
+                            }
+                            elementStart = -1
+                        }
+                    }
+
+                    else -> {
+                        if (!char.isWhitespace() && elementStart < 0) {
+                            elementStart = index
+                        }
+                    }
+                }
+            }
+
+            if (inString || depth != 0) {
+                return null
+            }
+
+            if (elementStart >= 0) {
+                var elementEnd = end - 1
+                while (elementEnd >= elementStart && json[elementEnd].isWhitespace()) {
+                    elementEnd -= 1
+                }
+                if (elementEnd >= elementStart) {
+                    ranges.add(elementStart..elementEnd)
+                }
+            }
+
+            return ranges
+        }
+
+        internal fun spliceRawNodesJson(
+            existingNodesJson: String,
+            loadedNodeStartIndex: Int,
+            windowNodesJson: String,
+            windowNodeCount: Int,
+        ): RawNodesSpliceResult? {
+            val ranges = parseJsonArrayElementRanges(existingNodesJson) ?: return null
+            val safePrefixEnd = loadedNodeStartIndex.coerceIn(0, ranges.size)
+            val windowOpen = windowNodesJson.indexOf('[')
+            val windowClose = windowNodesJson.lastIndexOf(']')
+            if (windowOpen < 0 || windowClose <= windowOpen) {
+                return null
+            }
+
+            val windowInnerStart = windowOpen + 1
+            val windowInnerEnd = windowClose
+            var windowHasContent = false
+            for (i in windowInnerStart until windowInnerEnd) {
+                if (!windowNodesJson[i].isWhitespace()) {
+                    windowHasContent = true
+                    break
+                }
+            }
+
+            if (safePrefixEnd == 0) {
+                return RawNodesSpliceResult(
+                    mergedNodesJson = windowNodesJson,
+                    prefixRanges = emptyList(),
+                    prefixEndExclusive = 0,
+                    totalNodeCount = windowNodeCount,
+                )
+            }
+
+            var prefixChars = safePrefixEnd - 1
+            for (i in 0 until safePrefixEnd) {
+                val range = ranges[i]
+                prefixChars += (range.last - range.first + 1)
+            }
+            val estimatedCapacity = prefixChars + (if (windowHasContent) (windowInnerEnd - windowInnerStart + 1) else 0) + 2
+            val builder = StringBuilder(estimatedCapacity)
+            builder.append('[')
+            for (i in 0 until safePrefixEnd) {
+                if (i > 0) {
+                    builder.append(',')
+                }
+                val range = ranges[i]
+                builder.append(existingNodesJson, range.first, range.last + 1)
+            }
+            if (windowHasContent) {
+                builder.append(',')
+                builder.append(windowNodesJson, windowInnerStart, windowInnerEnd)
+            }
+            builder.append(']')
+
+            return RawNodesSpliceResult(
+                mergedNodesJson = builder.toString(),
+                prefixRanges = ranges.subList(0, safePrefixEnd),
+                prefixEndExclusive = safePrefixEnd,
+                totalNodeCount = safePrefixEnd + windowNodeCount,
+            )
+        }
+
+        internal fun extractVisibleSearchTextFromRawNodesJson(
+            nodesJson: String,
+            prefixRanges: List<IntRange>,
+        ): String? {
+            if (prefixRanges.isEmpty()) return ""
+            val lines = ArrayList<String>(prefixRanges.size)
+            for (range in prefixRanges) {
+                val slice = nodesJson.substring(range.first, range.last + 1)
+                val nodeObj = runCatching {
+                    JsonInstant.parseToJsonElement(slice) as? JsonObject
+                }.getOrNull() ?: return null
+                val messages = nodeObj["messages"] as? JsonArray ?: continue
+                val selectIndex = nodeObj["selectIndex"]?.jsonPrimitiveOrNull?.intOrNull ?: 0
+                val selected = messages.getOrNull(selectIndex) as? JsonObject ?: continue
+                val parts = selected["parts"] as? JsonArray ?: continue
+
+                val textBuilder = StringBuilder()
+                var textPartCount = 0
+                for (partElement in parts) {
+                    val partObj = partElement as? JsonObject ?: continue
+                    val type = partObj["type"]?.jsonPrimitiveOrNull?.contentOrNull
+                    if (type == "me.rerere.ai.ui.UIMessagePart.Text") {
+                        val partText = partObj["text"]?.jsonPrimitiveOrNull?.contentOrNull ?: continue
+                        if (textPartCount > 0) {
+                            textBuilder.append('\n')
+                        }
+                        textBuilder.append(partText)
+                        textPartCount += 1
+                    }
+                }
+                val visibleText = textBuilder.toString().trim()
+                if (visibleText.isBlank()) continue
+
+                val prefix = when (selected["role"]?.jsonPrimitiveOrNull?.contentOrNull?.lowercase()) {
+                    "user" -> "[user]"
+                    "assistant" -> "[assistant]"
+                    "system" -> "[system]"
+                    "tool" -> "[tool]"
+                    else -> continue
+                }
+                lines.add("$prefix $visibleText")
+            }
+            return lines.joinToString(separator = "\n")
+        }
+
+        internal fun combineSearchTexts(prefixText: String, windowText: String): String {
+            return when {
+                prefixText.isEmpty() -> windowText
+                windowText.isEmpty() -> prefixText
+                else -> "$prefixText\n$windowText"
+            }
+        }
 
         /**
          * 把 [raw]（`explicit_skill_context_ids` 列的 JSON 数组串）里不在 [validNames] 中的条目移除。
@@ -292,12 +539,138 @@ class ConversationRepository(
         JsonInstantPretty.encodeToString(payload)
     }
 
-    suspend fun insertConversation(conversation: Conversation) {
-        val preparedConversation = prepareConversationForStorage(conversation)
+    suspend fun getPinAndBranchById(conversationId: Uuid): ConversationPinAndBranchRow? = withContext(Dispatchers.IO) {
+        conversationDAO.getPinAndBranchById(conversationId.toString())
+    }
+
+    suspend fun updatePinStatus(
+        conversationId: Uuid,
+        isPinned: Boolean,
+        updateAt: Instant = Instant.now(),
+    ) = withContext(Dispatchers.IO) {
         conversationWriteMutex.withLock {
-            val conversationToStore = sanitizeWorkspaceOverride(preparedConversation)
+            conversationDAO.updatePinStatusWithTime(
+                id = conversationId.toString(),
+                isPinned = isPinned,
+                updateAt = updateAt.toEpochMilli(),
+            )
+        }
+    }
+
+    suspend fun updateTitleAndBranch(
+        conversationId: Uuid,
+        title: String,
+        rootId: Uuid,
+        branchNumber: Int?,
+        updateAt: Instant = Instant.now(),
+    ) = withContext(Dispatchers.IO) {
+        conversationWriteMutex.withLock {
+            conversationDAO.updateTitleAndBranch(
+                id = conversationId.toString(),
+                title = title,
+                rootId = rootId.toString(),
+                branchNumber = branchNumber,
+                updateAt = updateAt.toEpochMilli(),
+            )
+        }
+    }
+
+    /**
+     * 按列更新会话所属助手；若原会话已整合且助手确有变更，则按与 [updateConversation] 一致的域谓词失效并清理旧整合记录。
+     * @return 是否触发了记忆整合失效清理。
+     */
+    suspend fun updateAssistantId(
+        conversationId: Uuid,
+        assistantId: Uuid,
+        updateAt: Instant = Instant.now(),
+    ): Boolean = withContext(Dispatchers.IO) {
+        conversationWriteMutex.withLock {
+            val id = conversationId.toString()
+            val newAssistantId = assistantId.toString()
+            val meta = conversationDAO.getConsolidationMetaById(id)
+            val persistedConsolidated = meta?.isConsolidated == true
+            val hasConsolidationHistory = memoryConsolidationDao.hasRecordsOfConversation(id)
+            val assistantChanged = meta != null && meta.assistantId != newAssistantId
+            val shouldInvalidate = assistantChanged && (persistedConsolidated || hasConsolidationHistory)
+
+            conversationDAO.updateAssistantId(
+                id = id,
+                assistantId = newAssistantId,
+                updateAt = updateAt.toEpochMilli(),
+            )
+            if (shouldInvalidate) {
+                conversationDAO.updateConsolidatedStatus(id, false)
+                invalidateConsolidationLocked(
+                    conversationId = id,
+                    assistantId = newAssistantId,
+                    createAtMs = meta.createAt,
+                )
+            }
+            shouldInvalidate
+        }
+    }
+
+    suspend fun updateEnabledModeIds(
+        conversationId: Uuid,
+        enabledModeIds: Set<Uuid>,
+        updateAt: Instant = Instant.now(),
+    ) = withContext(Dispatchers.IO) {
+        val enabledModeIdsJson = JsonInstant.encodeToString(enabledModeIds.map { it.toString() })
+        conversationWriteMutex.withLock {
+            conversationDAO.updateEnabledModeIds(
+                id = conversationId.toString(),
+                enabledModeIdsJson = enabledModeIdsJson,
+                updateAt = updateAt.toEpochMilli(),
+            )
+        }
+    }
+
+    suspend fun updateChatSuggestions(
+        conversationId: Uuid,
+        suggestions: List<String>,
+    ) = withContext(Dispatchers.IO) {
+        val suggestionsJson = JsonInstant.encodeToString(suggestions)
+        conversationWriteMutex.withLock {
+            conversationDAO.updateSuggestions(
+                id = conversationId.toString(),
+                suggestionsJson = suggestionsJson,
+            )
+        }
+    }
+
+    suspend fun updateContextSummaryMetadata(
+        conversationId: Uuid,
+        contextSummary: String?,
+        contextSummaryUpToIndex: Int,
+        lastRefreshTime: Long,
+        contextSummaryBoundaries: List<Int>,
+    ) = withContext(Dispatchers.IO) {
+        val normalizedBoundaries = normalizeContextSummaryBoundaries(contextSummaryBoundaries)
+        val boundariesJson = JsonInstant.encodeToString(normalizedBoundaries)
+        conversationWriteMutex.withLock {
+            conversationDAO.updateContextSummaryMetadata(
+                id = conversationId.toString(),
+                summary = contextSummary.orEmpty(),
+                upToIndex = contextSummaryUpToIndex,
+                lastRefreshTime = lastRefreshTime,
+                boundariesJson = boundariesJson,
+            )
+        }
+    }
+
+    suspend fun insertConversation(conversation: Conversation) {
+        conversationWriteMutex.withLock {
+            val conversationToStore = sanitizeWorkspaceOverride(conversation)
+            val payload = resolveStoragePayloadLocked(
+                conversation = conversationToStore,
+                deferSearchTextRebuild = false,
+            )
             conversationDAO.insert(
-                conversationToConversationEntity(conversationToStore)
+                buildConversationEntity(
+                    conversation = conversationToStore,
+                    nodesJson = payload.nodesJson,
+                    searchText = payload.searchText.orEmpty(),
+                )
             )
         }
     }
@@ -305,85 +678,168 @@ class ConversationRepository(
     suspend fun updateConversation(
         conversation: Conversation,
         preserveConsolidation: Boolean = false,
+        contentChanged: Boolean? = null,
+        deferSearchTextRebuild: Boolean = false,
     ) {
-        val preparedConversation = prepareConversationForStorage(conversation)
         conversationWriteMutex.withLock {
-            val conversationToStore = sanitizeWorkspaceOverride(preparedConversation)
-            val conversationId = conversation.id.toString()
-            val persistedConsolidated = conversationDAO.getConsolidatedStatus(conversationId) == true
+            val conversationToStore = sanitizeWorkspaceOverride(conversation)
+            val conversationId = conversationToStore.id.toString()
+            val meta = conversationDAO.getConsolidationMetaById(conversationId)
+            val persistedConsolidated = meta?.isConsolidated == true
             val hasConsolidationHistory = memoryConsolidationDao.hasRecordsOfConversation(conversationId)
+            val payload = resolveStoragePayloadLocked(
+                conversation = conversationToStore,
+                deferSearchTextRebuild = deferSearchTextRebuild,
+            )
+
             // A worker updates the database directly. Any later UI snapshot may still
             // carry false, so consult persisted state before deciding whether it changed.
-            val previous = if (!preserveConsolidation && (conversationToStore.isConsolidated || persistedConsolidated || hasConsolidationHistory)) {
-                conversationDAO.getConversationById(conversationId)
-                    ?.let(::conversationEntityToConversation)
+            val shouldInvalidateConsolidation = if (!preserveConsolidation && (persistedConsolidated || hasConsolidationHistory)) {
+                when {
+                    contentChanged != null -> contentChanged
+                    meta == null -> false
+                    meta.assistantId != conversationToStore.assistantId.toString() -> true
+                    meta.truncateIndex != conversationToStore.truncateIndex -> true
+                    meta.nodesLength != payload.nodesJson.length -> true
+                    else -> {
+                        val existingNodes = payload.existingNodesJson ?: conversationDAO.getNodesById(conversationId)
+                        when {
+                            existingNodes == null -> false
+                            existingNodes == payload.nodesJson -> false
+                            else -> {
+                                val previousNodes = decodeMessageNodesFromJson(existingNodes)
+                                val currentNodes = payload.fallbackFullNodes
+                                    ?: if (conversationToStore.loadedNodeStartIndex > 0) {
+                                        decodeMessageNodesFromJson(payload.nodesJson)
+                                    } else {
+                                        conversationToStore.messageNodes
+                                    }
+                                previousNodes != currentNodes
+                            }
+                        }
+                    }
+                }
             } else {
-                null
+                false
             }
-            val shouldInvalidateConsolidation = !preserveConsolidation &&
-                (persistedConsolidated || hasConsolidationHistory) &&
-                previous?.let { hasConversationContentChanged(it, conversationToStore) } == true
+
+            val finalIsConsolidated = when {
+                shouldInvalidateConsolidation -> false
+                (persistedConsolidated || hasConsolidationHistory) && !conversationToStore.isConsolidated -> true
+                else -> conversationToStore.isConsolidated
+            }
+
+            val entityConversation = if (finalIsConsolidated == conversationToStore.isConsolidated) {
+                conversationToStore
+            } else {
+                conversationToStore.copy(isConsolidated = finalIsConsolidated)
+            }
+
+            if (deferSearchTextRebuild) {
+                updateConversationWithoutSearchTextLocked(
+                    conversation = entityConversation,
+                    nodesJson = payload.nodesJson,
+                )
+            } else {
+                conversationDAO.update(
+                    buildConversationEntity(
+                        conversation = entityConversation,
+                        nodesJson = payload.nodesJson,
+                        searchText = payload.searchText.orEmpty(),
+                    )
+                )
+            }
 
             // Invalidation Logic: If a consolidated conversation is updated (e.g. new message),
             // we must invalidate the old memory episode to allow re-consolidation.
             if (shouldInvalidateConsolidation) {
-                val updatedConversation = conversationToStore.copy(isConsolidated = false)
-
-                conversationDAO.update(
-                    conversationToConversationEntity(updatedConversation)
-                )
-
-                // Delete the old episode based on conversation ID if possible.
-                // If deletion by ID returns 0 (e.g. legacy episode without conversationId),
-                // fallback to best-effort deletion based on time range.
-                val removedEpisodes = chatEpisodeDAO.getEpisodesByConversationId(conversationToStore.id.toString())
-                val deletedCount = chatEpisodeDAO.deleteEpisodeByConversationId(conversationToStore.id.toString())
-                removedEpisodes.forEach { episode ->
-                    embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
-                    decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
-                    memorySummaryRepository?.recordChange(
-                        episode.assistantId,
-                        MemoryType.EPISODIC,
-                        episode.id,
-                        me.rerere.rikkahub.data.db.entity.MemorySummaryChangeType.DELETED,
-                    )
-                }
-                if (deletedCount == 0) {
-                    val fallbackEpisodes = chatEpisodeDAO.getEpisodesByTimeRange(
-                        assistantId = conversationToStore.assistantId.toString(),
-                        startTime = conversationToStore.createAt.toEpochMilli(),
-                        endTime = Long.MAX_VALUE,
-                    )
-                    chatEpisodeDAO.deleteEpisodeByTimeRange(
-                        assistantId = conversationToStore.assistantId.toString(),
-                        startTime = conversationToStore.createAt.toEpochMilli(),
-                        endTime = Long.MAX_VALUE
-                    )
-                    fallbackEpisodes.forEach { episode ->
-                        embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
-                        decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
-                        memorySummaryRepository?.recordChange(
-                            episode.assistantId,
-                            MemoryType.EPISODIC,
-                            episode.id,
-                            me.rerere.rikkahub.data.db.entity.MemorySummaryChangeType.DELETED,
-                        )
-                    }
-                }
-                memoryConsolidationDao.deleteRecordsOfConversation(conversationId)
-            } else {
-                val statePreservingConversation = if (
-                    (persistedConsolidated || hasConsolidationHistory) && !conversationToStore.isConsolidated
-                ) {
-                    conversationToStore.copy(isConsolidated = true)
-                } else {
-                    conversationToStore
-                }
-                conversationDAO.update(
-                    conversationToConversationEntity(statePreservingConversation)
+                invalidateConsolidationLocked(
+                    conversationId = conversationId,
+                    assistantId = conversationToStore.assistantId.toString(),
+                    createAtMs = conversationToStore.createAt.toEpochMilli(),
                 )
             }
         }
+    }
+
+    private suspend fun invalidateConsolidationLocked(
+        conversationId: String,
+        assistantId: String,
+        createAtMs: Long,
+    ) {
+        // Delete the old episode based on conversation ID if possible.
+        // If deletion by ID returns 0 (e.g. legacy episode without conversationId),
+        // fallback to best-effort deletion based on time range.
+        val removedEpisodes = chatEpisodeDAO.getEpisodesByConversationId(conversationId)
+        val deletedCount = chatEpisodeDAO.deleteEpisodeByConversationId(conversationId)
+        removedEpisodes.forEach { episode ->
+            embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+            decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
+            memorySummaryRepository?.recordChange(
+                episode.assistantId,
+                MemoryType.EPISODIC,
+                episode.id,
+                me.rerere.rikkahub.data.db.entity.MemorySummaryChangeType.DELETED,
+            )
+        }
+        if (deletedCount == 0) {
+            val fallbackEpisodes = chatEpisodeDAO.getEpisodesByTimeRange(
+                assistantId = assistantId,
+                startTime = createAtMs,
+                endTime = Long.MAX_VALUE,
+            )
+            chatEpisodeDAO.deleteEpisodeByTimeRange(
+                assistantId = assistantId,
+                startTime = createAtMs,
+                endTime = Long.MAX_VALUE,
+            )
+            fallbackEpisodes.forEach { episode ->
+                embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+                decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
+                memorySummaryRepository?.recordChange(
+                    episode.assistantId,
+                    MemoryType.EPISODIC,
+                    episode.id,
+                    me.rerere.rikkahub.data.db.entity.MemorySummaryChangeType.DELETED,
+                )
+            }
+        }
+        memoryConsolidationDao.deleteRecordsOfConversation(conversationId)
+    }
+
+    private suspend fun updateConversationWithoutSearchTextLocked(
+        conversation: Conversation,
+        nodesJson: String,
+    ) {
+        val normalizedSummaryBoundaries = normalizeContextSummaryBoundaries(
+            conversation.contextSummaryBoundaries
+        )
+        conversationDAO.updateWithoutSearchText(
+            id = conversation.id.toString(),
+            assistantId = conversation.assistantId.toString(),
+            title = conversation.title,
+            nodes = nodesJson,
+            createAt = conversation.createAt.toEpochMilli(),
+            updateAt = conversation.updateAt.toEpochMilli(),
+            truncateIndex = conversation.truncateIndex,
+            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
+            isPinned = conversation.isPinned,
+            isConsolidated = conversation.isConsolidated,
+            enabledModeIds = JsonInstant.encodeToString(conversation.enabledModeIds.map { it.toString() }),
+            explicitSkillContextIds = JsonInstant.encodeToString(conversation.explicitSkillContexts.toList()),
+            rootId = conversation.rootId.toString(),
+            branchNumber = conversation.branchNumber,
+            contextSummary = conversation.contextSummary.orEmpty(),
+            contextSummaryUpToIndex = conversation.contextSummaryUpToIndex,
+            lastPruneTime = conversation.lastPruneTime,
+            lastPruneMessageCount = conversation.lastPruneMessageCount,
+            lastRefreshTime = conversation.lastRefreshTime,
+            contextSummaryBoundaries = JsonInstant.encodeToString(normalizedSummaryBoundaries),
+            sessionMemories = JsonInstant.encodeToString(conversation.sessionMemories),
+            workspaceOverrideId = conversation.workspaceOverrideId,
+            workspaceCwd = me.rerere.rikkahub.data.model.normalizeWorkspaceCwd(conversation.workspaceCwd),
+            projectId = conversation.projectId?.toString(),
+        )
     }
 
     /**
@@ -453,11 +909,11 @@ class ConversationRepository(
     }
 
     suspend fun deleteConversation(conversation: Conversation, deleteFiles: Boolean = true) {
-        conversationDAO.delete(
-            conversationToConversationEntity(conversation)
-        )
-        val removedEpisodes = chatEpisodeDAO.getEpisodesByConversationId(conversation.id.toString())
-        chatEpisodeDAO.deleteEpisodeByConversationId(conversation.id.toString())
+        val conversationId = conversation.id.toString()
+        prefixSearchTextCache.remove(conversationId)
+        conversationDAO.deleteById(conversationId)
+        val removedEpisodes = chatEpisodeDAO.getEpisodesByConversationId(conversationId)
+        chatEpisodeDAO.deleteEpisodeByConversationId(conversationId)
         removedEpisodes.forEach { episode ->
             embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
             decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
@@ -468,17 +924,17 @@ class ConversationRepository(
                 me.rerere.rikkahub.data.db.entity.MemorySummaryChangeType.DELETED,
             )
         }
-        memoryConsolidationDao.deleteRecordsOfConversation(conversation.id.toString())
+        memoryConsolidationDao.deleteRecordsOfConversation(conversationId)
 
-        val toolResultIds = toolResultArchiveDao.getIdsByConversationId(conversation.id.toString())
-        toolResultArchiveDao.deleteByConversationId(conversation.id.toString())
+        val toolResultIds = toolResultArchiveDao.getIdsByConversationId(conversationId)
+        toolResultArchiveDao.deleteByConversationId(conversationId)
         if (toolResultIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
             decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
         }
 
-        val toolResultChunkIds = toolResultArchiveChunkDao.getIdsByConversationId(conversation.id.toString())
-        toolResultArchiveChunkDao.deleteByConversationId(conversation.id.toString())
+        val toolResultChunkIds = toolResultArchiveChunkDao.getIdsByConversationId(conversationId)
+        toolResultArchiveChunkDao.deleteByConversationId(conversationId)
         if (toolResultChunkIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT_CHUNK, toolResultChunkIds)
             decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT_CHUNK, toolResultChunkIds)
@@ -490,6 +946,7 @@ class ConversationRepository(
     }
 
     suspend fun deleteConversationById(conversationId: String, deleteFiles: Boolean = true) {
+        prefixSearchTextCache.remove(conversationId)
         val entity = if (deleteFiles) {
             conversationDAO.getConversationById(conversationId)
         } else {
@@ -538,14 +995,29 @@ class ConversationRepository(
     }
 
     fun conversationToConversationEntity(conversation: Conversation): ConversationEntity {
+        persistenceMetrics?.conversationToConversationEntityCount?.incrementAndGet()
+        val nodesJson = encodeMessageNodes(conversation.messageNodes)
+        val searchText = buildVisibleSearchText(conversation.messageNodes)
+        return buildConversationEntity(
+            conversation = conversation,
+            nodesJson = nodesJson,
+            searchText = searchText,
+        )
+    }
+
+    private fun buildConversationEntity(
+        conversation: Conversation,
+        nodesJson: String,
+        searchText: String,
+    ): ConversationEntity {
         val normalizedSummaryBoundaries = normalizeContextSummaryBoundaries(
             conversation.contextSummaryBoundaries
         )
         return ConversationEntity(
             id = conversation.id.toString(),
             title = conversation.title,
-            nodes = JsonInstant.encodeToString(conversation.messageNodes),
-            searchText = buildConversationVisibleSearchText(conversation.messageNodes),
+            nodes = nodesJson,
+            searchText = searchText,
             searchTextVersion = CONVERSATION_SEARCH_TEXT_VERSION,
             createAt = conversation.createAt.toEpochMilli(),
             updateAt = conversation.updateAt.toEpochMilli(),
@@ -569,6 +1041,16 @@ class ConversationRepository(
             workspaceCwd = me.rerere.rikkahub.data.model.normalizeWorkspaceCwd(conversation.workspaceCwd),
             projectId = conversation.projectId?.toString(),
         )
+    }
+
+    private fun encodeMessageNodes(nodes: List<MessageNode>): String {
+        persistenceMetrics?.messageNodesEncodeCount?.incrementAndGet()
+        return JsonInstant.encodeToString(nodes)
+    }
+
+    private fun buildVisibleSearchText(nodes: List<MessageNode>): String {
+        persistenceMetrics?.searchTextBuildCount?.incrementAndGet()
+        return buildConversationVisibleSearchText(nodes)
     }
 
     fun conversationEntityToConversation(conversationEntity: ConversationEntity): Conversation {
@@ -669,8 +1151,7 @@ class ConversationRepository(
         startInclusive: Int,
         endExclusive: Int,
     ): MessageNodeChunk? = withContext(Dispatchers.IO) {
-        val entity = conversationDAO.getConversationById(conversationId.toString()) ?: return@withContext null
-        val nodesJson = entity.nodes
+        val nodesJson = conversationDAO.getNodesById(conversationId.toString()) ?: return@withContext null
         val ranges = parseJsonArrayElementRanges(nodesJson)
         if (ranges != null) {
             val total = ranges.size
@@ -1143,6 +1624,129 @@ class ConversationRepository(
             .toList()
     }
 
+    private suspend fun resolveStoragePayloadLocked(
+        conversation: Conversation,
+        deferSearchTextRebuild: Boolean,
+    ): StorageNodesPayload {
+        val conversationId = conversation.id.toString()
+        if (conversation.loadedNodeStartIndex <= 0) {
+            prefixSearchTextCache.remove(conversationId)
+            val nodesJson = encodeMessageNodes(conversation.messageNodes)
+            val searchText = if (deferSearchTextRebuild) {
+                null
+            } else {
+                buildVisibleSearchText(conversation.messageNodes)
+            }
+            return StorageNodesPayload(
+                nodesJson = nodesJson,
+                searchText = searchText,
+                existingNodesJson = null,
+                fallbackFullNodes = null,
+            )
+        }
+
+        val existingNodesJson = conversationDAO.getNodesById(conversationId)
+        if (existingNodesJson == null) {
+            val nodesJson = encodeMessageNodes(conversation.messageNodes)
+            val searchText = if (deferSearchTextRebuild) {
+                null
+            } else {
+                buildVisibleSearchText(conversation.messageNodes)
+            }
+            return StorageNodesPayload(
+                nodesJson = nodesJson,
+                searchText = searchText,
+                existingNodesJson = null,
+                fallbackFullNodes = null,
+            )
+        }
+
+        val windowNodesJson = encodeMessageNodes(conversation.messageNodes)
+        val spliced = spliceRawNodesJson(
+            existingNodesJson = existingNodesJson,
+            loadedNodeStartIndex = conversation.loadedNodeStartIndex,
+            windowNodesJson = windowNodesJson,
+            windowNodeCount = conversation.messageNodes.size,
+        )
+        if (spliced != null) {
+            persistenceMetrics?.rawPrefixSpliceCount?.incrementAndGet()
+            val searchText = if (deferSearchTextRebuild) {
+                null
+            } else {
+                val prefixText = getOrComputePrefixSearchText(
+                    conversationId = conversationId,
+                    existingNodesJson = existingNodesJson,
+                    prefixRanges = spliced.prefixRanges,
+                    prefixNodeCount = spliced.prefixEndExclusive,
+                )
+                val windowText = buildVisibleSearchText(conversation.messageNodes)
+                combineSearchTexts(prefixText, windowText)
+            }
+            return StorageNodesPayload(
+                nodesJson = spliced.mergedNodesJson,
+                searchText = searchText,
+                existingNodesJson = existingNodesJson,
+                fallbackFullNodes = null,
+            )
+        }
+
+        persistenceMetrics?.rawPrefixSpliceFallbackCount?.incrementAndGet()
+        val fallbackPrepared = prepareConversationForStorageFromRaw(conversation, existingNodesJson)
+        val nodesJson = encodeMessageNodes(fallbackPrepared.messageNodes)
+        val searchText = if (deferSearchTextRebuild) {
+            null
+        } else {
+            buildVisibleSearchText(fallbackPrepared.messageNodes)
+        }
+        return StorageNodesPayload(
+            nodesJson = nodesJson,
+            searchText = searchText,
+            existingNodesJson = existingNodesJson,
+            fallbackFullNodes = fallbackPrepared.messageNodes,
+        )
+    }
+
+    private fun getOrComputePrefixSearchText(
+        conversationId: String,
+        existingNodesJson: String,
+        prefixRanges: List<IntRange>,
+        prefixNodeCount: Int,
+    ): String {
+        if (prefixNodeCount <= 0 || prefixRanges.isEmpty()) return ""
+        val cached = prefixSearchTextCache[conversationId]
+        if (cached != null && cached.prefixNodeCount == prefixNodeCount) {
+            return cached.prefixSearchText
+        }
+        val extracted = extractVisibleSearchTextFromRawNodesJson(existingNodesJson, prefixRanges)
+            ?: buildVisibleSearchText(
+                decodeMessageNodesFromJson(buildJsonArrayFromRanges(existingNodesJson, prefixRanges))
+            )
+        if (prefixSearchTextCache.size >= MAX_PREFIX_SEARCH_TEXT_CACHE_ENTRIES) {
+            prefixSearchTextCache.clear()
+        }
+        prefixSearchTextCache[conversationId] = CachedPrefixSearchText(
+            prefixNodeCount = prefixNodeCount,
+            prefixSearchText = extracted,
+        )
+        return extracted
+    }
+
+    private fun prepareConversationForStorageFromRaw(
+        conversation: Conversation,
+        existingNodesJson: String,
+    ): Conversation {
+        val allNodes = decodeMessageNodesFromJson(existingNodesJson)
+        val total = allNodes.size
+        val safeEnd = conversation.loadedNodeStartIndex.coerceIn(0, total)
+        if (safeEnd <= 0) return conversation
+        val mergedNodes = allNodes.subList(0, safeEnd) + conversation.messageNodes
+        return conversation.copy(
+            messageNodes = mergedNodes,
+            loadedNodeStartIndex = 0,
+            totalMessageNodeCount = maxOf(total, mergedNodes.size),
+        )
+    }
+
     private suspend fun prepareConversationForStorage(conversation: Conversation): Conversation {
         if (conversation.loadedNodeStartIndex <= 0) return conversation
         val prefixChunk = loadMessageNodeChunk(
@@ -1202,6 +1806,7 @@ class ConversationRepository(
     }
 
     private fun decodeMessageNodesFromJson(nodesJson: String): List<MessageNode> {
+        persistenceMetrics?.decodeMessageNodesFromJsonCount?.incrementAndGet()
         val migrated = migrateLegacyNodesJson(nodesJson)
         val decoded = JsonInstant.decodeFromString<List<MessageNode>>(migrated)
         return decoded.mapNotNull { node ->
@@ -1213,84 +1818,6 @@ class ConversationRepository(
                 node.copy(selectIndex = safeSelectIndex)
             }
         }
-    }
-
-    private fun parseJsonArrayElementRanges(json: String): List<IntRange>? {
-        val start = json.indexOfFirst { !it.isWhitespace() }
-        val end = json.indexOfLast { !it.isWhitespace() }
-        if (start < 0 || end <= start || json[start] != '[' || json[end] != ']') {
-            return null
-        }
-
-        val ranges = mutableListOf<IntRange>()
-        var inString = false
-        var escaped = false
-        var depth = 0
-        var elementStart = -1
-
-        for (index in (start + 1) until end) {
-            val char = json[index]
-
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                } else if (char == '\\') {
-                    escaped = true
-                } else if (char == '"') {
-                    inString = false
-                }
-                continue
-            }
-
-            when (char) {
-                '"' -> inString = true
-                '{', '[' -> {
-                    if (elementStart < 0) {
-                        elementStart = index
-                    }
-                    depth += 1
-                }
-
-                '}', ']' -> {
-                    if (depth > 0) {
-                        depth -= 1
-                    }
-                }
-
-                ',' -> {
-                    if (depth == 0) {
-                        if (elementStart >= 0) {
-                            var elementEnd = index - 1
-                            while (elementEnd >= elementStart && json[elementEnd].isWhitespace()) {
-                                elementEnd -= 1
-                            }
-                            if (elementEnd >= elementStart) {
-                                ranges.add(elementStart..elementEnd)
-                            }
-                        }
-                        elementStart = -1
-                    }
-                }
-
-                else -> {
-                    if (!char.isWhitespace() && elementStart < 0) {
-                        elementStart = index
-                    }
-                }
-            }
-        }
-
-        if (elementStart >= 0) {
-            var elementEnd = end - 1
-            while (elementEnd >= elementStart && json[elementEnd].isWhitespace()) {
-                elementEnd -= 1
-            }
-            if (elementEnd >= elementStart) {
-                ranges.add(elementStart..elementEnd)
-            }
-        }
-
-        return ranges
     }
 
     private fun buildJsonArrayFromRanges(json: String, ranges: List<IntRange>): String {

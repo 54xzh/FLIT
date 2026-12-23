@@ -53,6 +53,28 @@ data class ConversationMonthCount(
     val count: Int,
 )
 
+data class ConversationConsolidationMetaRow(
+    @ColumnInfo(name = "assistant_id")
+    val assistantId: String,
+    @ColumnInfo(name = "truncate_index")
+    val truncateIndex: Int,
+    @ColumnInfo(name = "is_consolidated")
+    val isConsolidated: Boolean,
+    @ColumnInfo(name = "create_at")
+    val createAt: Long,
+    @ColumnInfo(name = "nodes_length")
+    val nodesLength: Int,
+)
+
+data class ConversationPinAndBranchRow(
+    @ColumnInfo(name = "is_pinned")
+    val isPinned: Boolean,
+    @ColumnInfo(name = "root_id")
+    val rootId: String,
+    @ColumnInfo(name = "branch_number")
+    val branchNumber: Int?,
+)
+
 @Dao
 interface ConversationDAO {
     @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
@@ -178,6 +200,18 @@ interface ConversationDAO {
     @Query("SELECT * FROM conversationentity WHERE id = :id")
     suspend fun getConversationById(id: String): ConversationEntity?
 
+    @Query("SELECT nodes FROM conversationentity WHERE id = :id LIMIT 1")
+    suspend fun getNodesById(id: String): String?
+
+    @Query(
+        "SELECT assistant_id, truncate_index, is_consolidated, create_at, length(nodes) as nodes_length " +
+            "FROM conversationentity WHERE id = :id LIMIT 1"
+    )
+    suspend fun getConsolidationMetaById(id: String): ConversationConsolidationMetaRow?
+
+    @Query("SELECT is_pinned, root_id, branch_number FROM conversationentity WHERE id = :id LIMIT 1")
+    suspend fun getPinAndBranchById(id: String): ConversationPinAndBranchRow?
+
     @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE id = :id)")
     suspend fun exists(id: String): Boolean
 
@@ -240,6 +274,98 @@ interface ConversationDAO {
 
     @Query("UPDATE conversationentity SET is_pinned = :isPinned WHERE id = :id")
     suspend fun updatePinStatus(id: String, isPinned: Boolean)
+
+    @Query("UPDATE conversationentity SET is_pinned = :isPinned, update_at = :updateAt WHERE id = :id")
+    suspend fun updatePinStatusWithTime(id: String, isPinned: Boolean, updateAt: Long)
+
+    @Query(
+        "UPDATE conversationentity SET title = :title, root_id = :rootId, " +
+            "branch_number = :branchNumber, update_at = :updateAt WHERE id = :id"
+    )
+    suspend fun updateTitleAndBranch(
+        id: String,
+        title: String,
+        rootId: String,
+        branchNumber: Int?,
+        updateAt: Long,
+    )
+
+    @Query("UPDATE conversationentity SET assistant_id = :assistantId, update_at = :updateAt WHERE id = :id")
+    suspend fun updateAssistantId(id: String, assistantId: String, updateAt: Long)
+
+    @Query("UPDATE conversationentity SET enabled_mode_ids = :enabledModeIdsJson, update_at = :updateAt WHERE id = :id")
+    suspend fun updateEnabledModeIds(id: String, enabledModeIdsJson: String, updateAt: Long)
+
+    @Query("UPDATE conversationentity SET suggestions = :suggestionsJson WHERE id = :id")
+    suspend fun updateSuggestions(id: String, suggestionsJson: String)
+
+    @Query(
+        "UPDATE conversationentity SET context_summary = :summary, " +
+            "context_summary_up_to_index = :upToIndex, " +
+            "last_refresh_time = :lastRefreshTime, " +
+            "context_summary_boundaries = :boundariesJson WHERE id = :id"
+    )
+    suspend fun updateContextSummaryMetadata(
+        id: String,
+        summary: String,
+        upToIndex: Int,
+        lastRefreshTime: Long,
+        boundariesJson: String,
+    )
+
+    @Query(
+        "UPDATE conversationentity SET " +
+            "assistant_id = :assistantId, " +
+            "title = :title, " +
+            "nodes = :nodes, " +
+            "create_at = :createAt, " +
+            "update_at = :updateAt, " +
+            "truncate_index = :truncateIndex, " +
+            "suggestions = :chatSuggestions, " +
+            "is_pinned = :isPinned, " +
+            "is_consolidated = :isConsolidated, " +
+            "enabled_mode_ids = :enabledModeIds, " +
+            "explicit_skill_context_ids = :explicitSkillContextIds, " +
+            "root_id = :rootId, " +
+            "branch_number = :branchNumber, " +
+            "context_summary = :contextSummary, " +
+            "context_summary_up_to_index = :contextSummaryUpToIndex, " +
+            "last_prune_time = :lastPruneTime, " +
+            "last_prune_message_count = :lastPruneMessageCount, " +
+            "last_refresh_time = :lastRefreshTime, " +
+            "context_summary_boundaries = :contextSummaryBoundaries, " +
+            "session_memories = :sessionMemories, " +
+            "workspace_override_id = :workspaceOverrideId, " +
+            "workspace_cwd = :workspaceCwd, " +
+            "project_id = :projectId " +
+            "WHERE id = :id"
+    )
+    suspend fun updateWithoutSearchText(
+        id: String,
+        assistantId: String,
+        title: String,
+        nodes: String,
+        createAt: Long,
+        updateAt: Long,
+        truncateIndex: Int,
+        chatSuggestions: String,
+        isPinned: Boolean,
+        isConsolidated: Boolean,
+        enabledModeIds: String,
+        explicitSkillContextIds: String,
+        rootId: String,
+        branchNumber: Int?,
+        contextSummary: String,
+        contextSummaryUpToIndex: Int,
+        lastPruneTime: Long,
+        lastPruneMessageCount: Int,
+        lastRefreshTime: Long,
+        contextSummaryBoundaries: String,
+        sessionMemories: String,
+        workspaceOverrideId: String?,
+        workspaceCwd: String?,
+        projectId: String?,
+    )
 
     @Query("UPDATE conversationentity SET is_consolidated = :isConsolidated WHERE id = :id")
     suspend fun updateConsolidatedStatus(id: String, isConsolidated: Boolean)

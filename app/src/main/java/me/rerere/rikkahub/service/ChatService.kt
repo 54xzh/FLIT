@@ -541,6 +541,8 @@ class ChatService(
 
     // 存储每个对话的状态
     private val conversations = ConcurrentHashMap<Uuid, MutableStateFlow<Conversation>>()
+    private val conversationContentRevisions = ConcurrentHashMap<Uuid, Long>()
+    private val persistedContentRevisions = ConcurrentHashMap<Uuid, Long>()
 
     private val pendingUiWelcomePhraseForAppContext = ConcurrentHashMap<Uuid, String>()
 
@@ -1541,7 +1543,7 @@ class ChatService(
             )
 
             if (updatedConversation != currentConversation) {
-                updateConversation(conversationId, updatedConversation)
+                updateConversation(conversationId, updatedConversation, trackContentChange = false)
             }
 
             return@withLock prependNodes.size
@@ -1801,7 +1803,7 @@ class ChatService(
 
         val conversation = loadResult.getOrNull()
         if (conversation != null) {
-            updateConversation(conversationId, conversation)
+            updateConversation(conversationId, conversation, markPersisted = true)
             syncChatTargetToConversation(conversation.assistantId, chatTargetBeforeLoad)
             return ConversationInitializationResult(
                 initialized = true,
@@ -1882,7 +1884,7 @@ class ChatService(
         val conversation = withContext(Dispatchers.IO) {
             conversationRepo.getConversationById(conversationId)
         } ?: return null
-        updateConversation(conversationId, conversation)
+        updateConversation(conversationId, conversation, markPersisted = true)
         return conversation
     }
 
@@ -4968,12 +4970,17 @@ class ChatService(
                 rootId = latestConversation.id,
                 branchNumber = null,
             )
-            conversationRepo.detachBranch(conversationId)
             if (getGenerationJob(conversationId) != null) {
                 // 避免生成中写库（可能会落入一份“未完成的 messageNodes”），但 UI 需要立即看到标题变化。
+                conversationRepo.detachBranch(conversationId)
                 updateConversation(conversationId, patchedConversation)
             } else {
-                saveConversation(conversationId, patchedConversation)
+                updateConversationTitle(
+                    conversationId = conversationId,
+                    title = titleTrimmed,
+                    detachBranch = true,
+                    updateAt = Instant.now(),
+                )
             }
         }.onFailure {
             Log.e(TAG, "generateTitle failed: ${it.message}", it)
@@ -5105,7 +5112,7 @@ class ChatService(
                 // 生成中只更新内存，落库交给下一次消息完成时一起保存。
                 updateConversation(conversationId, patchedConversation)
             } else {
-                saveConversation(conversationId, patchedConversation)
+                updateConversationSuggestions(conversationId, suggestions)
             }
         }.onFailure {
             it.printStackTrace()
@@ -5138,6 +5145,8 @@ class ChatService(
         deletedConversationIds.add(conversationId)
         interactiveStateRepo.forgetConversation(conversationId.toString())
         conversations.remove(conversationId)
+        conversationContentRevisions.remove(conversationId)
+        persistedContentRevisions.remove(conversationId)
         // 取消遗留的抽屉删除 job (4 秒撤销窗口) 并清撤销快照: 若同一会话先被抽屉删、4 秒内
         // 又被其它入口删, 抽屉遗留 job 到期后会清工作区/文件并 remove 标记, 干扰本次删除的
         // 标记保护。这里主动 cancel + 清除, 让本次删除独占该会话的删除协调。
@@ -5397,7 +5406,10 @@ class ChatService(
         job = appScope.launch(start = CoroutineStart.LAZY) {
             try {
                 delay(GENERATION_DRAFT_SAVE_INTERVAL_MS)
-                saveGenerationDraftSnapshot(conversationId)
+                saveGenerationDraftSnapshot(
+                    conversationId = conversationId,
+                    deferSearchTextRebuild = true,
+                )
             } finally {
                 generationDraftSaveJobs.remove(conversationId, job)
             }
@@ -5436,19 +5448,26 @@ class ChatService(
         saveGenerationDraftSnapshot(
             conversationId = conversationId,
             nonCancellable = nonCancellable,
+            deferSearchTextRebuild = false,
         )
     }
 
     private suspend fun saveGenerationDraftSnapshot(
         conversationId: Uuid,
         nonCancellable: Boolean = false,
+        deferSearchTextRebuild: Boolean = false,
     ) {
         if (temporaryConversations.contains(conversationId)) return
         val conversation = getConversationFlow(conversationId).value
         if (conversation.id != conversationId) return
         // 只写 DB，不回写内存——避免与主流 collect 的 updateConversation 交错时
         // 旧快照覆盖刚到达的新内容（尾部丢失）。
-        saveConversationDbOnly(conversationId, conversation, nonCancellable = nonCancellable)
+        saveConversationDbOnly(
+            conversationId = conversationId,
+            conversation = conversation,
+            nonCancellable = nonCancellable,
+            deferSearchTextRebuild = deferSearchTextRebuild,
+        )
     }
 
     // 更新对话
@@ -5456,6 +5475,8 @@ class ChatService(
         conversationId: Uuid,
         conversation: Conversation,
         checkDeletedFiles: Boolean = true,
+        markPersisted: Boolean = false,
+        trackContentChange: Boolean = true,
     ) {
         val sanitizedConversation = conversationRepo.sanitizeWorkspaceOverride(conversation)
         if (sanitizedConversation.id != conversationId) return
@@ -5463,16 +5484,32 @@ class ChatService(
         // 若此处仍 getOrPut 会在内存里重建该会话 StateFlow, 让后续 flushConversationToDb 读到
         // 残留内存态 (id 匹配) 绕过空对话守卫。命中删除标记直接跳过, 与 DB 写入侧的拦截一致。
         if (deletedConversationIds.contains(conversationId)) return
+        val existingFlow = conversations[conversationId]
+        val previousConversation = existingFlow?.value
         if (checkDeletedFiles) {
-            checkFilesDelete(sanitizedConversation, getConversationFlow(conversationId).value)
+            checkFilesDelete(sanitizedConversation, previousConversation ?: getConversationFlow(conversationId).value)
         }
-        val flow = conversations.getOrPut(conversationId) { MutableStateFlow(sanitizedConversation) }
+        val flow = existingFlow ?: conversations.getOrPut(conversationId) { MutableStateFlow(sanitizedConversation) }
         // 二次校验: 上面的标记检查通过后, 若另一线程的 deleteConversation 恰好在此处之前
         // 执行了 conversations.remove + 置标记, getOrPut 会把刚被清掉的 StateFlow 重建回来,
         // 形成 4 秒后标记清掉仍能被读到/落盘的内存泄漏。命中则回滚刚建的 flow, 与删除侧对齐。
         if (deletedConversationIds.contains(conversationId)) {
             conversations.remove(conversationId)
+            conversationContentRevisions.remove(conversationId)
+            persistedContentRevisions.remove(conversationId)
             return
+        }
+        if (markPersisted) {
+            val rev = conversationContentRevisions.computeIfAbsent(conversationId) { 0L }
+            persistedContentRevisions[conversationId] = rev
+        } else if (trackContentChange && previousConversation != null && previousConversation.id == conversationId) {
+            val contentMutated = previousConversation.assistantId != sanitizedConversation.assistantId ||
+                previousConversation.truncateIndex != sanitizedConversation.truncateIndex ||
+                (previousConversation.messageNodes !== sanitizedConversation.messageNodes &&
+                    previousConversation.messageNodes != sanitizedConversation.messageNodes)
+            if (contentMutated) {
+                conversationContentRevisions.compute(conversationId) { _, current -> (current ?: 0L) + 1L }
+            }
         }
         flow.value = sanitizedConversation
         // 若工作区恰好在上面的失效检查与状态写入之间被删除，再过滤一次即可收敛；
@@ -5776,7 +5813,15 @@ class ChatService(
                                 lockedLatest.contextSummaryPendingBoundaryIndex
                             },
                         )
-                        conversationRepo.updateConversation(merged)
+                        if (!temporaryConversations.contains(conversationId)) {
+                            conversationRepo.updateContextSummaryMetadata(
+                                conversationId = conversationId,
+                                contextSummary = summary,
+                                contextSummaryUpToIndex = safeSummaryUpToIndex,
+                                lastRefreshTime = now,
+                                contextSummaryBoundaries = updatedSummaryBoundaries,
+                            )
+                        }
                         // 把锁内合并的最新态回填给外层, 供后续 updateConversation 写内存, 保持内存与 DB 一致。
                         updatedConversation = merged
                         false
@@ -5786,7 +5831,7 @@ class ChatService(
             // 内存态仍需更新 (即便跳过落库), 让 UI 立刻反映 summary; 若会话已删除, updateConversation
             // 内的删除标记守卫会自行跳过, 无需在此二次判断。
             if (!skipPersist) {
-                updateConversation(conversationId, updatedConversation)
+                updateConversation(conversationId, updatedConversation, trackContentChange = false)
             }
 
             Log.i(TAG, "summarizeAndRefresh: Summarized ${messagesToSummarize.size} new messages, saved ~${originalTokens - summaryTokens} tokens")
@@ -5820,10 +5865,30 @@ class ChatService(
             } else if (currentConversation.contextSummary?.trim() == updatedSummary) {
                 true
             } else {
-                saveConversation(
+                updateConversation(
                     conversationId = conversationId,
-                    conversation = currentConversation.copy(contextSummary = updatedSummary)
+                    conversation = currentConversation.copy(contextSummary = updatedSummary),
+                    trackContentChange = false,
                 )
+                if (!temporaryConversations.contains(conversationId)) {
+                    val writeMutex = writeMutexFor(conversationId)
+                    writeMutex.withLock {
+                        if (deletedConversationIds.contains(conversationId)) return@withLock
+                        val lockedLatest = conversations[conversationId]?.value ?: currentConversation
+                        if (lockedLatest.id != conversationId) return@withLock
+                        if (conversationRepo.conversationExists(conversationId)) {
+                            conversationRepo.updateContextSummaryMetadata(
+                                conversationId = conversationId,
+                                contextSummary = updatedSummary,
+                                contextSummaryUpToIndex = lockedLatest.contextSummaryUpToIndex,
+                                lastRefreshTime = lockedLatest.lastRefreshTime,
+                                contextSummaryBoundaries = lockedLatest.contextSummaryBoundaries,
+                            )
+                        } else if (lockedLatest.title.isNotBlank() || lockedLatest.messageNodes.isNotEmpty()) {
+                            conversationRepo.insertConversation(lockedLatest)
+                        }
+                    }
+                }
                 true
             }
         } catch (e: Exception) {
@@ -5936,6 +6001,214 @@ class ChatService(
     }
 
 
+    suspend fun updateConversationPinStatus(
+        conversationId: Uuid,
+        isPinned: Boolean,
+        updateAt: Instant = Instant.now(),
+    ) {
+        if (deletedConversationIds.contains(conversationId)) return
+        conversations[conversationId]?.value?.let { current ->
+            if (current.id == conversationId) {
+                updateConversation(
+                    conversationId = conversationId,
+                    conversation = current.copy(isPinned = isPinned, updateAt = updateAt),
+                    checkDeletedFiles = false,
+                    trackContentChange = false,
+                )
+            }
+        }
+        if (temporaryConversations.contains(conversationId)) return
+        withContext(Dispatchers.IO) {
+            val writeMutex = writeMutexFor(conversationId)
+            writeMutex.withLock {
+                if (deletedConversationIds.contains(conversationId)) return@withLock
+                if (conversationRepo.conversationExists(conversationId)) {
+                    conversationRepo.updatePinStatus(conversationId, isPinned, updateAt)
+                } else {
+                    val latest = conversations[conversationId]?.value
+                    if (latest != null && latest.id == conversationId && (latest.title.isNotBlank() || latest.messageNodes.isNotEmpty())) {
+                        conversationRepo.insertConversation(latest)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun updateConversationTitle(
+        conversationId: Uuid,
+        title: String,
+        detachBranch: Boolean,
+        updateAt: Instant = Instant.now(),
+    ) {
+        if (deletedConversationIds.contains(conversationId)) return
+        val inMemory = conversations[conversationId]?.value?.takeIf { it.id == conversationId }
+        if (inMemory != null) {
+            val patched = if (detachBranch) {
+                inMemory.copy(
+                    title = title,
+                    rootId = inMemory.id,
+                    branchNumber = null,
+                    updateAt = updateAt,
+                )
+            } else {
+                inMemory.copy(
+                    title = title,
+                    updateAt = updateAt,
+                )
+            }
+            updateConversation(
+                conversationId = conversationId,
+                conversation = patched,
+                checkDeletedFiles = false,
+                trackContentChange = false,
+            )
+        }
+        if (temporaryConversations.contains(conversationId)) return
+        withContext(Dispatchers.IO) {
+            val writeMutex = writeMutexFor(conversationId)
+            writeMutex.withLock {
+                if (deletedConversationIds.contains(conversationId)) return@withLock
+                val latest = conversations[conversationId]?.value?.takeIf { it.id == conversationId }
+                if (conversationRepo.conversationExists(conversationId)) {
+                    val (resolvedRootId, resolvedBranchNumber) = if (detachBranch) {
+                        conversationId to null
+                    } else if (latest != null) {
+                        latest.rootId to latest.branchNumber
+                    } else {
+                        val existing = conversationRepo.getPinAndBranchById(conversationId)
+                        val rootId = existing?.rootId?.let { runCatching { Uuid.parse(it) }.getOrNull() } ?: conversationId
+                        rootId to existing?.branchNumber
+                    }
+                    conversationRepo.updateTitleAndBranch(
+                        conversationId = conversationId,
+                        title = title,
+                        rootId = resolvedRootId,
+                        branchNumber = resolvedBranchNumber,
+                        updateAt = updateAt,
+                    )
+                } else if (latest != null && (latest.title.isNotBlank() || latest.messageNodes.isNotEmpty())) {
+                    conversationRepo.insertConversation(latest)
+                    val rev = conversationContentRevisions.computeIfAbsent(conversationId) { 0L }
+                    persistedContentRevisions[conversationId] = rev
+                }
+            }
+        }
+    }
+
+    suspend fun moveConversationAssistant(
+        conversationId: Uuid,
+        assistantId: Uuid,
+        updateAt: Instant = Instant.now(),
+    ) {
+        if (deletedConversationIds.contains(conversationId)) return
+        conversations[conversationId]?.value?.let { current ->
+            if (current.id == conversationId) {
+                updateConversation(
+                    conversationId = conversationId,
+                    conversation = current.copy(assistantId = assistantId, updateAt = updateAt),
+                    checkDeletedFiles = false,
+                )
+            }
+        }
+        if (temporaryConversations.contains(conversationId)) return
+        withContext(Dispatchers.IO) {
+            val writeMutex = writeMutexFor(conversationId)
+            writeMutex.withLock {
+                if (deletedConversationIds.contains(conversationId)) return@withLock
+                if (conversationRepo.conversationExists(conversationId)) {
+                    val invalidated = conversationRepo.updateAssistantId(conversationId, assistantId, updateAt)
+                    if (invalidated) {
+                        conversations[conversationId]?.value?.let { latest ->
+                            if (latest.id == conversationId && latest.isConsolidated) {
+                                updateConversation(
+                                    conversationId = conversationId,
+                                    conversation = latest.copy(isConsolidated = false),
+                                    checkDeletedFiles = false,
+                                    trackContentChange = false,
+                                )
+                            }
+                        }
+                    }
+                    conversationContentRevisions[conversationId]?.let { rev ->
+                        persistedContentRevisions[conversationId] = rev
+                    }
+                } else {
+                    val latest = conversations[conversationId]?.value
+                    if (latest != null && latest.id == conversationId && (latest.title.isNotBlank() || latest.messageNodes.isNotEmpty())) {
+                        conversationRepo.insertConversation(latest)
+                        val rev = conversationContentRevisions.computeIfAbsent(conversationId) { 0L }
+                        persistedContentRevisions[conversationId] = rev
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun updateConversationEnabledModeIds(
+        conversationId: Uuid,
+        enabledModeIds: Set<Uuid>,
+        updateAt: Instant = Instant.now(),
+    ) {
+        if (deletedConversationIds.contains(conversationId)) return
+        conversations[conversationId]?.value?.let { current ->
+            if (current.id == conversationId) {
+                updateConversation(
+                    conversationId = conversationId,
+                    conversation = current.copy(enabledModeIds = enabledModeIds, updateAt = updateAt),
+                    checkDeletedFiles = false,
+                    trackContentChange = false,
+                )
+            }
+        }
+        if (temporaryConversations.contains(conversationId)) return
+        withContext(Dispatchers.IO) {
+            val writeMutex = writeMutexFor(conversationId)
+            writeMutex.withLock {
+                if (deletedConversationIds.contains(conversationId)) return@withLock
+                if (conversationRepo.conversationExists(conversationId)) {
+                    conversationRepo.updateEnabledModeIds(conversationId, enabledModeIds, updateAt)
+                } else {
+                    val latest = conversations[conversationId]?.value
+                    if (latest != null && latest.id == conversationId && (latest.title.isNotBlank() || latest.messageNodes.isNotEmpty())) {
+                        conversationRepo.insertConversation(latest)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun updateConversationSuggestions(
+        conversationId: Uuid,
+        suggestions: List<String>,
+    ) {
+        if (deletedConversationIds.contains(conversationId)) return
+        conversations[conversationId]?.value?.let { current ->
+            if (current.id == conversationId) {
+                updateConversation(
+                    conversationId = conversationId,
+                    conversation = current.copy(chatSuggestions = suggestions),
+                    checkDeletedFiles = false,
+                    trackContentChange = false,
+                )
+            }
+        }
+        if (temporaryConversations.contains(conversationId)) return
+        withContext(Dispatchers.IO) {
+            val writeMutex = writeMutexFor(conversationId)
+            writeMutex.withLock {
+                if (deletedConversationIds.contains(conversationId)) return@withLock
+                if (conversationRepo.conversationExists(conversationId)) {
+                    conversationRepo.updateChatSuggestions(conversationId, suggestions)
+                } else {
+                    val latest = conversations[conversationId]?.value
+                    if (latest != null && latest.id == conversationId && (latest.title.isNotBlank() || latest.messageNodes.isNotEmpty())) {
+                        conversationRepo.insertConversation(latest)
+                    }
+                }
+            }
+        }
+    }
+
     // 保存对话
     suspend fun saveConversation(conversationId: Uuid, conversation: Conversation) {
         val currentConversation = getConversationFlow(conversationId).value
@@ -5987,10 +6260,23 @@ class ChatService(
                     )
                     if (toPersist.title.isBlank() && toPersist.messageNodes.isEmpty()) return@withContext
                     // 轻量存在性检查代替整行读取：此前仅为判断 insert/update 就要解码一遍全部消息 JSON
+                    val currentRev = conversationContentRevisions[conversationId]
+                    val persistedRev = persistedContentRevisions[conversationId]
+                    val contentChanged = if (currentRev != null && persistedRev != null) {
+                        currentRev != persistedRev
+                    } else {
+                        null
+                    }
                     if (!conversationRepo.conversationExists(toPersist.id)) {
                         conversationRepo.insertConversation(toPersist)
                     } else {
-                        conversationRepo.updateConversation(toPersist)
+                        conversationRepo.updateConversation(
+                            conversation = toPersist,
+                            contentChanged = contentChanged,
+                        )
+                    }
+                    if (currentRev != null) {
+                        persistedContentRevisions[conversationId] = currentRev
                     }
                 }
             }
@@ -6041,6 +6327,7 @@ class ChatService(
         conversationId: Uuid,
         conversation: Conversation,
         nonCancellable: Boolean = false,
+        deferSearchTextRebuild: Boolean = false,
     ) {
         if (temporaryConversations.contains(conversationId)) return
         // 锁外的快速预检: 内存已被清成占位会话 (id 不匹配) 时直接跳过, 避免无谓排队等锁。
@@ -6069,10 +6356,24 @@ class ChatService(
                     // 空对话不落库
                     if (toPersist.title.isBlank() && toPersist.messageNodes.isEmpty()) return@withContext
                     // 轻量存在性检查代替整行读取：此前仅为判断 insert/update 就要解码一遍全部消息 JSON
+                    val currentRev = conversationContentRevisions[conversationId]
+                    val persistedRev = persistedContentRevisions[conversationId]
+                    val contentChanged = if (currentRev != null && persistedRev != null) {
+                        currentRev != persistedRev
+                    } else {
+                        null
+                    }
                     if (!conversationRepo.conversationExists(toPersist.id)) {
                         conversationRepo.insertConversation(toPersist)
                     } else {
-                        conversationRepo.updateConversation(toPersist)
+                        conversationRepo.updateConversation(
+                            conversation = toPersist,
+                            contentChanged = contentChanged,
+                            deferSearchTextRebuild = deferSearchTextRebuild,
+                        )
+                    }
+                    if (currentRev != null) {
+                        persistedContentRevisions[conversationId] = currentRev
                     }
                 }
             }
@@ -6171,10 +6472,12 @@ class ChatService(
         liveUpdateNotifier.cancel(conversationId)
         clearLiveUpdateSession(conversationId)
         conversations.remove(conversationId)
+        conversationContentRevisions.remove(conversationId)
+        persistedContentRevisions.remove(conversationId)
 
         appScope.launch(Dispatchers.IO) {
             val existsInDb = runCatching {
-                conversationRepo.getConversationById(conversationId) != null
+                conversationRepo.conversationExists(conversationId)
             }.getOrDefault(false)
             if (existsInDb) return@launch
             settingsStore.update { current ->
