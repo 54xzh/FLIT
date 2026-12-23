@@ -177,7 +177,7 @@ fun Application.configureWebApi(
                 val settings = settingsStore.settingsFlow.value
                 val generationJobs = chatService.getConversationJobs().first()
                 val conversations = withContext(Dispatchers.IO) {
-                    conversationRepo.getConversationsOfAssistant(settings.assistantId).first()
+                    conversationRepo.getLightConversationsOfAssistant(settings.assistantId).first()
                 }
 
                 call.respond(
@@ -261,7 +261,7 @@ private fun Route.webRoutes(
             val settings = settingsStore.settingsFlow.value
             val generationJobs = chatService.getConversationJobs().first()
             val conversations = withContext(Dispatchers.IO) {
-                conversationRepo.getConversationsOfAssistant(settings.assistantId).first()
+                conversationRepo.getLightConversationsOfAssistant(settings.assistantId).first()
             }.sortedForWeb()
 
             call.respond(
@@ -285,25 +285,21 @@ private fun Route.webRoutes(
             }
 
             val generationJobs = chatService.getConversationJobs().first()
-            val conversations = withContext(Dispatchers.IO) {
-                conversationRepo.getConversationsOfAssistant(settings.assistantId).first()
+            val paged = withContext(Dispatchers.IO) {
+                conversationRepo.getLightConversationsOfAssistantPaged(
+                    assistantId = settings.assistantId,
+                    query = query,
+                    offset = offset,
+                    limit = limit,
+                )
             }
-                .asSequence()
-                .filter { conversation ->
-                    query.isBlank() || conversation.title.contains(query, ignoreCase = true)
-                }
-                .sortedWith(compareByDescending<Conversation> { it.isPinned }.thenByDescending { it.updateAt })
-                .toList()
-
-            val items = conversations.drop(offset).take(limit)
-            val nextOffset = (offset + items.size).takeIf { it < conversations.size }
 
             call.respond(
                 PagedResult(
-                    items = items.map { conversation ->
+                    items = paged.items.map { conversation ->
                         conversation.toListDto(isGenerating = generationJobs[conversation.id] != null)
                     },
-                    nextOffset = nextOffset,
+                    nextOffset = paged.nextOffset,
                 )
             )
         }
@@ -346,14 +342,16 @@ private fun Route.webRoutes(
                     .distinctUntilChanged()
                     .collectLatest { assistantId ->
                         combine(
-                            conversationRepo.getConversationsOfAssistant(assistantId),
+                            conversationRepo.getConversationStreamProjectionsOfAssistant(assistantId),
                             chatService.getConversationJobs(),
-                        ) { conversations, generationJobs ->
-                            conversations.map { conversation ->
+                        ) { projections, generationJobs ->
+                            projections.mapNotNull { projection ->
+                                val id = runCatching { Uuid.parse(projection.id) }.getOrNull()
+                                    ?: return@mapNotNull null
                                 Triple(
-                                    conversation.id,
-                                    conversation.updateAt.toEpochMilli(),
-                                    generationJobs[conversation.id] != null,
+                                    id,
+                                    projection.updateAt,
+                                    generationJobs[id] != null,
                                 )
                             }
                         }.distinctUntilChanged().collect {

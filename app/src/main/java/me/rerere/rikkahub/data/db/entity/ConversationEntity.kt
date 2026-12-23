@@ -38,6 +38,10 @@ data class ConversationEntity(
     val isPinned: Boolean,
     @ColumnInfo(name = "is_consolidated", defaultValue = "0")
     val isConsolidated: Boolean = false,
+    @ColumnInfo(name = "has_consolidation_messages", defaultValue = "0")
+    val hasConsolidationMessages: Boolean = false,
+    @ColumnInfo(name = "consolidation_flag_version", defaultValue = "0")
+    val consolidationFlagVersion: Int = 0,
     @ColumnInfo(name = "enabled_mode_ids", defaultValue = "[]")
     val enabledModeIds: String = "[]",
     @ColumnInfo(name = "explicit_skill_context_ids", defaultValue = "[]")

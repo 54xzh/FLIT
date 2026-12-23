@@ -234,11 +234,19 @@ fun UIMessage.toMessageNode(): MessageNode {
  * (at least one user message and at least one assistant message).
  */
 fun Conversation.hasMessagesForConsolidation(): Boolean {
-    val allMessages = messageNodes.mapNotNull { node ->
+    return messageNodes.hasMessagesForConsolidation()
+}
+
+/**
+ * Checks whether a message node list contains valid content for memory consolidation
+ * (at least one user message and at least one assistant message) with valid select indices.
+ */
+fun List<MessageNode>.hasMessagesForConsolidation(): Boolean {
+    val allMessages = mapNotNull { node ->
         node.messages.getOrNull(node.selectIndex)
     }
 
-    if (allMessages.size != messageNodes.size) {
+    if (allMessages.size != size) {
         return false
     }
 
