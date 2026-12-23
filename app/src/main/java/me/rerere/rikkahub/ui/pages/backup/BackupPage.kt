@@ -74,8 +74,14 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import android.content.ContentResolver
+import android.net.Uri
 import me.rerere.rikkahub.ui.components.ui.ToastType
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.ObjectStorageConfig
 import me.rerere.rikkahub.data.datastore.WebDavConfig
@@ -96,6 +102,8 @@ import org.koin.androidx.compose.koinViewModel
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -1363,15 +1371,12 @@ private fun ImportExportPage(
                     // 导出文件
                     val exportFile = vm.exportToFile()
 
-                    // 复制到用户选择的位置
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-
-                    // 清理临时文件
-                    exportFile.delete()
+                    // 在 IO 线程复制到用户选择的位置并清理临时文件
+                    copyExportFileToUri(
+                        contentResolver = context.contentResolver,
+                        exportFile = exportFile,
+                        targetUri = targetUri,
+                    )
 
                     toaster.show(
                         context.getString(R.string.backup_page_backup_success),
@@ -1398,12 +1403,11 @@ private fun ImportExportPage(
                 isExporting = true
                 runCatching {
                     val exportFile = vm.exportRikkaHubCompat()
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-                    exportFile.delete()
+                    copyExportFileToUri(
+                        contentResolver = context.contentResolver,
+                        exportFile = exportFile,
+                        targetUri = targetUri,
+                    )
                     toaster.show(
                         context.getString(R.string.backup_page_backup_success),
                         type = ToastType.Success
@@ -1432,15 +1436,16 @@ private fun ImportExportPage(
                     when (importType) {
                         "local" -> {
                             // 本地备份导入：处理zip文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_restore_${System.currentTimeMillis()}.zip")
+                            var tempFile: File? = null
                             var restoreOwnsTempFile = false
                             try {
-                                context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                    FileOutputStream(tempFile).use { outputStream ->
-                                        inputStream.copyTo(outputStream)
-                                    }
-                                }
+                                tempFile = copyUriToTempFile(
+                                    contentResolver = context.contentResolver,
+                                    sourceUri = sourceUri,
+                                    createTempFile = {
+                                        File(context.cacheDir, "temp_restore_${System.currentTimeMillis()}.zip")
+                                    },
+                                )
 
                                 // 恢复任务接管文件后，即使页面销毁也由 BackupVM 在任务结束时清理。
                                 restoreOwnsTempFile = true
@@ -1449,7 +1454,9 @@ private fun ImportExportPage(
                                     deleteAfterRestore = true,
                                 )
                             } finally {
-                                if (!restoreOwnsTempFile) tempFile.delete()
+                                if (!restoreOwnsTempFile) {
+                                    tempFile?.let { deleteTempFileOnIo(it) }
+                                }
                             }
                         }
                     }
@@ -1679,4 +1686,83 @@ private fun BackupDialog(
             }
         },
     )
+}
+
+internal suspend fun copyExportFileToUri(
+    contentResolver: ContentResolver,
+    exportFile: File,
+    targetUri: Uri,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    copyExportFileToOutputStream(
+        exportFile = exportFile,
+        openOutputStream = { contentResolver.openOutputStream(targetUri) },
+        ioDispatcher = ioDispatcher,
+    )
+}
+
+internal suspend fun copyExportFileToOutputStream(
+    exportFile: File,
+    openOutputStream: () -> OutputStream?,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    try {
+        withContext(ioDispatcher) {
+            openOutputStream()?.use { outputStream ->
+                FileInputStream(exportFile).use { inputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+        }
+    } finally {
+        withContext(NonCancellable + ioDispatcher) {
+            exportFile.delete()
+        }
+    }
+}
+
+internal suspend fun copyUriToTempFile(
+    contentResolver: ContentResolver,
+    sourceUri: Uri,
+    createTempFile: () -> File,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): File = copyInputStreamToTempFile(
+    openInputStream = { contentResolver.openInputStream(sourceUri) },
+    createTempFile = createTempFile,
+    ioDispatcher = ioDispatcher,
+)
+
+internal suspend fun copyInputStreamToTempFile(
+    openInputStream: () -> InputStream?,
+    createTempFile: () -> File,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+): File {
+    var tempFile: File? = null
+    return try {
+        withContext(ioDispatcher) {
+            val destination = createTempFile().also { tempFile = it }
+            openInputStream()?.use { inputStream ->
+                FileOutputStream(destination).use { outputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+            destination
+        }
+    } catch (t: Throwable) {
+        tempFile?.let { file ->
+            withContext(NonCancellable + ioDispatcher) {
+                file.delete()
+            }
+        }
+        throw t
+    }
+}
+
+internal suspend fun deleteTempFileOnIo(
+    file: File,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    withContext(NonCancellable + ioDispatcher) {
+        file.delete()
+    }
 }
