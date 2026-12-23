@@ -3041,4 +3041,10 @@
   <string name="generation_aborted_malformed_tool_call">模型中断了工具调用（%1$s），请重试</string>
   <string name="generation_blocked_safety">回复已被模型安全策略拦截（%1$s）</string>
   <string name="generation_blocked_recitation">回复因版权或引用限制被中止（%1$s）</string>
+  <string name="setting_page_appearance_and_display">外观与显示</string>
+  <string name="setting_page_chat_and_behavior">聊天与行为</string>
+  <string name="setting_page_assistants_and_extensions">助手与扩展</string>
+  <string name="setting_page_data_and_about">数据与关于</string>
+  <string name="setting_advanced_page_behavior_title">启动与通知</string>
+  <string name="menu_page_image_generation_legacy">图片生成（旧版）</string>
 </resources>

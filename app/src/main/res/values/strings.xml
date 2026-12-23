@@ -3118,4 +3118,10 @@
     <string name="generation_aborted_malformed_tool_call">Model interrupted tool call (%1$s). Please try again.</string>
     <string name="generation_blocked_safety">Response was blocked by model safety policy (%1$s).</string>
     <string name="generation_blocked_recitation">Response was stopped due to recitation filter (%1$s).</string>
+    <string name="setting_page_appearance_and_display">Appearance &amp; Display</string>
+    <string name="setting_page_chat_and_behavior">Chat &amp; Behavior</string>
+    <string name="setting_page_assistants_and_extensions">Assistants &amp; Extensions</string>
+    <string name="setting_page_data_and_about">Data &amp; About</string>
+    <string name="setting_advanced_page_behavior_title">Startup &amp; Notifications</string>
+    <string name="menu_page_image_generation_legacy">Image Gen (Legacy)</string>
 </resources>

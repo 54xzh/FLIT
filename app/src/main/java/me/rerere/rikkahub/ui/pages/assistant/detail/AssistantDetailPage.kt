@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.DataObject
 import androidx.compose.material.icons.rounded.Memory
@@ -140,13 +141,14 @@ fun AssistantDetailPage(
         assistant = assistant,
         startRoute = startRoute,
         snackbarHostState = snackbarHostState,
-        homeContent = { onNavigateToProfile, onNavigateToModel, onNavigateToPrompts, onNavigateToContextManagement, onNavigateToTools, onNavigateToMemory, onNavigateToUI, onNavigateToAdvanced ->
+        homeContent = { onNavigateToProfile, onNavigateToModel, onNavigateToPrompts, onNavigateToContextManagement, onNavigateToLorebooks, onNavigateToTools, onNavigateToMemory, onNavigateToUI, onNavigateToAdvanced ->
             AssistantDetailHome(
                 assistant = assistant,
                 onNavigateToProfile = onNavigateToProfile,
                 onNavigateToModel = onNavigateToModel,
                 onNavigateToPrompts = onNavigateToPrompts,
                 onNavigateToContextManagement = onNavigateToContextManagement,
+                onNavigateToLorebooks = onNavigateToLorebooks,
                 onNavigateToTools = onNavigateToTools,
                 onNavigateToMemory = onNavigateToMemory,
                 onNavigateToUI = onNavigateToUI,
@@ -251,6 +253,7 @@ internal fun AssistantDetailScaffold(
         onNavigateToModel: () -> Unit,
         onNavigateToPrompts: () -> Unit,
         onNavigateToContextManagement: () -> Unit,
+        onNavigateToLorebooks: () -> Unit,
         onNavigateToTools: () -> Unit,
         onNavigateToMemory: () -> Unit,
         onNavigateToUI: () -> Unit,
@@ -364,6 +367,7 @@ internal fun AssistantDetailScaffold(
                     { navController.navigate(AssistantDetailRoutes.MODEL) },
                     { navController.navigate(AssistantDetailRoutes.PROMPTS) },
                     { navController.navigate(AssistantDetailRoutes.CONTEXT_MANAGEMENT) },
+                    { navController.navigate(AssistantDetailRoutes.LOREBOOKS) },
                     { navController.navigate(AssistantDetailRoutes.TOOLS) },
                     { navController.navigate(AssistantDetailRoutes.MEMORY) },
                     { navController.navigate(AssistantDetailRoutes.UI) },
@@ -426,12 +430,13 @@ internal fun AssistantDetailScaffold(
  * Home screen with header and navigation cards
  */
 @Composable
-private fun AssistantDetailHome(
+internal fun AssistantDetailHome(
     assistant: Assistant,
     onNavigateToProfile: () -> Unit,
     onNavigateToModel: () -> Unit,
     onNavigateToPrompts: () -> Unit,
     onNavigateToContextManagement: () -> Unit,
+    onNavigateToLorebooks: () -> Unit,
     onNavigateToTools: () -> Unit,
     onNavigateToMemory: () -> Unit,
     onNavigateToUI: () -> Unit,
@@ -503,13 +508,6 @@ private fun AssistantDetailHome(
             )
 
             NavigationCard(
-                icon = Icons.Rounded.DataObject,
-                title = stringResource(R.string.context_management_title),
-                description = stringResource(R.string.context_management_desc),
-                onClick = onNavigateToContextManagement
-            )
-
-            NavigationCard(
                 icon = Icons.Rounded.Psychology,
                 title = stringResource(R.string.assistant_page_group_models),
                 description = stringResource(R.string.assistant_page_tab_model_desc),
@@ -519,10 +517,10 @@ private fun AssistantDetailHome(
 
         SettingsGroup(title = stringResource(R.string.assistant_page_group_capabilities)) {
             NavigationCard(
-                icon = Icons.Rounded.Memory,
-                title = stringResource(R.string.assistant_page_tab_memory),
-                description = stringResource(R.string.assistant_page_tab_memory_desc),
-                onClick = onNavigateToMemory
+                icon = Icons.Rounded.Book,
+                title = stringResource(R.string.assistant_lorebooks_title),
+                description = stringResource(R.string.context_lorebooks_desc),
+                onClick = onNavigateToLorebooks
             )
 
             NavigationCard(
@@ -530,6 +528,20 @@ private fun AssistantDetailHome(
                 title = stringResource(R.string.assistant_page_tab_tools_search),
                 description = stringResource(R.string.assistant_page_tab_tools_search_desc),
                 onClick = onNavigateToTools
+            )
+
+            NavigationCard(
+                icon = Icons.Rounded.Memory,
+                title = stringResource(R.string.assistant_page_tab_memory),
+                description = stringResource(R.string.assistant_page_tab_memory_desc),
+                onClick = onNavigateToMemory
+            )
+
+            NavigationCard(
+                icon = Icons.Rounded.DataObject,
+                title = stringResource(R.string.context_management_title),
+                description = stringResource(R.string.context_management_desc),
+                onClick = onNavigateToContextManagement
             )
         }
 

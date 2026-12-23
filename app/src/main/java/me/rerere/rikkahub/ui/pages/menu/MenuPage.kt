@@ -33,6 +33,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.Input
 import androidx.compose.material.icons.automirrored.rounded.Message
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Output
@@ -103,7 +105,7 @@ fun MenuPage() {
                 },
                 title = {
                     Text(
-                        text = stringResource(R.string.menu_statistics_title),
+                        text = stringResource(R.string.menu_page_tools_section_title),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
@@ -120,7 +122,7 @@ fun MenuPage() {
 }
 
 @Composable
-private fun MenuStatsContent(
+internal fun MenuStatsContent(
     uiState: MenuUiState,
     innerPadding: PaddingValues,
     revealImmediately: Boolean
@@ -142,6 +144,22 @@ private fun MenuStatsContent(
         contentPadding = innerPadding + PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            ToolsSection()
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+
+        item {
+            Text(
+                text = stringResource(R.string.menu_statistics_title),
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
         item {
             StatsWidgetCrossfade(
                 showContent = loadedStats != null && revealStage >= 0,
@@ -301,14 +319,6 @@ private fun MenuStatsContent(
                     }
                 }
             )
-        }
-
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-        }
-
-        item {
-            ToolsSection()
         }
 
         item {
@@ -1107,32 +1117,64 @@ private fun StatCard(
 }
 
 @Composable
-private fun ToolsSection() {
+internal fun ToolsSection() {
     val navController = LocalNavController.current
+    val haptics = rememberPremiumHaptics()
 
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(
-            text = stringResource(R.string.menu_page_tools_section_title),
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            ToolButton(
+                icon = Icons.Rounded.AutoAwesome,
+                label = stringResource(R.string.media_creation_title),
+                onClick = { navController.navigate(Screen.MediaCreationSessions) },
+                modifier = Modifier.weight(1f)
+            )
             ToolButton(
                 icon = Icons.Rounded.Translate,
                 label = stringResource(R.string.menu_page_ai_translator),
                 onClick = { navController.navigate(Screen.Translator) },
                 modifier = Modifier.weight(1f)
             )
-            ToolButton(
-                icon = Icons.Rounded.Image,
-                label = stringResource(R.string.menu_page_image_generation),
-                onClick = { navController.navigate(Screen.ImageGen) },
-                modifier = Modifier.weight(1f)
-            )
+        }
+
+        Surface(
+            onClick = {
+                haptics.perform(HapticPattern.Tick)
+                navController.navigate(Screen.ImageGen)
+            },
+            shape = me.rerere.rikkahub.ui.theme.AppShapes.CardMedium,
+            color = if (LocalDarkMode.current) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.menu_page_image_generation_legacy),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }
