@@ -20,8 +20,11 @@ import me.rerere.rikkahub.ui.hooks.HapticPattern
 import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
 
 @Composable
-fun BackButton(modifier: Modifier = Modifier) {
-    val navController = LocalNavController.current
+fun BackButton(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
+    val navController = if (onClick == null) LocalNavController.current else null
     val haptics = rememberPremiumHaptics()
 
     // Interaction source for press state
@@ -39,7 +42,11 @@ fun BackButton(modifier: Modifier = Modifier) {
     IconButton(
         onClick = {
             haptics.perform(HapticPattern.Pop)
-            navController.popBackStack()
+            if (onClick != null) {
+                onClick()
+            } else {
+                navController?.popBackStack()
+            }
         },
         modifier = modifier
             .graphicsLayer {
