@@ -275,6 +275,15 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
             }
         }
 
+        // Backfill persisted consolidation eligibility flag for existing unconsolidated conversations.
+        get<AppScope>().launch(Dispatchers.IO) {
+            try {
+                get<ConversationRepository>().backfillConsolidationFlagsIfNeeded()
+            } catch (e: Exception) {
+                Log.e(TAG, "Conversation consolidation flag backfill failed", e)
+            }
+        }
+
         // 工作区完整性检查：清理 SAF 授权失效的工作区记录并解绑相关助手
         get<AppScope>().launch(Dispatchers.IO) {
             try {

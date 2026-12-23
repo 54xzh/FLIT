@@ -34,6 +34,16 @@ data class ConversationSearchIndexRow(
     val nodes: String,
 )
 
+data class ConversationConsolidationFlagRow(
+    val id: String,
+    val nodes: String,
+)
+
+data class ConversationStreamProjection(
+    val id: String,
+    val updateAt: Long,
+)
+
 data class ExplicitSkillContextRow(
     val id: String,
     @ColumnInfo(name = "explicit_skill_context_ids")
@@ -69,6 +79,43 @@ interface ConversationDAO {
 
     @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, is_consolidated as isConsolidated, root_id as rootId, branch_number as branchNumber, project_id as projectId FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
     fun getLightConversationsOfAssistant(assistantId: String): Flow<List<LightConversationEntity>>
+
+    @Query("""
+        SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, is_consolidated as isConsolidated, root_id as rootId, branch_number as branchNumber, project_id as projectId
+        FROM conversationentity
+        WHERE assistant_id = :assistantId
+          AND (:escapedQuery IS NULL OR LOWER(title) LIKE '%' || LOWER(:escapedQuery) || '%' ESCAPE '\')
+        ORDER BY is_pinned DESC, update_at DESC
+        LIMIT :limitPlusOne OFFSET :offset
+    """)
+    suspend fun getLightConversationsOfAssistantPaged(
+        assistantId: String,
+        escapedQuery: String?,
+        limitPlusOne: Int,
+        offset: Int,
+    ): List<LightConversationEntity>
+
+    @Query("""
+        SELECT id, update_at as updateAt
+        FROM conversationentity
+        WHERE assistant_id = :assistantId
+        ORDER BY is_pinned DESC, update_at DESC
+    """)
+    fun getConversationStreamProjectionsOfAssistant(assistantId: String): Flow<List<ConversationStreamProjection>>
+
+    @Query("""
+        SELECT COUNT(*) FROM conversationentity
+        WHERE assistant_id = :assistantId
+          AND is_consolidated = 0
+          AND has_consolidation_messages = 1
+          AND id NOT IN (SELECT conversation_id FROM memory_consolidation_records WHERE assistant_id = :assistantId)
+          AND NOT EXISTS (
+              SELECT 1 FROM projects
+              WHERE projects.id = conversationentity.project_id
+                AND projects.enable_consolidation = 0
+          )
+    """)
+    fun observePendingConsolidationCount(assistantId: String): Flow<Int>
 
     @Query("""
         SELECT * FROM conversationentity 
@@ -157,6 +204,22 @@ interface ConversationDAO {
 
     @Query("UPDATE conversationentity SET search_text = :searchText, search_text_version = :version WHERE id = :id")
     suspend fun updateSearchText(id: String, searchText: String, version: Int)
+
+    @Query("""
+        SELECT id, nodes FROM conversationentity
+        WHERE is_consolidated = 0 AND consolidation_flag_version < :version
+        ORDER BY update_at DESC
+        LIMIT :limit
+    """)
+    suspend fun getConsolidationFlagBackfillBatch(version: Int, limit: Int): List<ConversationConsolidationFlagRow>
+
+    @Query("""
+        UPDATE conversationentity
+        SET has_consolidation_messages = :hasConsolidationMessages,
+            consolidation_flag_version = :version
+        WHERE id = :id AND consolidation_flag_version < :version
+    """)
+    suspend fun updateConsolidationFlag(id: String, hasConsolidationMessages: Boolean, version: Int)
 
     @Query(
         "UPDATE conversationentity SET project_id = :projectId, " +

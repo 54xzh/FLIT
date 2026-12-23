@@ -104,7 +104,7 @@ import me.rerere.rikkahub.utils.JsonInstant
         MediaCreationNodeEntity::class,
         MediaCreationRecordEntity::class,
     ],
-    version = 59,
+    version = 60,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -207,6 +207,18 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val TAG = "AppDatabase"
+        val MIGRATION_59_60 = object : Migration(59, 60) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                Log.i(TAG, "migrate: start migrate from 59 to 60")
+                db.execSQL(
+                    "ALTER TABLE ConversationEntity ADD COLUMN has_consolidation_messages INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE ConversationEntity ADD COLUMN consolidation_flag_version INTEGER NOT NULL DEFAULT 0"
+                )
+                Log.i(TAG, "migrate: migrate from 59 to 60 success")
+            }
+        }
         val MIGRATION_58_59 = object : Migration(58, 59) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

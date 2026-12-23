@@ -31,6 +31,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.rikkahub.data.db.dao.ChatSearchResultRow
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
+import me.rerere.rikkahub.data.db.dao.ConversationStreamProjection
 import me.rerere.rikkahub.data.db.dao.DailyActivityDAO
 import me.rerere.rikkahub.data.db.dao.EmbeddingCacheDAO
 import me.rerere.rikkahub.data.db.dao.MemoryConsolidationDao
@@ -60,6 +61,12 @@ import kotlin.uuid.Uuid
 
 private const val HISTORY_STATS_SCAN_BATCH_SIZE = 32
 private const val HISTORY_STATS_MAX_NODE_CHARS = 512 * 1024
+internal const val CONSOLIDATION_FLAG_VERSION = 1
+
+data class PagedLightConversations(
+    val items: List<Conversation>,
+    val nextOffset: Int?,
+)
 
 class ConversationRepository(
     private val context: Context,
@@ -106,6 +113,13 @@ class ConversationRepository(
             if (!changed) return null
             return JsonInstant.encodeToString(kept)
         }
+
+        internal fun escapeLikePattern(raw: String): String {
+            return raw
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+        }
     }
 
     data class MessageNodeChunk(
@@ -143,15 +157,46 @@ class ConversationRepository(
             }
     }
 
-    fun observePendingConsolidationCount(assistantId: Uuid): Flow<Int> {
+    fun getLightConversationsOfAssistant(assistantId: Uuid): Flow<List<Conversation>> {
         return conversationDAO
-            .getUnconsolidatedConversationsOfAssistantFlow(assistantId.toString())
+            .getLightConversationsOfAssistant(assistantId.toString())
             .map { list ->
-                list.count { entity ->
-                    val conversation = conversationEntityToConversation(entity)
-                    conversation.hasMessagesForConsolidation()
+                list.map { entity ->
+                    conversationSummaryToConversation(entity)
                 }
             }
+    }
+
+    suspend fun getLightConversationsOfAssistantPaged(
+        assistantId: Uuid,
+        query: String = "",
+        offset: Int = 0,
+        limit: Int = 20,
+    ): PagedLightConversations {
+        val normalizedQuery = query.trim()
+        val escapedQuery = normalizedQuery.takeIf { it.isNotBlank() }?.let(::escapeLikePattern)
+        val rows = conversationDAO.getLightConversationsOfAssistantPaged(
+            assistantId = assistantId.toString(),
+            escapedQuery = escapedQuery,
+            limitPlusOne = limit + 1,
+            offset = offset,
+        )
+        val hasMore = rows.size > limit
+        val items = (if (hasMore) rows.take(limit) else rows)
+            .map { entity -> conversationSummaryToConversation(entity) }
+        val nextOffset = (offset + items.size).takeIf { hasMore }
+        return PagedLightConversations(
+            items = items,
+            nextOffset = nextOffset,
+        )
+    }
+
+    fun getConversationStreamProjectionsOfAssistant(assistantId: Uuid): Flow<List<ConversationStreamProjection>> {
+        return conversationDAO.getConversationStreamProjectionsOfAssistant(assistantId.toString())
+    }
+
+    fun observePendingConsolidationCount(assistantId: Uuid): Flow<Int> {
+        return conversationDAO.observePendingConsolidationCount(assistantId.toString())
     }
 
     fun getAllLightConversations(): Flow<List<Conversation>> {
@@ -544,6 +589,8 @@ class ConversationRepository(
             chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
             isPinned = conversation.isPinned,
             isConsolidated = conversation.isConsolidated,
+            hasConsolidationMessages = conversation.hasMessagesForConsolidation(),
+            consolidationFlagVersion = CONSOLIDATION_FLAG_VERSION,
             enabledModeIds = JsonInstant.encodeToString(conversation.enabledModeIds.map { it.toString() }),
             explicitSkillContextIds = JsonInstant.encodeToString(conversation.explicitSkillContexts.toList()),
             rootId = conversation.rootId.toString(),
@@ -1077,6 +1124,31 @@ class ConversationRepository(
         }
     }
 
+    suspend fun backfillConsolidationFlagsIfNeeded(batchSize: Int = 50) = withContext(Dispatchers.IO) {
+        val safeBatchSize = batchSize.coerceAtLeast(1)
+        while (true) {
+            val rows = conversationDAO.getConsolidationFlagBackfillBatch(
+                version = CONSOLIDATION_FLAG_VERSION,
+                limit = safeBatchSize,
+            )
+            if (rows.isEmpty()) break
+
+            rows.forEach { row ->
+                val hasMessages = runCatching {
+                    decodeRawMessageNodesForConsolidationFlag(row.nodes).hasMessagesForConsolidation()
+                }.onFailure { error ->
+                    Log.w(TAG, "Failed to compute consolidation flag for ${row.id}", error)
+                }.getOrDefault(false)
+
+                conversationDAO.updateConsolidationFlag(
+                    id = row.id,
+                    hasConsolidationMessages = hasMessages,
+                    version = CONSOLIDATION_FLAG_VERSION,
+                )
+            }
+        }
+    }
+
     /**
      * 一致性检查：把所有会话的 [explicitSkillContexts] 里不在 [validNames] 中的引用移除。
      *
@@ -1189,6 +1261,11 @@ class ConversationRepository(
                 totalCount = total,
             )
         }
+    }
+
+    private fun decodeRawMessageNodesForConsolidationFlag(nodesJson: String): List<MessageNode> {
+        val migrated = migrateLegacyNodesJson(nodesJson)
+        return JsonInstant.decodeFromString<List<MessageNode>>(migrated)
     }
 
     private fun decodeMessageNodesFromJson(nodesJson: String): List<MessageNode> {
