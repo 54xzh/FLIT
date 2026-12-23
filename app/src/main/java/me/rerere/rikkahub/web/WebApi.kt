@@ -397,13 +397,14 @@ private fun Route.webRoutes(
 
         post("/{id}/pin") {
             val conversationId = call.parameters["id"].toUuid("conversation id")
-            val conversation = withContext(Dispatchers.IO) {
-                conversationRepo.getConversationById(conversationId)
+            val pinAndBranch = withContext(Dispatchers.IO) {
+                conversationRepo.getPinAndBranchById(conversationId)
             } ?: throw NotFoundException("Conversation not found")
 
-            chatService.saveConversation(
-                conversationId,
-                conversation.copy(isPinned = !conversation.isPinned, updateAt = Instant.now()),
+            chatService.updateConversationPinStatus(
+                conversationId = conversationId,
+                isPinned = !pinAndBranch.isPinned,
+                updateAt = Instant.now(),
             )
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
@@ -426,13 +427,18 @@ private fun Route.webRoutes(
                 throw BadRequestException("Title must not be blank")
             }
 
-            val conversation = withContext(Dispatchers.IO) {
-                conversationRepo.getConversationById(conversationId)
-            } ?: throw NotFoundException("Conversation not found")
+            val exists = withContext(Dispatchers.IO) {
+                conversationRepo.conversationExists(conversationId)
+            }
+            if (!exists) {
+                throw NotFoundException("Conversation not found")
+            }
 
-            chatService.saveConversation(
-                conversationId,
-                conversation.copy(title = nextTitle, updateAt = Instant.now()),
+            chatService.updateConversationTitle(
+                conversationId = conversationId,
+                title = nextTitle,
+                detachBranch = false,
+                updateAt = Instant.now(),
             )
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
@@ -446,13 +452,17 @@ private fun Route.webRoutes(
                 throw BadRequestException("Assistant not found")
             }
 
-            val conversation = withContext(Dispatchers.IO) {
-                conversationRepo.getConversationById(conversationId)
-            } ?: throw NotFoundException("Conversation not found")
+            val exists = withContext(Dispatchers.IO) {
+                conversationRepo.conversationExists(conversationId)
+            }
+            if (!exists) {
+                throw NotFoundException("Conversation not found")
+            }
 
-            chatService.saveConversation(
-                conversationId,
-                conversation.copy(assistantId = assistantId, updateAt = Instant.now()),
+            chatService.moveConversationAssistant(
+                conversationId = conversationId,
+                assistantId = assistantId,
+                updateAt = Instant.now(),
             )
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
@@ -467,13 +477,17 @@ private fun Route.webRoutes(
                 throw BadRequestException("modeIds contains unknown mode id")
             }
 
-            val conversation = withContext(Dispatchers.IO) {
-                conversationRepo.getConversationById(conversationId)
-            } ?: throw NotFoundException("Conversation not found")
+            val exists = withContext(Dispatchers.IO) {
+                conversationRepo.conversationExists(conversationId)
+            }
+            if (!exists) {
+                throw NotFoundException("Conversation not found")
+            }
 
-            chatService.saveConversation(
-                conversationId,
-                conversation.copy(enabledModeIds = requestedModeIds, updateAt = Instant.now()),
+            chatService.updateConversationEnabledModeIds(
+                conversationId = conversationId,
+                enabledModeIds = requestedModeIds,
+                updateAt = Instant.now(),
             )
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
