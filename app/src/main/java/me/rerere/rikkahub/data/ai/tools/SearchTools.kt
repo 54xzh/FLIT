@@ -39,6 +39,7 @@ object SearchTools {
                 Tool(
                     name = "search_web",
                     description = "search web for latest information",
+                    isConcurrencySafe = true,
                     parameters = {
                         val options = settings.searchServices.getOrElse(
                             index = effectiveIndex,
@@ -92,6 +93,7 @@ object SearchTools {
                     Tool(
                         name = "scrape_web",
                         description = "scrape web for content",
+                        isConcurrencySafe = true,
                         parameters = {
                             val options = settings.searchServices.getOrElse(
                                 index = effectiveIndex,
@@ -151,6 +153,7 @@ object SearchTools {
                 Tool(
                     name = "search_web",
                     description = "search web for latest information",
+                    isConcurrencySafe = true,
                     parameters = {
                         val primaryOptions = settings.searchServices.getOrElse(
                             index = primaryIndex,
@@ -259,6 +262,7 @@ object SearchTools {
                     Tool(
                         name = "scrape_web",
                         description = "scrape web for content",
+                        isConcurrencySafe = true,
                         parameters = {
                             val options = settings.searchServices.getOrElse(firstScrapableIndex) { SearchServiceOptions.DEFAULT }
                             val service = SearchService.getService(options)

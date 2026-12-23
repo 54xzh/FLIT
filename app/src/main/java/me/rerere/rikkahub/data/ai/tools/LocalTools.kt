@@ -277,6 +277,7 @@ class LocalTools(
             Tool(
                 name = "get_notifications",
                 description = "Get recent notifications from the device",
+                isConcurrencySafe = true,
                 parameters = {
                     InputSchema.Obj(
                         properties = buildJsonObject {
@@ -437,6 +438,7 @@ class LocalTools(
         return Tool(
             name = "read_skill_file",
             description = "Read a file from an installed Skill package.",
+            isConcurrencySafe = true,
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
@@ -584,6 +586,7 @@ class LocalTools(
         Tool(
             name = "get_time",
             description = "Get the current date, time and weekday. Call this when you need to know what day/time it is now.",
+            isConcurrencySafe = true,
             parameters = { null },
             systemPrompt = { _, _ -> "" },
             execute = {

@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -14,6 +17,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.core.ToolCallContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderManager
@@ -24,6 +28,8 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.rikkahub.data.ai.AIRequestLogManager
 import me.rerere.rikkahub.data.ai.AIRequestSource
+import me.rerere.rikkahub.data.ai.DEFAULT_MAX_CONCURRENT_TOOL_CALLS
+import me.rerere.rikkahub.data.ai.executeWithPhasedBarrier
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -76,6 +82,7 @@ object SearchAgentTools {
         return Tool(
             name = SEARCH_AGENT_TOOL_NAME,
             description = "delegate web search and page reading to a search agent",
+            isConcurrencySafe = true,
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
@@ -122,40 +129,62 @@ object SearchAgentTools {
     }
 }
 
-private class SearchAgentRunner(
+internal class SearchAgentRunner(
     private val settings: Settings,
     private val searchMode: AssistantSearchMode,
     private val model: Model,
     private val providerManager: ProviderManager,
-    private val requestLogManager: AIRequestLogManager,
+    private val requestLogManager: AIRequestLogManager? = null,
     private val json: Json,
     private val toolCallId: String,
     private val progressStore: SearchAgentProgressStore,
+    private val internalToolsProvider: (() -> List<Tool>)? = null,
+    private val toolTimeoutMs: Long = SEARCH_AGENT_IDLE_TIMEOUT_MS,
+    private val maxConcurrency: Int = DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
 ) {
+    private val stepListLock = Any()
     private val stepList = mutableListOf<SearchAgentStep>()
     private val observedSourcesById = linkedMapOf<String, JsonObject>()
 
-    /** 把当前 stepList 同步推到进度仓库。 */
-    private fun publishProgress(finished: Boolean = false) {
-        val task = (stepList.firstOrNull() as? SearchAgentStep.TaskStep)?.text
+    /** 把当前 stepList 同步推到进度仓库（调用方必须持有 [stepListLock]）。 */
+    private fun publishProgressLocked(finished: Boolean = false) {
+        val snapshot = stepList.toList()
+        val task = (snapshot.firstOrNull() as? SearchAgentStep.TaskStep)?.text
         progressStore.update(toolCallId) { progress ->
-            progress?.copy(steps = stepList.toList(), finished = finished)
-                ?: SearchAgentProgress(task = task, steps = stepList.toList(), finished = finished)
+            progress?.copy(steps = snapshot, finished = finished)
+                ?: SearchAgentProgress(task = task, steps = snapshot, finished = finished)
         }
     }
 
-    /** 追加并发布一条步骤。 */
-    private fun appendStep(step: SearchAgentStep) {
+    /** 追加并发布一条步骤，返回该步骤的槽位索引。 */
+    private fun appendStep(step: SearchAgentStep): Int = synchronized(stepListLock) {
         stepList += step
-        publishProgress()
+        val index = stepList.lastIndex
+        publishProgressLocked()
+        index
     }
 
-    /** 把最后一条同地替换为新的步骤（用于 Running -> Done）。 */
-    private fun replaceLastStep(transform: (SearchAgentStep) -> SearchAgentStep) {
-        val last = stepList.lastOrNull() ?: return
-        stepList[stepList.lastIndex] = transform(last)
-        publishProgress()
+    /** 批量预追加步骤并发布，返回第一条步骤的起始槽位索引。 */
+    private fun appendSteps(steps: List<SearchAgentStep>): Int = synchronized(stepListLock) {
+        val startIndex = stepList.size
+        stepList.addAll(steps)
+        publishProgressLocked()
+        startIndex
     }
+
+    /** 按槽位索引更新步骤（用于并发工具调用的 Running -> Done）。 */
+    private fun updateStepAt(index: Int, step: SearchAgentStep) = synchronized(stepListLock) {
+        if (index in stepList.indices) {
+            stepList[index] = step
+            publishProgressLocked()
+        }
+    }
+
+    private fun stepSnapshot(): List<SearchAgentStep> = synchronized(stepListLock) {
+        stepList.toList()
+    }
+
+    internal fun observedSourcesSnapshot(): Map<String, JsonObject> = LinkedHashMap(observedSourcesById)
 
     suspend fun run(task: String, urls: List<String>): JsonObject {
         appendStep(SearchAgentStep.TaskStep(text = buildTaskDetail(task = task, urls = urls)))
@@ -163,7 +192,7 @@ private class SearchAgentRunner(
             runInternal(task = task, urls = urls)
         }.getOrElse { throwable ->
             val message = when (throwable) {
-                is kotlinx.coroutines.TimeoutCancellationException -> "搜索子代理 60 秒内没有新进展，请稍后重试。"
+                is TimeoutCancellationException -> "搜索子代理 60 秒内没有新进展，请稍后重试。"
                 else -> "搜索子代理失败：${throwable.message ?: throwable::class.simpleName.orEmpty()}"
             }
             appendStep(SearchAgentStep.ErrorStep(title = "搜索子代理失败", detail = message))
@@ -173,7 +202,7 @@ private class SearchAgentRunner(
                 sources = emptyList(),
                 notes = listOf(message),
             )
-        }.withMetadata(stepList.map { it.toJson() })
+        }.withMetadata(stepSnapshot().map { it.toJson() })
     }
 
     private fun buildTaskDetail(task: String, urls: List<String>): String = buildString {
@@ -186,7 +215,8 @@ private class SearchAgentRunner(
     }
 
     private suspend fun runInternal(task: String, urls: List<String>): JsonObject {
-        val internalTools = SearchTools.createSearchTools(settings, searchMode).toList()
+        val internalTools = internalToolsProvider?.invoke()
+            ?: SearchTools.createSearchTools(settings, searchMode).toList()
         require(internalTools.isNotEmpty()) { "No search tools available for search agent" }
 
         val providerSetting = model.findProvider(settings.providers) ?: error("Search agent provider not found")
@@ -238,7 +268,7 @@ private class SearchAgentRunner(
                 failure = t
                 throw t
             } finally {
-                requestLogManager.logTextGeneration(
+                requestLogManager?.logTextGeneration(
                     source = AIRequestSource.SEARCH_AGENT,
                     providerSetting = providerSetting,
                     params = params,
@@ -298,9 +328,10 @@ private class SearchAgentRunner(
                 stepLimitReached = true
                 resolvedToolCalls.map(::buildStepLimitToolResult)
             } else {
-                resolvedToolCalls.map { toolCall ->
-                    executeInternalTool(toolCall = toolCall, internalTools = internalTools)
-                }
+                executeInternalToolCalls(
+                    resolvedToolCalls = resolvedToolCalls,
+                    internalTools = internalTools,
+                )
             }
             messages = messages + UIMessage(
                 role = MessageRole.TOOL,
@@ -310,23 +341,83 @@ private class SearchAgentRunner(
         error("Unreachable search agent step loop exit")
     }
 
+    internal suspend fun executeInternalToolCalls(
+        resolvedToolCalls: List<UIMessagePart.ToolCall>,
+        internalTools: List<Tool>,
+    ): List<UIMessagePart.ToolResult> {
+        if (resolvedToolCalls.isEmpty()) return emptyList()
+
+        data class PreparedInternalToolCall(
+            val toolCall: UIMessagePart.ToolCall,
+            val args: JsonElement,
+            val tool: Tool?,
+            val runningTitle: String,
+        )
+
+        val preparedCalls = resolvedToolCalls.map { toolCall ->
+            val args = parseToolArguments(toolCall)
+            val tool = internalTools.firstOrNull { it.name == toolCall.toolName }
+            val runningTitle = buildInternalToolTitle(toolName = toolCall.toolName, args = args)
+            PreparedInternalToolCall(
+                toolCall = toolCall,
+                args = args,
+                tool = tool,
+                runningTitle = runningTitle,
+            )
+        }
+
+        // 在并发启动前一次性预追加全部 Running 步骤，每个调用持有独立槽位索引
+        val startSlotIndex = appendSteps(
+            preparedCalls.map { prepared ->
+                SearchAgentStep.ToolCallStep(
+                    toolName = prepared.toolCall.toolName,
+                    title = prepared.runningTitle,
+                    detail = "执行中",
+                    urls = emptyList(),
+                    status = SearchAgentStep.ToolCallStep.Status.Running,
+                )
+            }
+        )
+
+        suspend fun runPreparedCall(
+            index: Int,
+            prepared: PreparedInternalToolCall,
+        ): UIMessagePart.ToolResult {
+            return executeInternalTool(
+                toolCall = prepared.toolCall,
+                args = prepared.args,
+                tool = prepared.tool,
+                runningTitle = prepared.runningTitle,
+                slotIndex = startSlotIndex + index,
+            )
+        }
+
+        val results = executeWithPhasedBarrier(
+            items = preparedCalls,
+            maxConcurrency = maxConcurrency,
+            isParallelSafe = { prepared ->
+                val tool = prepared.tool
+                tool != null && tool.isConcurrencySafe && !tool.requiresUserApproval
+            },
+            executeParallel = ::runPreparedCall,
+            executeSequential = ::runPreparedCall,
+        )
+
+        // 按原始 toolCall 顺序记录观测来源，避免并发写 observedSourcesById
+        results.forEach { toolResult ->
+            rememberObservedSources(content = toolResult.content)
+        }
+
+        return results
+    }
+
     private suspend fun executeInternalTool(
         toolCall: UIMessagePart.ToolCall,
-        internalTools: List<Tool>,
+        args: JsonElement,
+        tool: Tool?,
+        runningTitle: String,
+        slotIndex: Int,
     ): UIMessagePart.ToolResult {
-        val args = parseToolArguments(toolCall)
-        val tool = internalTools.firstOrNull { it.name == toolCall.toolName }
-        // 先发布一条 Running 步骤（带 title），执行完替换为 Done
-        val runningTitle = buildInternalToolTitle(toolName = toolCall.toolName, args = args)
-        appendStep(
-            SearchAgentStep.ToolCallStep(
-                toolName = toolCall.toolName,
-                title = runningTitle,
-                detail = "执行中",
-                urls = emptyList(),
-                status = SearchAgentStep.ToolCallStep.Status.Running,
-            ),
-        )
         val result = runCatching {
             requireNotNull(tool) { "Tool ${toolCall.toolName} not found" }
             // 参数为空/损坏却调用了有必填参数的工具（常见于流式传输中参数丢失或截断），
@@ -344,25 +435,31 @@ private class SearchAgentRunner(
                     "${requiredParams.joinToString()}. Please call the tool again and provide " +
                     "all required arguments."
             }
-            withTimeout(SEARCH_AGENT_IDLE_TIMEOUT_MS) {
-                tool.execute(args)
+            withTimeout(toolTimeoutMs) {
+                withContext(ToolCallContext(toolCall.toolCallId)) {
+                    tool.execute(args)
+                }
             }
         }
         result.exceptionOrNull()?.let { throwable ->
-            if (throwable is kotlinx.coroutines.TimeoutCancellationException) {
+            if (throwable is TimeoutCancellationException) {
                 val timeoutContent = buildJsonObject {
                     put("error", "timeout")
                     put("message", "内部工具 60 秒内没有返回结果。")
                 }
-                replaceLastStep {
-                    buildInternalToolDoneStep(
+                updateStepAt(
+                    index = slotIndex,
+                    step = buildInternalToolDoneStep(
                         toolName = toolCall.toolName,
                         title = runningTitle,
                         args = args,
                         content = timeoutContent,
                         failed = true,
-                    )
-                }
+                    ),
+                )
+                throw throwable
+            }
+            if (throwable is CancellationException) {
                 throw throwable
             }
         }
@@ -371,7 +468,6 @@ private class SearchAgentRunner(
                 put("error", throwable.message ?: throwable::class.simpleName.orEmpty())
             }
         }
-        rememberObservedSources(content = content)
         val doneStep = buildInternalToolDoneStep(
             toolName = toolCall.toolName,
             title = runningTitle,
@@ -379,7 +475,7 @@ private class SearchAgentRunner(
             content = content,
             failed = result.isFailure,
         )
-        replaceLastStep { doneStep }
+        updateStepAt(index = slotIndex, step = doneStep)
         return UIMessagePart.ToolResult(
             toolCallId = toolCall.toolCallId,
             toolName = toolCall.toolName,

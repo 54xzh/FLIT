@@ -45,6 +45,7 @@ object MemoryTools {
         return Tool(
             name = "memory_search",
             description = TOOL_DESCRIPTION,
+            isConcurrencySafe = true,
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {

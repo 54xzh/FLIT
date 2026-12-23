@@ -74,6 +74,7 @@ private fun sandboxReadTool(
         InputSchema.Obj(properties = buildJsonObject { putSandboxPath(required = true) }, required = listOf("path"))
     },
     requiresUserApproval = approval("sandbox_read_file"),
+    isConcurrencySafe = true,
     systemPrompt = { _, _ -> sandboxRenderedSystemPrompt(defaultCwd) },
     systemPromptVariables = { _, _ -> sandboxCwdPromptVariables(defaultCwd) },
     execute = { args ->
