@@ -6,8 +6,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.ChatEpisodeDAO
+import me.rerere.rikkahub.data.db.dao.ChatEpisodeSummarySourceRow
 import me.rerere.rikkahub.data.db.dao.MemoryDAO
 import me.rerere.rikkahub.data.db.dao.MemorySummaryDao
+import me.rerere.rikkahub.data.db.dao.MemorySummarySourceRow
 import me.rerere.rikkahub.data.db.entity.MemorySummaryChangeEntity
 import me.rerere.rikkahub.data.db.entity.MemorySummaryChangeType
 import me.rerere.rikkahub.data.db.entity.MemorySummaryRequirementEntity
@@ -85,6 +87,22 @@ private fun ChatEpisodeEntity.toSummarySource() = MemorySummarySource(
     timestampLabel = if (updatedAt != null) "Updated" else "Ended",
 )
 
+private fun MemorySummarySourceRow.toSummarySource() = MemorySummarySource(
+    type = MemoryType.CORE,
+    id = id,
+    content = content,
+    timestamp = updatedAt ?: createdAt,
+    timestampLabel = if (updatedAt != null) "Updated" else "Created",
+)
+
+private fun ChatEpisodeSummarySourceRow.toSummarySource() = MemorySummarySource(
+    type = MemoryType.EPISODIC,
+    id = id,
+    content = content,
+    timestamp = updatedAt ?: endTime,
+    timestampLabel = if (updatedAt != null) "Updated" else "Ended",
+)
+
 /** A summary is either the assistant-wide history or a private project history. */
 sealed interface MemorySummaryTarget {
     val assistantId: String
@@ -129,8 +147,8 @@ class MemorySummaryRepository(
 
     suspend fun getCurrentMemoryCount(target: MemorySummaryTarget): Int = when (target) {
         is MemorySummaryTarget.Global -> getCurrentMemoryCount(target.assistantId)
-        is MemorySummaryTarget.Project -> memoryDao.getMemoriesOfProject(target.assistantId, target.projectId).size +
-            episodeDao.getEpisodesOfProject(target.assistantId, target.projectId).size
+        is MemorySummaryTarget.Project -> memoryDao.getMemoryCountOfProject(target.assistantId, target.projectId) +
+            episodeDao.getEpisodeCountOfProject(target.assistantId, target.projectId)
     }
 
     suspend fun getAllSources(target: MemorySummaryTarget): List<MemorySummarySource> = when (target) {
@@ -233,10 +251,10 @@ class MemorySummaryRepository(
     ) = recordChangeForTarget(target, memoryType, memoryId, requestedType)
 
     private suspend fun sourcesOfProject(target: MemorySummaryTarget.Project): List<MemorySummarySource> = buildList {
-        memoryDao.getMemoriesOfProject(target.assistantId, target.projectId).forEach { memory ->
+        memoryDao.getProjectMemorySummarySources(target.assistantId, target.projectId).forEach { memory ->
             add(memory.toSummarySource())
         }
-        episodeDao.getEpisodesOfProject(target.assistantId, target.projectId).forEach { episode ->
+        episodeDao.getProjectEpisodeSummarySources(target.assistantId, target.projectId).forEach { episode ->
             add(episode.toSummarySource())
         }
     }.filter { it.content.isNotBlank() }.sortedBy { it.timestamp }
@@ -303,34 +321,18 @@ class MemorySummaryRepository(
             .map(MemorySummaryRequirementEntity::requirement)
 
     suspend fun getCurrentMemoryCount(assistantId: String): Int =
-        memoryDao.getExposedMemoriesOfAssistant(assistantId).size + episodeDao.getExposedEpisodesOfAssistant(assistantId).size
+        memoryDao.getExposedMemoryCountOfAssistant(assistantId) + episodeDao.getExposedEpisodeCountOfAssistant(assistantId)
 
     suspend fun markRequiresFullUpdate(assistantId: String) {
         summaryDao.markRequiresFullUpdate(assistantId)
     }
 
     suspend fun getAllSources(assistantId: String): List<MemorySummarySource> = buildList {
-        memoryDao.getExposedMemoriesOfAssistant(assistantId).forEach { memory ->
-            add(
-                MemorySummarySource(
-                    type = MemoryType.CORE,
-                    id = memory.id,
-                    content = memory.content,
-                    timestamp = memory.updatedAt ?: memory.createdAt,
-                    timestampLabel = if (memory.updatedAt != null) "Updated" else "Created",
-                )
-            )
+        memoryDao.getExposedMemorySummarySourcesOfAssistant(assistantId).forEach { memory ->
+            add(memory.toSummarySource())
         }
-        episodeDao.getExposedEpisodesOfAssistant(assistantId).forEach { episode ->
-            add(
-                MemorySummarySource(
-                    type = MemoryType.EPISODIC,
-                    id = episode.id,
-                    content = episode.content,
-                    timestamp = episode.updatedAt ?: episode.endTime,
-                    timestampLabel = if (episode.updatedAt != null) "Updated" else "Ended",
-                )
-            )
+        episodeDao.getExposedEpisodeSummarySourcesOfAssistant(assistantId).forEach { episode ->
+            add(episode.toSummarySource())
         }
     }.filter { it.content.isNotBlank() }.sortedBy { it.timestamp }
 
@@ -826,8 +828,8 @@ class MemorySummaryRepository(
             val existingMap = existingChanges.associateBy { it.memoryType to it.memoryId }
 
             val memories = when (target) {
-                is MemorySummaryTarget.Global -> memoryDao.getExposedMemoriesOfAssistant(target.assistantId)
-                is MemorySummaryTarget.Project -> memoryDao.getMemoriesOfProject(target.assistantId, target.projectId)
+                is MemorySummaryTarget.Global -> memoryDao.getExposedMemorySyncMetadataOfAssistant(target.assistantId)
+                is MemorySummaryTarget.Project -> memoryDao.getProjectMemorySyncMetadata(target.assistantId, target.projectId)
             }
             for (memory in memories) {
                 val timestamp = memory.updatedAt ?: memory.createdAt
@@ -854,8 +856,8 @@ class MemorySummaryRepository(
             }
 
             val episodes = when (target) {
-                is MemorySummaryTarget.Global -> episodeDao.getExposedEpisodesOfAssistant(target.assistantId)
-                is MemorySummaryTarget.Project -> episodeDao.getEpisodesOfProject(target.assistantId, target.projectId)
+                is MemorySummaryTarget.Global -> episodeDao.getExposedEpisodeSyncMetadataOfAssistant(target.assistantId)
+                is MemorySummaryTarget.Project -> episodeDao.getProjectEpisodeSyncMetadata(target.assistantId, target.projectId)
             }
             for (episode in episodes) {
                 val timestamp = episode.updatedAt ?: episode.endTime

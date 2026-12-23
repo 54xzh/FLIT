@@ -178,14 +178,14 @@ class MemoryRepository internal constructor(
     }
 
     fun getMemoriesOfAssistantFlow(assistantId: String): Flow<List<AssistantMemory>> =
-        memoryDAO.getMemoriesOfAssistantFlow(assistantId)
+        memoryDAO.getMemoryProjectionsOfAssistantFlow(assistantId)
             .map { entities ->
                 entities.map {
                     AssistantMemory(
                         id = it.id,
                         content = it.content,
                         type = it.type,
-                        hasEmbedding = it.embedding != null,
+                        hasEmbedding = it.hasEmbedding,
                         embeddingModelId = it.embeddingModelId,
                         timestamp = it.createdAt,
                         pinned = it.pinned,
@@ -199,22 +199,22 @@ class MemoryRepository internal constructor(
      */
     fun getCombinedMemoriesFlow(assistantId: String): Flow<List<AssistantMemory>> =
         kotlinx.coroutines.flow.combine(
-            memoryDAO.getMemoriesOfAssistantFlow(assistantId),
-            chatEpisodeDAO.getEpisodesOfAssistantFlow(assistantId)
+            memoryDAO.getMemoryProjectionsOfAssistantFlow(assistantId),
+            chatEpisodeDAO.getEpisodeProjectionsOfAssistantFlow(assistantId)
         ) { memories, episodes ->
-            val coreMemories = memories.map { 
+            val coreMemories = memories.map {
                 AssistantMemory(
                     id = it.id,
                     content = it.content,
                     type = it.type,
-                    hasEmbedding = it.embedding != null,
+                    hasEmbedding = it.hasEmbedding,
                     embeddingModelId = it.embeddingModelId,
                     timestamp = it.createdAt,
                     pinned = it.pinned,
                 )
             }
-            val episodicMemories = episodes.map { 
-                AssistantMemory(-it.id, it.content, MemoryType.EPISODIC, it.embedding != null, it.embeddingModelId, it.startTime, it.significance)
+            val episodicMemories = episodes.map {
+                AssistantMemory(-it.id, it.content, MemoryType.EPISODIC, it.hasEmbedding, it.embeddingModelId, it.startTime, it.significance)
             }
             coreMemories + episodicMemories
         }
@@ -265,7 +265,7 @@ class MemoryRepository internal constructor(
     }
 
     fun getMemoryPreviewFlow(assistantId: String): Flow<List<AssistantMemory>> = combine(
-        memoryDAO.getRecentMemoriesOfAssistantFlow(assistantId, PREVIEW_CORE_LIMIT),
+        memoryDAO.getRecentMemoryProjectionsOfAssistantFlow(assistantId, PREVIEW_CORE_LIMIT),
         chatEpisodeDAO.getEpisodesForUiFlow(
             assistantId = assistantId,
             limit = PREVIEW_EPISODE_LIMIT,
@@ -277,7 +277,7 @@ class MemoryRepository internal constructor(
                 id = it.id,
                 content = it.content,
                 type = it.type,
-                hasEmbedding = it.embedding != null,
+                hasEmbedding = it.hasEmbedding,
                 embeddingModelId = it.embeddingModelId,
                 timestamp = it.createdAt,
                 pinned = it.pinned,
@@ -340,13 +340,13 @@ class MemoryRepository internal constructor(
             }
 
     suspend fun getMemoriesOfAssistant(assistantId: String): List<AssistantMemory> {
-        return memoryDAO.getMemoriesOfAssistant(assistantId)
+        return memoryDAO.getMemoryProjectionsOfAssistant(assistantId)
             .map {
                 AssistantMemory(
                     id = it.id,
                     content = it.content,
                     type = it.type,
-                    hasEmbedding = it.embedding != null,
+                    hasEmbedding = it.hasEmbedding,
                     embeddingModelId = it.embeddingModelId,
                     timestamp = it.createdAt,
                     pinned = it.pinned,
@@ -362,7 +362,7 @@ class MemoryRepository internal constructor(
         assistantId: String,
         projectId: String?,
         readExternal: Boolean,
-    ): List<AssistantMemory> = memoryDAO.getMemoriesInRetrievalScope(
+    ): List<AssistantMemory> = memoryDAO.getMemoryProjectionsInRetrievalScope(
         assistantId = assistantId,
         projectId = projectId,
         readExternal = readExternal,
@@ -373,7 +373,7 @@ class MemoryRepository internal constructor(
             id = memory.id,
             content = memory.content,
             type = memory.type,
-            hasEmbedding = memory.embedding != null,
+            hasEmbedding = memory.hasEmbedding,
             embeddingModelId = memory.embeddingModelId,
             timestamp = memory.createdAt,
             pinned = memory.pinned,
@@ -382,13 +382,13 @@ class MemoryRepository internal constructor(
     }
 
     suspend fun getPinnedMemoriesOfAssistant(assistantId: String): List<AssistantMemory> {
-        return memoryDAO.getPinnedMemoriesOfAssistant(assistantId)
+        return memoryDAO.getPinnedMemoryProjectionsOfAssistant(assistantId)
             .map {
                 AssistantMemory(
                     id = it.id,
                     content = it.content,
                     type = it.type,
-                    hasEmbedding = it.embedding != null,
+                    hasEmbedding = it.hasEmbedding,
                     embeddingModelId = it.embeddingModelId,
                     timestamp = it.createdAt,
                     pinned = it.pinned,
@@ -400,22 +400,22 @@ class MemoryRepository internal constructor(
         assistantId: String,
         projectId: String?,
         readExternal: Boolean,
-    ): List<AssistantMemory> = memoryDAO.getMemoriesInRetrievalScope(
+    ): List<AssistantMemory> = memoryDAO.getPinnedMemoryProjectionsInRetrievalScope(
         assistantId = assistantId,
         projectId = projectId,
         readExternal = readExternal,
-    ).asSequence().filter { it.pinned }.map { memory ->
+    ).map { memory ->
         AssistantMemory(
             id = memory.id,
             content = memory.content,
             type = memory.type,
-            hasEmbedding = memory.embedding != null,
+            hasEmbedding = memory.hasEmbedding,
             embeddingModelId = memory.embeddingModelId,
             timestamp = memory.createdAt,
             pinned = true,
             projectId = memory.projectId,
         )
-    }.toList()
+    }
 
     suspend fun getCoreMemoryById(id: Int): AssistantMemory? {
         val memory = memoryDAO.getMemoryById(id) ?: return null
@@ -460,12 +460,12 @@ class MemoryRepository internal constructor(
         includeEpisodes: Boolean = true,
     ): List<AssistantMemory> {
         val coreEntities = if (includeCore) {
-            memoryDAO.getRecentMemoriesOfAssistant(assistantId, limit)
+            memoryDAO.getRecentMemoryProjectionsOfAssistant(assistantId, limit)
         } else {
             emptyList()
         }
         val episodeEntities = if (includeEpisodes) {
-            chatEpisodeDAO.getRecentEpisodesOfAssistant(assistantId, limit)
+            chatEpisodeDAO.getRecentEpisodeProjectionsOfAssistant(assistantId, limit)
         } else {
             emptyList()
         }
@@ -475,7 +475,7 @@ class MemoryRepository internal constructor(
                 id = it.id,
                 content = it.content,
                 type = it.type,
-                hasEmbedding = it.embedding != null,
+                hasEmbedding = it.hasEmbedding,
                 embeddingModelId = it.embeddingModelId,
                 timestamp = it.createdAt,
                 pinned = it.pinned,
@@ -486,7 +486,7 @@ class MemoryRepository internal constructor(
                 id = -episode.id,
                 content = episode.content,
                 type = MemoryType.EPISODIC,
-                hasEmbedding = episode.embedding != null,
+                hasEmbedding = episode.hasEmbedding,
                 embeddingModelId = episode.embeddingModelId,
                 timestamp = maxOf(episode.endTime, episode.startTime),
                 significance = episode.significance,
@@ -760,8 +760,8 @@ class MemoryRepository internal constructor(
     }
 
     suspend fun deleteMemoriesOfAssistant(assistantId: String) {
-        val memoryIds = memoryDAO.getMemoriesOfAssistant(assistantId).map { it.id }
-        val episodeIds = chatEpisodeDAO.getEpisodesOfAssistant(assistantId).map { it.id }
+        val memoryIds = memoryDAO.getMemoryIdsOfAssistant(assistantId)
+        val episodeIds = chatEpisodeDAO.getEpisodeIdsOfAssistant(assistantId)
         memoryDAO.deleteMemoriesOfAssistant(assistantId)
         chatEpisodeDAO.deleteEpisodesOfAssistant(assistantId)
         if (memoryIds.isNotEmpty()) {
@@ -1661,7 +1661,7 @@ class MemoryRepository internal constructor(
         includeCore: Boolean,
     ): List<Pair<AssistantMemory, Float>> {
         if (!includeCore) return emptyList()
-        val pinnedMemories = memoryDAO.getPinnedMemoriesOfAssistant(assistantId)
+        val pinnedMemories = memoryDAO.getPinnedMemoryProjectionsOfAssistant(assistantId)
         val accessedAt = System.currentTimeMillis()
         pinnedMemories.map { it.id }
             .chunked(500)
@@ -1671,7 +1671,7 @@ class MemoryRepository internal constructor(
                 id = memory.id,
                 content = memory.content,
                 type = memory.type,
-                hasEmbedding = memory.embedding != null,
+                hasEmbedding = memory.hasEmbedding,
                 embeddingModelId = memory.embeddingModelId,
                 timestamp = memory.createdAt,
                 pinned = memory.pinned,
