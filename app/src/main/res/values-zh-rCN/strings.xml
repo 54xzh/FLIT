@@ -3041,4 +3041,8 @@
   <string name="generation_aborted_malformed_tool_call">模型中断了工具调用（%1$s），请重试</string>
   <string name="generation_blocked_safety">回复已被模型安全策略拦截（%1$s）</string>
   <string name="generation_blocked_recitation">回复因版权或引用限制被中止（%1$s）</string>
+  <string name="startup_migration_in_progress">正在更新应用数据…</string>
+  <string name="startup_migration_failed_title">数据更新失败</string>
+  <string name="startup_migration_failed_desc">无法完成技能与会话数据更新，您可以安全重试且不会丢失数据。</string>
+  <string name="startup_migration_retry">重试</string>
 </resources>

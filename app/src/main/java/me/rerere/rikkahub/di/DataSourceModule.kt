@@ -91,8 +91,9 @@ val dataSourceModule = module {
         SettingsStore(context = get(), scope = get())
     }
 
-    // createdAtStart: 启动时就加载阅读位置到内存，保证进聊天页时可同步读取
-    single(createdAtStart = true) {
+    // 启动门禁放行后在 LastChatApp 中预加载阅读位置到内存，保证进聊天页时可同步读取，
+    // 同时避免在 SkillUuidMigration 完成前提前构造 SettingsStore。
+    single {
         ChatReadPositionStore(context = get(), settingsStore = get(), scope = get())
     }
 

@@ -3118,4 +3118,8 @@
     <string name="generation_aborted_malformed_tool_call">Model interrupted tool call (%1$s). Please try again.</string>
     <string name="generation_blocked_safety">Response was blocked by model safety policy (%1$s).</string>
     <string name="generation_blocked_recitation">Response was stopped due to recitation filter (%1$s).</string>
+    <string name="startup_migration_in_progress">Updating app data…</string>
+    <string name="startup_migration_failed_title">Data update failed</string>
+    <string name="startup_migration_failed_desc">Could not finish updating your skills and conversations. You can safely retry without losing data.</string>
+    <string name="startup_migration_retry">Retry</string>
 </resources>

@@ -21,7 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import me.rerere.common.android.appTempFolder
 import me.rerere.rikkahub.di.appModule
 import me.rerere.rikkahub.di.dataSourceModule
@@ -31,8 +31,10 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.ModelCapabilityRepository
 import me.rerere.rikkahub.data.repository.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.backup.BackupCoordinator
+import me.rerere.rikkahub.data.datastore.ChatReadPositionStore
+import me.rerere.rikkahub.data.migration.AppStartupGate
 import me.rerere.rikkahub.data.migration.WorkspaceMigration
-import me.rerere.rikkahub.data.migration.SkillUuidMigration
 import me.rerere.rikkahub.data.localai.LocalModelRepository
 import me.rerere.rikkahub.data.localai.LocalRuntimeManager
 import me.rerere.rikkahub.utils.DatabaseUtil
@@ -112,27 +114,35 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
+        val appScope = get<AppScope>()
+        val startupGate = get<AppStartupGate>()
+        // 异步启动门禁：在 Dispatchers.IO 检查迁移标记并按需执行一次性技能迁移，
+        // 避免阻塞主线程与在已迁移冷启动时提前构造 AppDatabase。
+        startupGate.start()
+
         registerComponentCallbacks(get<LocalRuntimeManager>())
         ProcessLifecycleOwner.get().lifecycle.addObserver(get<LocalRuntimeManager>())
-        get<AppScope>().launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             get<LocalModelRepository>().reconcile()
-        }
-
-        // 一次性迁移：必须先于任何设置读取、后台任务和完整性检查完成，避免新模型覆盖旧 UUID 字段。
-        runBlocking(Dispatchers.IO) {
-            val prefs = getSharedPreferences("app_migrations", MODE_PRIVATE)
-            try {
-                get<SkillUuidMigration>().migrateIfNeeded(prefs)
-            } catch (e: Exception) {
-                Log.e(TAG, "Skill UUID→name migration failed", e)
-                throw IllegalStateException("Skill data migration failed", e)
-            }
         }
 
         this.createNotificationChannel()
 
-        // Foreground-only auto backup scheduler
-        get<AutoBackupScheduler>()
+        // 门禁放行后预加载阅读位置到内存，避免早于技能迁移触发 SettingsStore 初始化
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
+            get<ChatReadPositionStore>()
+        }
+
+        // Foreground-only auto backup scheduler (resolve dependencies off main thread after gate)
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
+            get<BackupCoordinator>()
+            withContext(Dispatchers.Main.immediate) {
+                get<AutoBackupScheduler>()
+            }
+        }
 
         // set cursor window size
         DatabaseUtil.setCursorWindowSize(16 * 1024 * 1024)
@@ -150,21 +160,25 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // Schedule Spontaneous Worker
-        WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-            "spontaneous_notification",
-            ExistingPeriodicWorkPolicy.UPDATE,
-            PeriodicWorkRequestBuilder<SpontaneousWorker>(30, TimeUnit.MINUTES)
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .build()
-                )
-                .build()
-        )
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
+            WorkManager.getInstance(this@LastChatApp).enqueueUniquePeriodicWork(
+                "spontaneous_notification",
+                ExistingPeriodicWorkPolicy.UPDATE,
+                PeriodicWorkRequestBuilder<SpontaneousWorker>(30, TimeUnit.MINUTES)
+                    .setConstraints(
+                        Constraints.Builder()
+                            .setRequiredNetworkType(NetworkType.CONNECTED)
+                            .build()
+                    )
+                    .build()
+            )
+        }
 
         // Cancel anonymous pre-cancellation jobs once, then restore exactly one
         // periodic worker from the current settings.
-        get<AppScope>().launch {
+        appScope.launch {
+            startupGate.awaitReady()
             val settingsStore = get<SettingsStore>()
             runCatching {
                 MemoryConsolidationScheduler(this@LastChatApp)
@@ -197,15 +211,19 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // Reschedule scheduled tasks on app start (covers restore/update edge cases)
-        WorkManager.getInstance(this).enqueueUniqueWork(
-            "scheduled_task_reschedule",
-            ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<ScheduledTaskRescheduleWorker>().build()
-        )
-        
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
+            WorkManager.getInstance(this@LastChatApp).enqueueUniqueWork(
+                "scheduled_task_reschedule",
+                ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<ScheduledTaskRescheduleWorker>().build()
+            )
+        }
+
         // Update app shortcuts when recently used assistants change
         val appShortcutManager = me.rerere.rikkahub.utils.AppShortcutManager(this)
-        get<AppScope>().launch {
+        appScope.launch {
+            startupGate.awaitReady()
             get<SettingsStore>().settingsFlow
                 .map { Triple(it.recentlyUsedAssistants, it.assistants, it.init) }
                 .distinctUntilChanged()
@@ -217,7 +235,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // Auto-start web server if it was enabled before the app was killed
-        get<AppScope>().launch {
+        appScope.launch {
+            startupGate.awaitReady()
             val settings = get<SettingsStore>().settingsFlowRaw.first()
             if (settings.webServerEnabled) {
                 WebServerService.start(this@LastChatApp, settings.webServerPort)
@@ -226,7 +245,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
 
         // 一次性：尽快应用已保存的界面语言，减少 API 31-32 冷启动闪一下的可能
         // （API 33+ 由系统侧持久化按应用语言，冷启动零代码即正确）
-        get<AppScope>().launch {
+        appScope.launch {
+            startupGate.awaitReady()
             val settings = get<SettingsStore>().settingsFlowRaw.first()
             appLanguageUpdateGate.applyIfUpdatesAllowed {
                 applyAppLanguage(settings.displaySetting.appLanguage)
@@ -234,7 +254,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // 常驻：保持 DataStore 与系统语言一致（应用内切换、恢复后均会触发，幂等）
-        get<AppScope>().launch {
+        appScope.launch {
+            startupGate.awaitReady()
             val settingsStore = get<SettingsStore>()
             combine(
                 settingsStore.settingsFlow
@@ -252,7 +273,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
 
         // One-time migration: populate DailyActivityEntity from existing conversation dates
         // This preserves existing streaks when upgrading to the new persistent activity tracking
-        get<AppScope>().launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             val prefs = getSharedPreferences("app_migrations", MODE_PRIVATE)
             if (!prefs.getBoolean("daily_activity_migrated_v1", false)) {
                 try {
@@ -267,7 +289,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // Keep sidebar search limited to titles and visible chat text for existing conversations.
-        get<AppScope>().launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             try {
                 get<ConversationRepository>().backfillConversationSearchTextIfNeeded()
             } catch (e: Exception) {
@@ -276,7 +299,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // 工作区完整性检查：清理 SAF 授权失效的工作区记录并解绑相关助手
-        get<AppScope>().launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             try {
                 get<WorkspaceRepository>().checkIntegrity()
             } catch (e: Exception) {
@@ -285,7 +309,8 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
         }
 
         // 一次性迁移：旧会话级工作区数据 → 助手级工作区
-        get<AppScope>().launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             val prefs = getSharedPreferences("app_migrations", MODE_PRIVATE)
             try {
                 get<WorkspaceMigration>().migrateIfNeeded(prefs)
@@ -294,11 +319,15 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
             }
         }
 
-        get<AppScope>().launch(Dispatchers.IO) {
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             get<ModelCapabilityRepository>().refreshOpenRouterIfStale(force = false)
         }
 
-        get<me.rerere.rikkahub.service.MediaCreationService>().resumePending()
+        appScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
+            get<me.rerere.rikkahub.service.MediaCreationService>().resumePending()
+        }
     }
 
     private fun deleteTempFiles() {

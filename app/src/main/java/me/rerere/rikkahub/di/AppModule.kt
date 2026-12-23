@@ -16,6 +16,7 @@ import me.rerere.rikkahub.data.backup.CompatExporter
 import me.rerere.rikkahub.data.ai.tools.LocalTools
 import me.rerere.rikkahub.data.ai.tools.SearchAgentProgressStore
 import me.rerere.rikkahub.data.ai.tools.WorkspaceToolFactory
+import me.rerere.rikkahub.data.migration.AppStartupGate
 import me.rerere.rikkahub.data.migration.WorkspaceMigration
 import me.rerere.rikkahub.data.migration.SkillUuidMigration
 import me.rerere.rikkahub.service.ChatService
@@ -80,7 +81,28 @@ val appModule = module {
     single {
         SkillUuidMigration(
             context = get(),
-            conversationDAO = get(),
+            conversationDAOProvider = { get() },
+        )
+    }
+
+    single {
+        val context = get<android.content.Context>()
+        AppStartupGate(
+            scope = get<AppScope>(),
+            isMigrationDone = {
+                val prefs = context.getSharedPreferences(
+                    SkillUuidMigration.APP_MIGRATIONS_PREFS,
+                    android.content.Context.MODE_PRIVATE,
+                )
+                SkillUuidMigration.isDone(prefs)
+            },
+            runMigration = {
+                val prefs = context.getSharedPreferences(
+                    SkillUuidMigration.APP_MIGRATIONS_PREFS,
+                    android.content.Context.MODE_PRIVATE,
+                )
+                get<SkillUuidMigration>().migrateIfNeeded(prefs)
+            },
         )
     }
 
