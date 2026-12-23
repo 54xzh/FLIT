@@ -142,7 +142,7 @@ import me.rerere.rikkahub.ui.components.message.WorkspaceFileReferenceCandidate
 import me.rerere.rikkahub.ui.components.message.WorkspaceFileReferenceEntryTracker
 import me.rerere.rikkahub.ui.components.message.buildMessageRenderBlocksFromSegments
 import me.rerere.rikkahub.ui.components.message.findCurrentGenerationNodeIndexes
-import me.rerere.rikkahub.ui.components.message.planChatProcessDisplay
+import me.rerere.rikkahub.ui.components.message.IncrementalChatProcessDisplayPlanner
 import me.rerere.rikkahub.ui.components.message.workspaceFileReferenceEntryKey
 import me.rerere.rikkahub.data.model.workspaceFileReferenceContextOrNull
 import me.rerere.rikkahub.ui.components.richtext.extractWorkspaceFileReferencePaths
@@ -665,13 +665,14 @@ private fun SharedTransitionScope.ChatListNormal(
         ).orEmpty()
     }
     val effectiveDisplay = remember(settings) { settings.getEffectiveDisplaySetting() }
+    val messageNodeCount = conversation.messageNodes.size
     val compressionMarkerIndexes = remember(
         conversation.contextSummaryBoundaries,
-        conversation.messageNodes,
+        messageNodeCount,
     ) {
         conversation.contextSummaryBoundaries
             .asSequence()
-            .filter { it in conversation.messageNodes.indices }
+            .filter { it in 0 until messageNodeCount }
             .toSet()
     }
     val latestCompressionMarkerIndex = remember(compressionMarkerIndexes) {
@@ -679,13 +680,16 @@ private fun SharedTransitionScope.ChatListNormal(
     }
     val pendingCompressionMarkerIndex = remember(
         conversation.contextSummaryPendingBoundaryIndex,
-        conversation.messageNodes,
+        messageNodeCount,
     ) {
         conversation.contextSummaryPendingBoundaryIndex
-            .takeIf { it in conversation.messageNodes.indices }
+            .takeIf { it in 0 until messageNodeCount }
+    }
+    val processDisplayPlanner = remember(conversation.id) {
+        IncrementalChatProcessDisplayPlanner()
     }
     val processDisplayPlan = remember(conversation.messageNodes, loading) {
-        planChatProcessDisplay(
+        processDisplayPlanner.plan(
             nodes = conversation.messageNodes,
             keepTrailingProcessOwnerVisible = !loading,
         )
@@ -1568,15 +1572,52 @@ private fun SharedTransitionScope.ChatListNormal(
                     }
 
                     if (!hideMessageCard) {
-                        ListSelectableItem(
-                            isSelected = isSelected,
-                            onSelectChange = { checked ->
+                        val onSelectChange = remember(node.id) {
+                            { checked: Boolean ->
                                 if (checked) {
                                     selectedItems.add(node.id)
                                 } else {
                                     selectedItems.remove(node.id)
                                 }
-                            },
+                                Unit
+                            }
+                        }
+                        val workspaceFileReferenceContext = remember(
+                            groupChatTemplateForConversation == null,
+                            assistantForMessage?.workspaceId,
+                            assistantForMessage?.allowConversationWorkspaceOverride,
+                            activeProject?.workspaceId,
+                            activeProject?.workspaceCwd,
+                            conversation.workspaceOverrideId,
+                            conversation.workspaceCwd,
+                            settings.projectFeatureEnabled,
+                        ) {
+                            resolveWorkspaceFileReferenceContextForMessage(
+                                assistant = assistantForMessage,
+                            )
+                        }
+                        val messageUpdated by rememberUpdatedState(message)
+                        val onRegenerateItem = remember(node.id) {
+                            { onRegenerateUpdated(messageUpdated) }
+                        }
+                        val onContinueItem = remember(node.id) {
+                            { onContinueUpdated(messageUpdated) }
+                        }
+                        val onEditItem = remember(node.id) {
+                            { onEditUpdated(messageUpdated) }
+                        }
+                        val onForkItem = remember(node.id) {
+                            { onForkMessageUpdated(messageUpdated) }
+                        }
+                        val onDeleteItem = remember(node.id) {
+                            { onDeleteUpdated(messageUpdated) }
+                        }
+                        val onShareItem = remember(node.id) {
+                            { startShareFromNode(node.id) }
+                        }
+                        ListSelectableItem(
+                            isSelected = isSelected,
+                            onSelectChange = onSelectChange,
                             enabled = selecting && !isLiveDraft,
                         ) {
                             ChatMessage(
@@ -1591,9 +1632,7 @@ private fun SharedTransitionScope.ChatListNormal(
                                 reasoningBodyStates = reasoningBodyStates,
                                 onOpenToolPreview = openToolPreview,
                                 conversationId = conversation.id,
-                                workspaceFileReferenceContext = resolveWorkspaceFileReferenceContextForMessage(
-                                    assistant = assistantForMessage,
-                                ),
+                                workspaceFileReferenceContext = workspaceFileReferenceContext,
                                 onCitationClick = onCitationClick,
                                 model = modelForMessage,
                                 assistant = assistantForMessage,
@@ -1601,26 +1640,14 @@ private fun SharedTransitionScope.ChatListNormal(
                                 onAssistantAvatarLongPress = onAssistantAvatarLongPressUpdated,
                                 loading = messageLoading,
                                 isRecentlyRestored = node.id in recentlyRestoredNodeIds,
-                                onRegenerate = {
-                                    onRegenerateUpdated(message)
-                                },
-                                onContinue = {
-                                    onContinueUpdated(message)
-                                },
+                                onRegenerate = onRegenerateItem,
+                                onContinue = onContinueItem,
                                 canContinue = canContinue,
                                 isInterrupted = isInterruptedResumeTarget,
-                                onEdit = {
-                                    onEditUpdated(message)
-                                },
-                                onFork = {
-                                    onForkMessageUpdated(message)
-                                },
-                                onDelete = {
-                                    onDeleteUpdated(message)
-                                },
-                                onShare = {
-                                    startShareFromNode(node.id)
-                                },
+                                onEdit = onEditItem,
+                                onFork = onForkItem,
+                                onDelete = onDeleteItem,
+                                onShare = onShareItem,
                                 onUpdate = handleUpdateMessageCallback,
                                 onEditLorebookEntry = handleEditLorebookEntry,
                                 onModeClick = handleModeClick,

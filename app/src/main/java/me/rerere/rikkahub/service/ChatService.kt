@@ -128,6 +128,7 @@ import me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer
 import me.rerere.rikkahub.data.datastore.ChatReadPositionStore
 import me.rerere.rikkahub.data.datastore.KeepAliveMode
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.clearConversationWorkspace
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -385,18 +386,13 @@ private fun extractJsonObjectOrNull(text: String): String? {
     return trimmed.substring(start, end + 1)
 }
 
-private data class GenerationDraftPersistenceSnapshot(
-    val messageKeys: List<String>,
-    val processPartKeys: List<String>,
-)
-
 /**
  * 生成单条「过程 part」在草稿快照里的稳定 key。
  *
  * 设计要点：只用稳定身份字段（toolCallId / state 等），不纳入会在流式输出期间
  * 高频增长的 `arguments` / `toolName` / `content` 的 hashCode。
  *
- * 为什么这样：[buildGenerationDraftPersistenceSnapshot] 用此 key 判断「是否需要立即落盘」。
+ * 为什么这样：[hasGenerationDraftStructuralChange] 用此 key 判断「是否需要立即落盘」。
  * 工具调用（ToolCall）在流式输出时，模型每输出一段就把 `arguments` 拼接变长
  * （`arguments = arguments + delta`），若把 `arguments.hashCode()` 放进 key，每段
  * 都会被判为「关键节点」触发立即全量落库（[saveConversation] 是整段序列化 + upsert，
@@ -422,6 +418,61 @@ internal fun toolPartPersistenceKey(messageIndex: Int, part: UIMessagePart): Str
         "$messageIndex:result:${part.toolCallId}:${part.metadata?.hashCode() ?: 0}"
     }
     else -> null
+}
+
+private fun hasProcessPartPersistenceChange(
+    messageIndex: Int,
+    previousParts: List<UIMessagePart>,
+    updatedParts: List<UIMessagePart>,
+): Boolean {
+    var prevIdx = 0
+    var nextIdx = 0
+    while (true) {
+        var prevKey: String? = null
+        while (prevIdx < previousParts.size && prevKey == null) {
+            prevKey = toolPartPersistenceKey(messageIndex, previousParts[prevIdx++])
+        }
+        var nextKey: String? = null
+        while (nextIdx < updatedParts.size && nextKey == null) {
+            nextKey = toolPartPersistenceKey(messageIndex, updatedParts[nextIdx++])
+        }
+        if (prevKey != nextKey) return true
+        if (prevKey == null) return false
+    }
+}
+
+internal fun hasGenerationDraftStructuralChange(
+    previousNodes: List<MessageNode>,
+    updatedNodes: List<MessageNode>,
+): Boolean {
+    if (previousNodes.size != updatedNodes.size) return true
+    for (index in previousNodes.indices) {
+        val prevNode = previousNodes[index]
+        val nextNode = updatedNodes[index]
+        if (prevNode === nextNode) continue
+        val prevMsg = prevNode.messages.getOrNull(prevNode.selectIndex)
+        val nextMsg = nextNode.messages.getOrNull(nextNode.selectIndex)
+        if (prevMsg === nextMsg) continue
+        if (prevMsg == null || nextMsg == null) return true
+        if (
+            prevMsg.id != nextMsg.id ||
+            prevMsg.role != nextMsg.role ||
+            prevMsg.speakerAssistantId != nextMsg.speakerAssistantId ||
+            prevMsg.speakerSeatId != nextMsg.speakerSeatId
+        ) {
+            return true
+        }
+        if (hasProcessPartPersistenceChange(index, prevMsg.parts, nextMsg.parts)) {
+            return true
+        }
+    }
+    return false
+}
+
+internal fun <T> findDeletedChatFiles(oldFiles: List<T>, newFiles: List<T>): List<T> {
+    if (oldFiles.isEmpty()) return emptyList()
+    val newFileSet = HashSet<T>(newFiles.size * 2 + 1).apply { addAll(newFiles) }
+    return oldFiles.filter { file -> file !in newFileSet }
 }
 
 
@@ -3161,7 +3212,11 @@ class ChatService(
                             previousConversation = currentConversation,
                             updatedConversation = updatedConversation,
                         )
-                        updateConversation(conversationId, updatedConversation)
+                        updateConversation(
+                            conversationId = conversationId,
+                            conversation = updatedConversation,
+                            checkDeletedFiles = false,
+                        )
                         persistGenerationDraft(
                             conversationId = conversationId,
                             immediate = shouldSaveNow,
@@ -5323,24 +5378,14 @@ class ChatService(
         )
     }
 
-    private fun buildGenerationDraftPersistenceSnapshot(conversation: Conversation): GenerationDraftPersistenceSnapshot {
-        val messages = conversation.currentMessages
-        return GenerationDraftPersistenceSnapshot(
-            messageKeys = messages.map { message ->
-                "${message.id}:${message.role}:${message.speakerAssistantId}:${message.speakerSeatId}"
-            },
-            processPartKeys = messages.flatMapIndexed { messageIndex, message ->
-                message.parts.mapNotNull { part -> toolPartPersistenceKey(messageIndex, part) }
-            },
-        )
-    }
-
     private fun shouldSaveGenerationDraftImmediately(
         previousConversation: Conversation,
         updatedConversation: Conversation,
     ): Boolean {
-        return buildGenerationDraftPersistenceSnapshot(previousConversation) !=
-            buildGenerationDraftPersistenceSnapshot(updatedConversation)
+        return hasGenerationDraftStructuralChange(
+            previousNodes = previousConversation.messageNodes,
+            updatedNodes = updatedConversation.messageNodes,
+        )
     }
 
     private fun scheduleGenerationDraftSave(conversationId: Uuid) {
@@ -5407,14 +5452,20 @@ class ChatService(
     }
 
     // 更新对话
-    private fun updateConversation(conversationId: Uuid, conversation: Conversation) {
+    private fun updateConversation(
+        conversationId: Uuid,
+        conversation: Conversation,
+        checkDeletedFiles: Boolean = true,
+    ) {
         val sanitizedConversation = conversationRepo.sanitizeWorkspaceOverride(conversation)
         if (sanitizedConversation.id != conversationId) return
         // 已删除会话不再回写内存: deleteConversation 已 conversations.remove 并置删除标记,
         // 若此处仍 getOrPut 会在内存里重建该会话 StateFlow, 让后续 flushConversationToDb 读到
         // 残留内存态 (id 匹配) 绕过空对话守卫。命中删除标记直接跳过, 与 DB 写入侧的拦截一致。
         if (deletedConversationIds.contains(conversationId)) return
-        checkFilesDelete(sanitizedConversation, getConversationFlow(conversationId).value)
+        if (checkDeletedFiles) {
+            checkFilesDelete(sanitizedConversation, getConversationFlow(conversationId).value)
+        }
         val flow = conversations.getOrPut(conversationId) { MutableStateFlow(sanitizedConversation) }
         // 二次校验: 上面的标记检查通过后, 若另一线程的 deleteConversation 恰好在此处之前
         // 执行了 conversations.remove + 置标记, getOrPut 会把刚被清掉的 StateFlow 重建回来,
@@ -5431,11 +5482,9 @@ class ChatService(
 
     // 检查文件删除
     private fun checkFilesDelete(newConversation: Conversation, oldConversation: Conversation) {
-        val newFiles = newConversation.files
         val oldFiles = oldConversation.files
-        val deletedFiles = oldFiles.filter { file ->
-            newFiles.none { it == file }
-        }
+        if (oldFiles.isEmpty()) return
+        val deletedFiles = findDeletedChatFiles(oldFiles, newConversation.files)
         if (deletedFiles.isNotEmpty()) {
             context.deleteChatFiles(deletedFiles)
             Log.w(TAG, "checkFilesDelete: $deletedFiles")

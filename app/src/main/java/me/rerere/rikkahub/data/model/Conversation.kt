@@ -140,36 +140,48 @@ data class Conversation(
     }
 
     fun updateCurrentMessages(messages: List<UIMessage>): Conversation {
-        val newNodes = this.messageNodes.toMutableList()
+        val existingNodes = this.messageNodes
+        var newNodes: MutableList<MessageNode>? = null
 
         messages.forEachIndexed { index, message ->
-            val node = newNodes
-                .getOrElse(index) { message.toMessageNode() }
+            if (index < existingNodes.size) {
+                val node = existingNodes[index]
+                val selectedMessage = node.messages.getOrNull(node.selectIndex)
+                if (selectedMessage === message || selectedMessage == message) {
+                    return@forEachIndexed
+                }
 
-            val newMessages = node.messages.toMutableList()
-            var newMessageIndex = node.selectIndex
-            if (newMessages.any { it.id == message.id }) {
-                newMessages[newMessages.indexOfFirst { it.id == message.id }] = message
+                val existingMessageIndex = node.messages.indexOfFirst { it.id == message.id }
+                val updatedNode = if (existingMessageIndex >= 0) {
+                    if (node.messages[existingMessageIndex] == message) {
+                        node
+                    } else {
+                        val newMessages = node.messages.toMutableList()
+                        newMessages[existingMessageIndex] = message
+                        node.copy(messages = newMessages)
+                    }
+                } else {
+                    val newMessages = node.messages.toMutableList()
+                    newMessages.add(message)
+                    node.copy(
+                        messages = newMessages,
+                        selectIndex = newMessages.lastIndex,
+                    )
+                }
+
+                if (updatedNode !== node) {
+                    val mutableNodes = newNodes ?: existingNodes.toMutableList().also { newNodes = it }
+                    mutableNodes[index] = updatedNode
+                }
             } else {
-                newMessages.add(message)
-                newMessageIndex = newMessages.lastIndex
-            }
-
-            val newNode = node.copy(
-                messages = newMessages,
-                selectIndex = newMessageIndex
-            )
-
-            // 更新newNodes
-            if (index > newNodes.lastIndex) {
-                newNodes.add(newNode)
-            } else {
-                newNodes[index] = newNode
+                val mutableNodes = newNodes ?: existingNodes.toMutableList().also { newNodes = it }
+                mutableNodes.add(message.toMessageNode())
             }
         }
 
+        val updatedNodes = newNodes ?: return this
         return this.copy(
-            messageNodes = newNodes
+            messageNodes = updatedNodes
         )
     }
 

@@ -771,8 +771,20 @@ private fun ChatPageContent(
     val conversationMessageCount = remember(conversation.totalMessageNodeCount, conversation.messageNodes.size) {
         LargeContextWarningPolicy.resolveMessageCount(conversation)
     }
-    val latestAssistantPromptTokens = remember(conversation.messageNodes) {
-        LargeContextWarningPolicy.findLatestAssistantPromptTokens(conversation)
+    val lastMessageNode = conversation.messageNodes.lastOrNull()
+    val lastMessage = lastMessageNode?.messages?.getOrNull(lastMessageNode.selectIndex)
+    val latestAssistantPromptTokens = remember(
+        conversation.id,
+        conversation.messageNodes.size,
+        lastMessageNode?.id,
+        lastMessage?.role,
+        lastMessage?.usage?.promptTokens,
+    ) {
+        if (lastMessage?.role == MessageRole.ASSISTANT) {
+            lastMessage.usage?.promptTokens ?: 0
+        } else {
+            LargeContextWarningPolicy.findLatestAssistantPromptTokens(conversation)
+        }
     }
     val hasShownLargeContextWarning = remember(
         conversation.id,
