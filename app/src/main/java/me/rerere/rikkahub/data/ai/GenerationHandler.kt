@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai
 
+import me.rerere.rikkahub.data.ai.rag.VectorEngine
 import me.rerere.rikkahub.data.interactive.withInteractiveActionsForModel
 import me.rerere.rikkahub.data.model.includingBuiltInSkills
 import me.rerere.rikkahub.data.files.SkillSource
@@ -1549,26 +1550,11 @@ class GenerationHandler(
             include = shouldIncludeCurrentDateSection(tools.map { it.name }),
         )
 
-        // Cosine similarity for RAG matching
-        fun cosineSimilarity(a: List<Float>, b: List<Float>): Float {
-            if (a.size != b.size) return 0f
-            var dotProduct = 0f
-            var normA = 0f
-            var normB = 0f
-            for (i in a.indices) {
-                dotProduct += a[i] * b[i]
-                normA += a[i] * a[i]
-                normB += b[i] * b[i]
-            }
-            val denominator = kotlin.math.sqrt(normA) * kotlin.math.sqrt(normB)
-            return if (denominator == 0f) 0f else dotProduct / denominator
-        }
-
         // Helper to check if and why lorebook entry activated
         fun getLorebookEntryActivationReason(
             entry: LorebookEntry,
             recentMessages: List<String>,
-            queryEmbedding: List<Float>? = null,
+            queryEmbedding: VectorEngine.PreparedVector? = null,
         ): String? {
             if (!entry.enabled) return null
             return when (entry.activationType) {
@@ -1609,7 +1595,7 @@ class GenerationHandler(
                         null
                     } else {
                         // Compute cosine similarity
-                        val similarity = cosineSimilarity(entry.embedding, queryEmbedding)
+                        val similarity = VectorEngine.cosineSimilarity(queryEmbedding, entry.embedding)
                         val threshold = 0.7f // Similarity threshold for activation
                         val activated = similarity >= threshold
                         if (activated) {
@@ -1658,11 +1644,11 @@ class GenerationHandler(
         }
 
         // Compute query embedding only if there are RAG entries
-        val queryEmbedding: List<Float>? = if (hasRagEntries) {
+        val queryEmbedding: VectorEngine.PreparedVector? = if (hasRagEntries) {
             try {
                 val queryText = recentMessagesForScan.takeLast(3).joinToString("\n")
                 if (queryText.isNotBlank()) {
-                    embeddingService.embed(text = queryText)
+                    VectorEngine.prepare(embeddingService.embed(text = queryText))
                 } else null
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to compute query embedding for RAG", e)

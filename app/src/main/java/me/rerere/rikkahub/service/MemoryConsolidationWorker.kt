@@ -45,6 +45,7 @@ import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
+import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
 import me.rerere.rikkahub.data.ai.rag.VectorEngine
 import me.rerere.rikkahub.data.db.entity.MemoryType
 import me.rerere.rikkahub.data.db.entity.MemoryEntity
@@ -74,6 +75,7 @@ class MemoryConsolidationWorker(
     private val memoryConsolidationDao: MemoryConsolidationDao by inject()
     private val database: AppDatabase by inject()
     private val embeddingCacheDAO: EmbeddingCacheDAO by inject()
+    private val decodedEmbeddingCache: DecodedEmbeddingCache by inject()
     private val settingsStore: SettingsStore by inject()
     private val embeddingService: EmbeddingService by inject()
     private val providerManager: me.rerere.ai.provider.ProviderManager by inject()
@@ -439,6 +441,7 @@ class MemoryConsolidationWorker(
             // If older than retention period AND not accessed recently (7 days buffer)
             if (age > retentionMs && timeSinceAccess > (7L * 24 * 60 * 60 * 1000L)) {
                 embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+                decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
                 chatEpisodeDAO.deleteEpisode(episode.id)
                 memorySummaryRepository.recordChange(
                     assistantId,
@@ -763,6 +766,7 @@ class MemoryConsolidationWorker(
             database.withTransaction {
                 if (existingEpisode != null) {
                     embeddingCacheDAO.deleteByMemoryId(existingEpisode.id, MemoryType.EPISODIC)
+                    decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, existingEpisode.id)
                     chatEpisodeDAO.insertEpisode(
                         existingEpisode.copy(
                             content = summary,
@@ -1050,6 +1054,7 @@ class MemoryConsolidationWorker(
                 database.withTransaction {
                     if (existingEpisode != null) {
                         embeddingCacheDAO.deleteByMemoryId(existingEpisode.id, MemoryType.EPISODIC)
+                        decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, existingEpisode.id)
                         chatEpisodeDAO.insertEpisode(
                             existingEpisode.copy(
                                 content = summary,

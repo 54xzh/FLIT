@@ -32,6 +32,7 @@ import kotlinx.serialization.json.contentOrNull
 import me.rerere.rikkahub.data.db.dao.ChatSearchResultRow
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
 import me.rerere.rikkahub.data.db.dao.DailyActivityDAO
+import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
 import me.rerere.rikkahub.data.db.dao.EmbeddingCacheDAO
 import me.rerere.rikkahub.data.db.dao.MemoryConsolidationDao
 import me.rerere.rikkahub.data.db.dao.ToolResultArchiveDao
@@ -72,6 +73,7 @@ class ConversationRepository(
     private val dailyActivityDAO: DailyActivityDAO,
     private val usageStatsDAO: UsageStatsDAO,
     private val memorySummaryRepository: MemorySummaryRepository? = null,
+    private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
 ) {
     private val conversationWriteMutex = Mutex()
     private val unavailableWorkspaceOverrideIds = ConcurrentHashMap.newKeySet<String>()
@@ -338,6 +340,7 @@ class ConversationRepository(
                 val deletedCount = chatEpisodeDAO.deleteEpisodeByConversationId(conversationToStore.id.toString())
                 removedEpisodes.forEach { episode ->
                     embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+                    decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
                     memorySummaryRepository?.recordChange(
                         episode.assistantId,
                         MemoryType.EPISODIC,
@@ -358,6 +361,7 @@ class ConversationRepository(
                     )
                     fallbackEpisodes.forEach { episode ->
                         embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+                        decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
                         memorySummaryRepository?.recordChange(
                             episode.assistantId,
                             MemoryType.EPISODIC,
@@ -456,6 +460,7 @@ class ConversationRepository(
         chatEpisodeDAO.deleteEpisodeByConversationId(conversation.id.toString())
         removedEpisodes.forEach { episode ->
             embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+            decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
             memorySummaryRepository?.recordChange(
                 episode.assistantId,
                 MemoryType.EPISODIC,
@@ -469,12 +474,14 @@ class ConversationRepository(
         toolResultArchiveDao.deleteByConversationId(conversation.id.toString())
         if (toolResultIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
+            decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
         }
 
         val toolResultChunkIds = toolResultArchiveChunkDao.getIdsByConversationId(conversation.id.toString())
         toolResultArchiveChunkDao.deleteByConversationId(conversation.id.toString())
         if (toolResultChunkIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT_CHUNK, toolResultChunkIds)
+            decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT_CHUNK, toolResultChunkIds)
         }
 
         if (deleteFiles) {
@@ -494,6 +501,7 @@ class ConversationRepository(
         chatEpisodeDAO.deleteEpisodeByConversationId(conversationId)
         removedEpisodes.forEach { episode ->
             embeddingCacheDAO.deleteByMemoryId(episode.id, MemoryType.EPISODIC)
+            decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, episode.id)
             memorySummaryRepository?.recordChange(
                 episode.assistantId,
                 MemoryType.EPISODIC,
@@ -507,12 +515,14 @@ class ConversationRepository(
         toolResultArchiveDao.deleteByConversationId(conversationId)
         if (toolResultIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
+            decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT, toolResultIds)
         }
 
         val toolResultChunkIds = toolResultArchiveChunkDao.getIdsByConversationId(conversationId)
         toolResultArchiveChunkDao.deleteByConversationId(conversationId)
         if (toolResultChunkIds.isNotEmpty()) {
             embeddingCacheDAO.deleteByMemoryIds(MemoryType.TOOL_RESULT_CHUNK, toolResultChunkIds)
+            decodedEmbeddingCache.evictByMemoryIds(MemoryType.TOOL_RESULT_CHUNK, toolResultChunkIds)
         }
 
         if (deleteFiles && entity != null) {

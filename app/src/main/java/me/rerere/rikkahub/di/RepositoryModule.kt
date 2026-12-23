@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.di
 
+import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
 import me.rerere.rikkahub.data.ai.rag.EmbeddingService
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.ProjectRepository
@@ -39,7 +40,11 @@ val repositoryModule = module {
     }
 
     single {
-        ConversationRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get())
+        DecodedEmbeddingCache()
+    }
+
+    single {
+        ConversationRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get())
     }
 
     single {
@@ -59,7 +64,7 @@ val repositoryModule = module {
     }
 
     single {
-        MemoryRepository(get(), get(), get(), get(), get(), get(), get(), get(), get())
+        MemoryRepository(get(), get(), get(), get(), get(), get(), get(), get(), get(), get())
     }
 
     single<MemoryKeywordTokenizer> {
@@ -84,7 +89,7 @@ val repositoryModule = module {
     }
 
     single {
-        ToolResultArchiveRepository(get(), get(), get(), get(), get())
+        ToolResultArchiveRepository(get(), get(), get(), get(), get(), get())
     }
 
     single {
