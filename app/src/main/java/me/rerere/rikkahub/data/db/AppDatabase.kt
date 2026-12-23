@@ -104,7 +104,7 @@ import me.rerere.rikkahub.utils.JsonInstant
         MediaCreationNodeEntity::class,
         MediaCreationRecordEntity::class,
     ],
-    version = 59,
+    version = 60,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -207,6 +207,26 @@ abstract class AppDatabase : RoomDatabase() {
 
     companion object {
         const val TAG = "AppDatabase"
+        val MIGRATION_59_60 = object : Migration(59, 60) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val columns = mutableSetOf<String>()
+                db.query("PRAGMA table_info(`ConversationEntity`)").use { cursor ->
+                    val nameIndex = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        if (nameIndex != -1) {
+                            columns.add(cursor.getString(nameIndex))
+                        }
+                    }
+                }
+                if ("interruption_reason" !in columns) {
+                    db.execSQL("ALTER TABLE `ConversationEntity` ADD COLUMN `interruption_reason` TEXT DEFAULT NULL")
+                }
+                if ("interruption_detail" !in columns) {
+                    db.execSQL("ALTER TABLE `ConversationEntity` ADD COLUMN `interruption_detail` TEXT DEFAULT NULL")
+                }
+                Log.i(TAG, "migrate: migrate from 59 to 60 success")
+            }
+        }
         val MIGRATION_58_59 = object : Migration(58, 59) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

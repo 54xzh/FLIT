@@ -631,6 +631,10 @@
   <string name="chat_retrying_connection">連線中斷，正在重試（%1$d/%2$d）…</string>
   <string name="chat_retrying_connection_with_tools">連線中斷，正在重試（%1$d/%2$d），已保留前 %3$d 步工具結果…</string>
   <string name="chat_retrying_auto_continue">連線中斷，正在自動續寫（%1$d/%2$d）…</string>
+  <string name="chat_generation_error_title">生成失敗</string>
+  <string name="chat_generation_error_default_detail">產生回覆時發生錯誤，請重試。</string>
+  <string name="chat_generation_error_retry">重試</string>
+  <string name="chat_generation_error_dismiss">略過</string>
   <string name="chat_continue_only_last_assistant_message">僅支援對最新一條模型訊息繼續生成。</string>
   <string name="chat_quote_follow_up">追問</string>
   <string name="chat_continue_group_chat_not_supported">群聊暫不支援繼續生成。</string>

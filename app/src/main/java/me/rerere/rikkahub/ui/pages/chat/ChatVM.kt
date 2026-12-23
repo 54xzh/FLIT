@@ -27,7 +27,12 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import me.rerere.rikkahub.service.ConversationGenerationError
+import me.rerere.rikkahub.service.resolveContinueTargetMessage
+import me.rerere.rikkahub.service.resolveRetryTargetMessage
+import me.rerere.rikkahub.service.toActiveGenerationErrorOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -577,8 +582,23 @@ class ChatVM(
         modelQuotaRepo.getQuotaUsageFlowForProviders(model, currentSettings.providers)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    // 错误流 (从ChatService获取)
-    val errorFlow: SharedFlow<Throwable> = chatService.errorFlow
+    // 非生成类瞬时错误流 (按当前会话隔离，避免跨会话泄漏)
+    val errorFlow: Flow<Throwable> = chatService.errorFlow
+        .filter { it.conversationId == _conversationId }
+        .map { it.error }
+
+    // 当前会话的生成失败状态（合并实时错误流与持久化的 interruptionReason/interruptionDetail）
+    val generationError: StateFlow<ConversationGenerationError?> = combine(
+        conversation,
+        chatService.getGenerationErrorFlow(_conversationId),
+        conversationJob,
+    ) { conv, liveError, activeJob ->
+        if (activeJob != null) {
+            null
+        } else {
+            liveError ?: conv.toActiveGenerationErrorOrNull()
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     // 配额警告流 (从ChatService获取)
     val quotaWarningFlow: SharedFlow<QuotaUsageResult> = chatService.quotaWarningFlow
@@ -1121,6 +1141,20 @@ class ChatVM(
     fun continueAtMessage(message: UIMessage) {
         analytics.logEvent("ai_continue_at_message", null)
         chatService.continueAtMessage(_conversationId, message)
+    }
+
+    fun retryFailedTurn() {
+        val target = resolveRetryTargetMessage(conversation.value) ?: return
+        regenerateAtMessage(target)
+    }
+
+    fun continueFailedTurn() {
+        val target = resolveContinueTargetMessage(conversation.value) ?: return
+        continueAtMessage(target)
+    }
+
+    fun dismissGenerationError() {
+        chatService.dismissGenerationError(_conversationId)
     }
 
     suspend fun loadOlderHistoryNodes(limit: Int = 120): Int {

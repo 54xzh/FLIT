@@ -42,6 +42,7 @@ import me.rerere.rikkahub.data.db.entity.UsageStatsEntity
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.db.entity.DailyActivityEntity
 import me.rerere.rikkahub.data.db.entity.MemoryType
+import me.rerere.ai.ui.InterruptedGenerationReason
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.SessionMemory
@@ -568,6 +569,8 @@ class ConversationRepository(
             workspaceOverrideId = conversation.workspaceOverrideId,
             workspaceCwd = me.rerere.rikkahub.data.model.normalizeWorkspaceCwd(conversation.workspaceCwd),
             projectId = conversation.projectId?.toString(),
+            interruptionReason = conversation.interruptionReason?.wireValue,
+            interruptionDetail = conversation.interruptionDetail,
         )
     }
 
@@ -620,6 +623,8 @@ class ConversationRepository(
             loadedNodeStartIndex = decodedWindow.startIndex,
             totalMessageNodeCount = decodedWindow.totalCount,
             projectId = conversationEntity.projectId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+            interruptionReason = InterruptedGenerationReason.fromWireValue(conversationEntity.interruptionReason),
+            interruptionDetail = conversationEntity.interruptionDetail?.takeIf { it.isNotBlank() },
         )
     }
 

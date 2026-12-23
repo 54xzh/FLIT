@@ -449,8 +449,8 @@ fun ChatPage(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    // Handle Error
-    LaunchedEffect(Unit) {
+    // Handle scoped non-generation errors for the active conversation only
+    LaunchedEffect(id) {
         vm.errorFlow.collect { error ->
             toaster.show(error.message ?: "Error", type = ToastType.Error)
         }
@@ -1362,6 +1362,10 @@ private fun ChatPageContent(
                     liveTranscripts = if (showLiveTranscripts) vm.liveTranscriptNodes else null,
                     loading = loadingJob != null,
                     generationRetryStatus = vm.generationRetryStatus.collectAsStateWithLifecycle().value,
+                    generationError = vm.generationError.collectAsStateWithLifecycle().value,
+                    onRetryFailedTurn = { vm.retryFailedTurn() },
+                    onContinueFailedTurn = { vm.continueFailedTurn() },
+                    onDismissGenerationError = { vm.dismissGenerationError() },
                     previewMode = previewMode,
                     settings = setting,
                     activeProject = activeProject,

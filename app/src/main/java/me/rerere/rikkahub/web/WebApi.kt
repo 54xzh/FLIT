@@ -378,8 +378,9 @@ private fun Route.webRoutes(
             } ?: throw NotFoundException("Conversation not found")
             val settings = settingsStore.settingsFlow.value
             val isGenerating = chatService.isGenerating(conversationId)
+            val generationError = chatService.getGenerationError(conversationId)
 
-            call.respond(conversation.toDto(settings, context, isGenerating))
+            call.respond(conversation.toDto(settings, context, isGenerating, generationError))
         }
 
         delete("/{id}") {
@@ -548,6 +549,32 @@ private fun Route.webRoutes(
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
+        post("/{id}/continue") {
+            val conversationId = call.parameters["id"].toUuid("conversation id")
+            val request = call.receive<RegenerateRequest>()
+            val messageId = request.messageId.toUuid("message id")
+            val conversation = chatService.ensureConversationLoaded(conversationId)
+                ?: throw NotFoundException("Conversation not found")
+            val message = conversation.messageNodes
+                .flatMap { it.messages }
+                .firstOrNull { it.id == messageId }
+                ?: throw NotFoundException("Message not found")
+
+            chatService.continueAtMessage(
+                conversationId = conversationId,
+                message = message,
+            )
+            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+        }
+
+        post("/{id}/dismiss-error") {
+            val conversationId = call.parameters["id"].toUuid("conversation id")
+            chatService.ensureConversationLoaded(conversationId)
+                ?: throw NotFoundException("Conversation not found")
+            chatService.dismissGenerationError(conversationId)
+            call.respond(HttpStatusCode.OK, mapOf("status" to "dismissed"))
+        }
+
         post("/{id}/stop") {
             val conversationId = call.parameters["id"].toUuid("conversation id")
             chatService.stopGeneration(conversationId)
@@ -587,9 +614,10 @@ private fun Route.webRoutes(
                     combine(
                         chatService.getConversationFlow(conversationId),
                         chatService.getGenerationJobStateFlow(conversationId).map { it != null }.distinctUntilChanged(),
-                    ) { conversation, isGenerating ->
+                        chatService.getGenerationErrorFlow(conversationId).distinctUntilChanged(),
+                    ) { conversation, isGenerating, generationError ->
                         val settings = settingsStore.settingsFlow.value
-                        conversation.toDto(settings, context, isGenerating)
+                        conversation.toDto(settings, context, isGenerating, generationError)
                     }.collect { conversationDto ->
                         sequence += 1
                         val nodeDiff = previousDto?.singleNodeDiffOrNull(conversationDto)
@@ -1112,7 +1140,9 @@ private fun ConversationDto.singleNodeDiffOrNull(current: ConversationDto): Node
         isPinned != current.isPinned ||
         enabledModeIds != current.enabledModeIds ||
         truncateIndex != current.truncateIndex ||
-        chatSuggestions != current.chatSuggestions
+        chatSuggestions != current.chatSuggestions ||
+        interruptionReason != current.interruptionReason ||
+        interruptionDetail != current.interruptionDetail
     ) {
         return null
     }

@@ -39,6 +39,7 @@ import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.Mode
 import me.rerere.rikkahub.data.model.QuickMessage
+import me.rerere.rikkahub.service.ConversationGenerationError
 import me.rerere.rikkahub.ui.hooks.clipQuotedFollowUpRaw
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.JsonInstantPretty
@@ -211,6 +212,8 @@ data class ConversationDto(
     val createAt: Long,
     val updateAt: Long,
     val isGenerating: Boolean = false,
+    val interruptionReason: String? = null,
+    val interruptionDetail: String? = null,
 )
 
 @Serializable
@@ -639,19 +642,35 @@ fun Conversation.toDto(
     settings: Settings,
     context: Context,
     isGenerating: Boolean = false,
-) = ConversationDto(
-    id = id.toString(),
-    assistantId = assistantId.toString(),
-    title = title.ifBlank { "New chat" },
-    messages = messageNodes.map { it.toDto(settings, context) },
-    enabledModeIds = enabledModeIds.map(Uuid::toString),
-    truncateIndex = truncateIndex,
-    chatSuggestions = chatSuggestions,
-    isPinned = isPinned,
-    createAt = createAt.toEpochMilli(),
-    updateAt = updateAt.toEpochMilli(),
-    isGenerating = isGenerating,
-)
+    generationError: ConversationGenerationError? = null,
+): ConversationDto {
+    val effectiveReason = if (isGenerating) {
+        null
+    } else {
+        generationError?.reason?.wireValue ?: interruptionReason?.wireValue
+    }
+    val effectiveDetail = if (isGenerating) {
+        null
+    } else {
+        generationError?.message?.takeIf { it.isNotBlank() }
+            ?: interruptionDetail?.takeIf { it.isNotBlank() }
+    }
+    return ConversationDto(
+        id = id.toString(),
+        assistantId = assistantId.toString(),
+        title = title.ifBlank { "New chat" },
+        messages = messageNodes.map { it.toDto(settings, context) },
+        enabledModeIds = enabledModeIds.map(Uuid::toString),
+        truncateIndex = truncateIndex,
+        chatSuggestions = chatSuggestions,
+        isPinned = isPinned,
+        createAt = createAt.toEpochMilli(),
+        updateAt = updateAt.toEpochMilli(),
+        isGenerating = isGenerating,
+        interruptionReason = effectiveReason,
+        interruptionDetail = effectiveDetail,
+    )
+}
 
 fun MessageNode.toDto(
     settings: Settings,
