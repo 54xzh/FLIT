@@ -13,9 +13,8 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.MessageChunk
+import me.rerere.ai.ui.StreamingMessageAccumulator
 import me.rerere.ai.ui.UIMessage
-import me.rerere.ai.ui.UIMessagePart
-import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
@@ -70,7 +69,7 @@ class TextSelectionVM(
         private set
     
     private var currentJob: Job? = null
-    private var messages = mutableListOf<UIMessage>()
+    private var messageAccumulator: StreamingMessageAccumulator? = null
 
     private fun QuickAction.toActionId(): String {
         return when (this) {
@@ -126,7 +125,7 @@ class TextSelectionVM(
         currentJob?.cancel()
         state = TextSelectionState.ActionSelection
         customPrompt = ""
-        messages.clear()
+        messageAccumulator = null
     }
 
     fun cancelGeneration() {
@@ -141,7 +140,7 @@ class TextSelectionVM(
         currentJob?.cancel()
         state = TextSelectionState.Loading
         lastAction = action
-        messages.clear()
+        messageAccumulator = null
 
         currentJob = viewModelScope.launch {
             try {
@@ -183,9 +182,11 @@ class TextSelectionVM(
                     actionPromptTemplate = actionPromptTemplate,
                 )
                 val userMessage = UIMessage.user(selectedText)
-                
-                messages.add(UIMessage.system(systemPrompt))
-                messages.add(userMessage)
+                val initialMessages = listOf(
+                    UIMessage.system(systemPrompt),
+                    userMessage,
+                )
+                messageAccumulator = StreamingMessageAccumulator(initialMessages)
 
                 val params = TextGenerationParams(
                     model = model,
@@ -196,7 +197,7 @@ class TextSelectionVM(
                 
                 provider.streamText(
                     providerSetting = providerSetting,
-                    messages = messages,
+                    messages = initialMessages,
                     params = params,
                 ).catch { e ->
                     Log.e(TAG, "Stream error", e)
@@ -218,21 +219,8 @@ class TextSelectionVM(
     }
 
     private fun handleChunk(chunk: MessageChunk, model: Model) {
-        messages = messages.handleMessageChunk(chunk, model).toMutableList()
-        
-        val lastMessage = messages.lastOrNull()
-        // Use toContentText() to filter out reasoning from displayed text
-        val responseText = lastMessage?.toContentText() ?: ""
-        // Check if the model is currently reasoning (has unfinished reasoning parts)
-        val isReasoning = lastMessage?.parts?.any { 
-            it is UIMessagePart.Reasoning && it.finishedAt == null 
-        } ?: false
-        
-        state = TextSelectionState.Result(
-            responseText = responseText,
-            isStreaming = true,
-            isReasoning = isReasoning
-        )
+        val accumulator = messageAccumulator ?: return
+        state = applyTextSelectionChunk(accumulator, chunk, model)
     }
 
     private fun buildSystemPrompt(
@@ -272,4 +260,17 @@ class TextSelectionVM(
         super.onCleared()
         currentJob?.cancel()
     }
+}
+
+internal fun applyTextSelectionChunk(
+    accumulator: StreamingMessageAccumulator,
+    chunk: MessageChunk,
+    model: Model,
+): TextSelectionState.Result {
+    accumulator.appendChunk(chunk, model)
+    return TextSelectionState.Result(
+        responseText = accumulator.lastContentText(),
+        isStreaming = true,
+        isReasoning = accumulator.hasUnfinishedReasoning(),
+    )
 }

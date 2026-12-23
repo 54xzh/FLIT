@@ -3,10 +3,17 @@ package me.rerere.rikkahub.data.ai
 import java.io.IOException
 import java.net.SocketException
 import kotlinx.coroutines.CancellationException
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.Model
+import me.rerere.ai.ui.MessageChunk
+import me.rerere.ai.ui.StreamingMessageAccumulator
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessageChoice
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.util.HttpStatusException
 import me.rerere.ai.util.RawResponseException
+import me.rerere.rikkahub.ui.activity.applyTextSelectionChunk
 import okhttp3.internal.http2.ErrorCode
 import okhttp3.internal.http2.StreamResetException
 import org.junit.Assert.assertEquals
@@ -312,10 +319,179 @@ class GenerationHandlerRetryTest {
     }
 
     @Test
+    fun streamUiUpdateGate_accumulatorMatchesListEmitDecisionsAcrossAllScenarios() {
+        var nowList = 0L
+        var nowAcc = 0L
+        val listGate = StreamUiUpdateGate(nowMs = { nowList })
+        val accGate = StreamUiUpdateGate(nowMs = { nowAcc })
+
+        val history = (0 until 50).map { i ->
+            UIMessage.user("history $i")
+        }
+        var messages = history
+        val accumulator = StreamingMessageAccumulator(history)
+
+        val steps = listOf(
+            // Short text: immediate emits
+            0L to (textChunk("hello") to emptySet<String>()),
+            1L to (textChunk(" ".repeat(500)) to emptySet()),
+            // Cross 1,000 chars: throttled to 120ms
+            10L to (textChunk("x".repeat(600)) to emptySet()),
+            60L to (textChunk("y".repeat(200)) to emptySet()),
+            130L to (textChunk("z".repeat(200)) to emptySet()),
+            // Structural change (tool call): immediate emit even within throttle interval
+            140L to (
+                MessageChunk(
+                    id = "tc",
+                    model = "m",
+                    choices = listOf(
+                        UIMessageChoice(
+                            index = 0,
+                            delta = UIMessage(
+                                role = MessageRole.ASSISTANT,
+                                parts = listOf(UIMessagePart.ToolCall("call-1", "search_web", "{\"q\":\"a\"}")),
+                            ),
+                            message = null,
+                            finishReason = null,
+                        )
+                    ),
+                ) to emptySet()
+            ),
+            // Finish reason: immediate emit even within throttle interval
+            145L to (textChunk("done") to setOf("stop")),
+        )
+
+        var snapshotMaterializations = 0
+        for ((timestamp, pair) in steps) {
+            val (chunk, finishReasons) = pair
+            nowList = timestamp
+            nowAcc = timestamp
+            messages = messages.handleMessageChunk(chunk)
+            accumulator.appendChunk(chunk)
+
+            val listEmit = listGate.shouldEmit(messages, finishReasons)
+            val accEmit = accGate.shouldEmit(accumulator, finishReasons)
+            assertEquals("Emit decision diverged at t=$timestamp", listEmit, accEmit)
+            if (accEmit) {
+                snapshotMaterializations++
+                assertEquals(messages, accumulator.snapshot())
+            }
+        }
+        // Step at t=60ms was throttled, so fewer snapshots than chunks were materialized
+        assertTrue(snapshotMaterializations < steps.size)
+    }
+
+    @Test
+    fun retryRollback_resetsAccumulatorAndChecksVisibleContentOnCurrentState() {
+        val stepInitial = listOf(UIMessage.user("prompt"))
+        val accumulator = StreamingMessageAccumulator(stepInitial)
+
+        // Reasoning-only chunk should not count as visible content
+        accumulator.appendChunk(
+            MessageChunk(
+                id = "r1",
+                model = "m",
+                choices = listOf(
+                    UIMessageChoice(
+                        index = 0,
+                        delta = UIMessage(
+                            role = MessageRole.ASSISTANT,
+                            parts = listOf(UIMessagePart.Reasoning("thinking...", finishedAt = null)),
+                        ),
+                        message = null,
+                        finishReason = null,
+                    )
+                ),
+            )
+        )
+        assertFalse(
+            hasStepProducedVisibleContent(
+                stepStartMessages = stepInitial,
+                currentMessages = accumulator.snapshot(),
+            )
+        )
+
+        // Reset cleanly rolls back to stepInitial
+        accumulator.reset(stepInitial)
+        assertEquals(stepInitial, accumulator.snapshot())
+
+        // Once text arrives, visible content is detected even if throttled (before any UI emit)
+        accumulator.appendChunk(textChunk("visible answer"))
+        assertTrue(
+            hasStepProducedVisibleContent(
+                stepStartMessages = stepInitial,
+                currentMessages = accumulator.snapshot(),
+            )
+        )
+    }
+
+    @Test
+    fun textSelectionAndTranslationAccumulators_streamWithoutCopyingHistoricalMessages() {
+        val systemMsg = UIMessage.system("Translate to English")
+        val userMsg = UIMessage.user("你好世界")
+        val initial = listOf(systemMsg, userMsg)
+        val accumulator = StreamingMessageAccumulator(initial)
+        val model = Model(modelId = "test-model", displayName = "Test Model")
+
+        val reasoningChunk = MessageChunk(
+            id = "r1",
+            model = "test-model",
+            choices = listOf(
+                UIMessageChoice(
+                    index = 0,
+                    delta = UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(UIMessagePart.Reasoning("Thinking about translation", finishedAt = null)),
+                    ),
+                    message = null,
+                    finishReason = null,
+                )
+            ),
+        )
+        val stateDuringReasoning = applyTextSelectionChunk(accumulator, reasoningChunk, model)
+        assertEquals("", stateDuringReasoning.responseText)
+        assertTrue(stateDuringReasoning.isReasoning)
+        assertTrue(stateDuringReasoning.isStreaming)
+
+        val stateAfterText1 = applyTextSelectionChunk(accumulator, textChunk("Hello "), model)
+        assertEquals("Hello", stateAfterText1.responseText)
+        assertFalse(stateAfterText1.isReasoning)
+
+        val stateAfterText2 = applyTextSelectionChunk(accumulator, textChunk("world!"), model)
+        assertEquals("Hello world!", stateAfterText2.responseText)
+        assertFalse(stateAfterText2.isReasoning)
+
+        val snapshot = accumulator.snapshot()
+        assertEquals(3, snapshot.size)
+        // Historical prefix messages retain exact object identity (never copied/replaced)
+        assertTrue(snapshot[0] === systemMsg)
+        assertTrue(snapshot[1] === userMsg)
+        assertEquals(model.id, snapshot[2].modelId)
+    }
+
+    @Test
     fun shouldIncludeCurrentDateSection_includesSearchAgentTool() {
         assertTrue(shouldIncludeCurrentDateSection(listOf("search_web")))
         assertTrue(shouldIncludeCurrentDateSection(listOf("search_agent")))
         assertFalse(shouldIncludeCurrentDateSection(listOf("memory_search")))
+    }
+
+    private fun textChunk(text: String): MessageChunk {
+        return MessageChunk(
+            id = "chunk",
+            model = "test-model",
+            choices = listOf(
+                UIMessageChoice(
+                    index = 0,
+                    delta = UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = listOf(UIMessagePart.Text(text)),
+                    ),
+                    message = null,
+                    finishReason = null,
+                )
+            ),
+        )
     }
 
     private fun UIMessage.withText(text: String): UIMessage {

@@ -52,6 +52,8 @@ import me.rerere.ai.provider.supportsProMode
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.ContextCompositionKind
 import me.rerere.ai.ui.ContextCompositionSlice
+import me.rerere.ai.ui.StreamingMessageAccumulator
+import me.rerere.ai.ui.StreamingMessageSignature
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.AskUserState
@@ -66,6 +68,7 @@ import me.rerere.ai.ui.asPersistentContextImage
 import me.rerere.ai.ui.handleMessageChunk
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.ui.repairToolCallMessageSequence
+import me.rerere.ai.ui.toStreamingMessageSignature
 import me.rerere.ai.ui.truncate
 import me.rerere.ai.util.HttpStatusException
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_LEARNING_MODE_PROMPT
@@ -582,10 +585,17 @@ internal class StreamUiUpdateGate(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private var lastEmitAtMs: Long? = null
-    private var lastSignature: StreamUiUpdateSignature? = null
+    private var lastSignature: StreamingMessageSignature? = null
 
     fun shouldEmit(messages: List<UIMessage>, finishReasons: Set<String>): Boolean {
-        val signature = messages.toStreamUiUpdateSignature()
+        return shouldEmit(messages.toStreamingMessageSignature(), finishReasons)
+    }
+
+    fun shouldEmit(accumulator: StreamingMessageAccumulator, finishReasons: Set<String>): Boolean {
+        return shouldEmit(accumulator.toSignature(), finishReasons)
+    }
+
+    fun shouldEmit(signature: StreamingMessageSignature, finishReasons: Set<String>): Boolean {
         val intervalMs = computeStreamUiUpdateIntervalMs(signature.visibleChars)
         val now = nowMs()
         val shouldEmit = lastEmitAtMs == null ||
@@ -599,61 +609,6 @@ internal class StreamUiUpdateGate(
             lastSignature = signature
         }
         return shouldEmit
-    }
-}
-
-private data class StreamUiUpdateSignature(
-    val messageCount: Int,
-    val lastMessageId: Uuid?,
-    val lastRole: MessageRole?,
-    val partStructure: List<String>,
-    val visibleChars: Int,
-) {
-    fun hasSameStructure(other: StreamUiUpdateSignature): Boolean {
-        return messageCount == other.messageCount &&
-            lastMessageId == other.lastMessageId &&
-            lastRole == other.lastRole &&
-            partStructure == other.partStructure
-    }
-}
-
-private fun List<UIMessage>.toStreamUiUpdateSignature(): StreamUiUpdateSignature {
-    val lastMessage = lastOrNull()
-    return StreamUiUpdateSignature(
-        messageCount = size,
-        lastMessageId = lastMessage?.id,
-        lastRole = lastMessage?.role,
-        partStructure = lastMessage?.parts.orEmpty().map { it.streamUiPartStructureKey() },
-        visibleChars = lastMessage?.parts.orEmpty().sumOf { it.streamUiVisibleChars() },
-    )
-}
-
-private fun UIMessagePart.streamUiVisibleChars(): Int {
-    return when (this) {
-        is UIMessagePart.Text -> text.length
-        is UIMessagePart.Reasoning -> reasoning.length
-        is UIMessagePart.Thinking -> thinking.length
-        is UIMessagePart.WebSearch -> queries.sumOf(String::length) +
-            (url?.length ?: 0) + (pattern?.length ?: 0) + sources.sumOf { it.title.length + it.url.length }
-        else -> 0
-    }
-}
-
-private fun UIMessagePart.streamUiPartStructureKey(): String {
-    return when (this) {
-        is UIMessagePart.Text -> "text"
-        is UIMessagePart.Reasoning -> "reasoning:${finishedAt != null}"
-        is UIMessagePart.Thinking -> "thinking:${finishedAt != null}"
-        is UIMessagePart.WebSearch -> "webSearch:$callId:$status:$action:${queries.hashCode()}:${url.hashCode()}:${pattern.hashCode()}:${sources.hashCode()}:${finishedAt != null}"
-        is UIMessagePart.Image -> "image:${url.hashCode()}"
-        is UIMessagePart.Video -> "video:${url.hashCode()}"
-        is UIMessagePart.Audio -> "audio:${url.hashCode()}"
-        is UIMessagePart.Document -> "document:${url.hashCode()}:$fileName:$mime"
-        is UIMessagePart.ToolCall -> "toolCall:$toolCallId:$toolName:${arguments.hashCode()}:${metadata.hashCode()}"
-        is UIMessagePart.ToolApproval -> "toolApproval:$toolCallId:$toolName:$state:${metadata.hashCode()}"
-        is UIMessagePart.AskUser -> "askUser:$toolCallId:$state:${question.hashCode()}:${options.hashCode()}:${questions.hashCode()}:${answer.hashCode()}:${answers.hashCode()}:${metadata.hashCode()}"
-        is UIMessagePart.ToolResult -> "toolResult:$toolCallId:$toolName:${content.hashCode()}:${arguments.hashCode()}:${metadata.hashCode()}"
-        else -> this::class.simpleName.orEmpty()
     }
 }
 
@@ -2320,6 +2275,7 @@ class GenerationHandler(
             val configuredRetryDelaySeconds = settings.getHttpRetryDelaySeconds()
             var streamAttempt = 0
             val stepInitialMessages = messages
+            val accumulator = StreamingMessageAccumulator(stepInitialMessages)
             var uiUpdateGate = StreamUiUpdateGate()
             try {
                 while (true) {
@@ -2327,6 +2283,7 @@ class GenerationHandler(
                     var emittedAnyChunk = false
                     var emittedAnyUiUpdate = false
                     var clearedRetryStatusForAttempt = false
+                    accumulator.reset(stepInitialMessages)
                     messages = stepInitialMessages
                     uiUpdateGate = StreamUiUpdateGate()
                     rawResponseText.clear()
@@ -2348,16 +2305,7 @@ class GenerationHandler(
                                     if (rawResponseText.isNotEmpty()) rawResponseText.append("\n")
                                     rawResponseText.append(it)
                                 }
-                            messages = messages.handleMessageChunk(chunk = chunk, model = model)
-                            chunk.usage?.let { usage ->
-                                messages = messages.mapIndexed { index, message ->
-                                    if (index == messages.lastIndex) {
-                                        message.copy(usage = message.usage.merge(usage))
-                                    } else {
-                                        message
-                                    }
-                                }
-                            }
+                            accumulator.appendChunk(chunk = chunk, model = model, mergeUsage = true)
                             val finishReasons = when {
                                 chunk.finishReasons.isNotEmpty() -> chunk.finishReasons
                                 else -> chunk.choices
@@ -2365,16 +2313,20 @@ class GenerationHandler(
                                     .filter { reason -> reason.isNotBlank() && reason != "unknown" }
                                     .toSet()
                             }
-                            if (uiUpdateGate.shouldEmit(messages, finishReasons)) {
+                            if (uiUpdateGate.shouldEmit(accumulator, finishReasons)) {
                                 emittedAnyUiUpdate = true
+                                messages = accumulator.snapshot()
                                 onUpdateMessages(messages, finishReasons)
                             }
                         }
+                        messages = accumulator.snapshot()
                         break
                     } catch (t: Throwable) {
+                        val currentMessages = accumulator.snapshot()
+                        messages = currentMessages
                         val stepProducedVisibleContent = hasStepProducedVisibleContent(
                             stepStartMessages = stepInitialMessages,
-                            currentMessages = messages,
+                            currentMessages = currentMessages,
                         )
                         if (
                             !shouldRetryStreamStep(
@@ -2404,6 +2356,7 @@ class GenerationHandler(
                             t,
                         )
                         // 回滚到本步起点，保留前序所有工具调用结果
+                        accumulator.reset(stepInitialMessages)
                         messages = stepInitialMessages
                         if (emittedAnyUiUpdate) {
                             onUpdateMessages(stepInitialMessages, emptySet())
@@ -3177,6 +3130,7 @@ class GenerationHandler(
                 onRequestBody = { requestBodyJson = it },
             )
             val requestMessages = messages
+            val accumulator = StreamingMessageAccumulator(requestMessages)
             val startAt = System.currentTimeMillis()
             var firstChunkAt: Long? = null
             var failure: Throwable? = null
@@ -3188,10 +3142,11 @@ class GenerationHandler(
                 while (true) {
                     streamAttempt += 1
                     var emittedAnyChunk = false
+                    accumulator.reset(requestMessages)
                     try {
                         providerHandler.streamText(
                             providerSetting = provider,
-                            messages = messages,
+                            messages = requestMessages,
                             params = params,
                         ).collect { chunk ->
                             emittedAnyChunk = true
@@ -3202,14 +3157,15 @@ class GenerationHandler(
                                     if (rawResponseText.isNotEmpty()) rawResponseText.append("\n")
                                     rawResponseText.append(it)
                                 }
-                            messages = messages.handleMessageChunk(chunk)
-                            translatedText = messages.lastOrNull()?.toContentText() ?: ""
+                            accumulator.appendChunk(chunk)
+                            translatedText = accumulator.lastContentText()
 
                             if (translatedText.isNotBlank()) {
                                 onStreamUpdate?.invoke(translatedText)
                                 emit(translatedText)
                             }
                         }
+                        messages = accumulator.snapshot()
                         break
                     } catch (t: Throwable) {
                         if (!shouldRetryHttpRequest(t, attempt = streamAttempt, maxRetries = maxHttpRetries, emittedAnyChunk = emittedAnyChunk)) {
