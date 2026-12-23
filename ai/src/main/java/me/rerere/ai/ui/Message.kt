@@ -116,8 +116,7 @@ data class UIMessage(
                                     if (index == existingTextIndex && part is UIMessagePart.Text) {
                                         part.copy(
                                             text = existingTextPart.text + deltaPart.text,
-                                            metadata = if (part.metadata?.containsKey("interactionSteps") == true || deltaPart.metadata?.containsKey("interactionSteps") == true)
-                                                mergeGooglePartMetadata(part.metadata, deltaPart.metadata) else deltaPart.metadata ?: part.metadata,
+                                            metadata = mergeTextOrImageMetadata(part.metadata, deltaPart.metadata),
                                         )
                                     } else part
                                 }
@@ -138,8 +137,7 @@ data class UIMessage(
                                             existingUrl = existingImagePart.url,
                                             incomingUrl = deltaPart.url,
                                         ),
-                                        metadata = if (part.metadata?.containsKey("interactionSteps") == true || deltaPart.metadata?.containsKey("interactionSteps") == true)
-                                            mergeGooglePartMetadata(part.metadata, deltaPart.metadata) else deltaPart.metadata ?: part.metadata,
+                                        metadata = mergeTextOrImageMetadata(part.metadata, deltaPart.metadata),
                                     )
                                 } else part
                             }
@@ -163,24 +161,17 @@ data class UIMessage(
                     }
 
                     is UIMessagePart.Reasoning -> {
-                        val incomingReasoningId = deltaPart.metadata
-                            ?.let { it["openai_reasoning_id"] ?: it["google_interactions_reasoning_id"] }
-                            ?.jsonPrimitive
-                            ?.contentOrNull
-                            ?.takeIf { it.isNotBlank() }
+                        val incomingReasoningId = extractReasoningId(deltaPart.metadata)
                         val matchingReasoningIndex = if (incomingReasoningId == null) {
                             acc.indexOfLast { it is UIMessagePart.Reasoning }
                         } else {
                             acc.indexOfLast { part ->
                                 part is UIMessagePart.Reasoning &&
-                                    part.metadata
-                                        ?.let { it["openai_reasoning_id"] ?: it["google_interactions_reasoning_id"] }
-                                        ?.jsonPrimitive
-                                        ?.contentOrNull == incomingReasoningId
+                                    extractReasoningId(part.metadata) == incomingReasoningId
                             }
                         }
                         val existingReasoningIndex = if (matchingReasoningIndex >= 0 ||
-                            deltaPart.metadata?.containsKey("google_interactions_reasoning_id") != true) {
+                            !isGoogleInteractionsReasoning(deltaPart.metadata)) {
                             matchingReasoningIndex
                         } else acc.indexOfLast { part ->
                             part is UIMessagePart.Reasoning && part.reasoning.isEmpty() && deltaPart.reasoning.isNotEmpty() &&
@@ -190,7 +181,7 @@ data class UIMessage(
                         if (existingReasoningPart == null || existingReasoningIndex < 0) {
                             acc + deltaPart
                         } else if (existingReasoningPart.reasoning.isEmpty() && deltaPart.reasoning.isNotEmpty() &&
-                            deltaPart.metadata?.containsKey("google_interactions_reasoning_id") == true) {
+                            isGoogleInteractionsReasoning(deltaPart.metadata)) {
                             acc.filterIndexed { index, _ -> index != existingReasoningIndex } + deltaPart.copy(
                                 metadata = mergePartMetadata(existingReasoningPart.metadata, deltaPart.metadata),
                             )
@@ -205,7 +196,7 @@ data class UIMessage(
                             acc.mapIndexed { index, part ->
                                 if (index == existingReasoningIndex) {
                                     existingReasoningPart.copy(
-                                        finishedAt = if (deltaPart.metadata?.containsKey("google_interactions_reasoning_id") == true)
+                                        finishedAt = if (isGoogleInteractionsReasoning(deltaPart.metadata))
                                             deltaPart.finishedAt ?: existingReasoningPart.finishedAt else existingReasoningPart.finishedAt,
                                         metadata = mergePartMetadata(
                                             existing = existingReasoningPart.metadata,
@@ -218,7 +209,7 @@ data class UIMessage(
                             }
                         } else {
                             val resumedCreatedAt = if (existingReasoningPart.finishedAt != null &&
-                                deltaPart.metadata?.containsKey("google_interactions_reasoning_id") != true) {
+                                !isGoogleInteractionsReasoning(deltaPart.metadata)) {
                                 val accumulated = existingReasoningPart.finishedAt - existingReasoningPart.createdAt
                                 Clock.System.now() - accumulated
                             } else {
@@ -227,7 +218,7 @@ data class UIMessage(
                             val mergedReasoning = UIMessagePart.Reasoning(
                                 reasoning = existingReasoningPart.reasoning + deltaPart.reasoning,
                                 createdAt = resumedCreatedAt,
-                                finishedAt = if (deltaPart.metadata?.containsKey("google_interactions_reasoning_id") == true)
+                                finishedAt = if (isGoogleInteractionsReasoning(deltaPart.metadata))
                                     deltaPart.finishedAt ?: existingReasoningPart.finishedAt else null,
                                 metadata = mergePartMetadata(
                                     existing = existingReasoningPart.metadata,
@@ -319,9 +310,7 @@ data class UIMessage(
                             val existingComplete = existing != null &&
                                 deltaPart.toolName.isNotBlank() &&
                                 existing.toolName.isNotBlank() &&
-                                existing.arguments.isNotBlank() &&
-                                existing.arguments.trimEnd().endsWith("}") &&
-                                runCatching { json.parseToJsonElement(existing.arguments) }.isSuccess
+                                isCompleteToolCallArguments(existing.arguments)
                             when {
                                 existing == null -> acc + deltaPart.copy()
                                 !existingComplete -> acc.toMutableList().apply {
@@ -331,10 +320,12 @@ data class UIMessage(
                                 // 收尾 chunk 回显了工具名（空参数）：都忽略增量。
                                 // 已知取舍：这类网关上"紧接着再调一次同名工具且首块无参数"
                                 // 会被误判为回显，但收尾回显远比该场景常见
-                                (deltaPart.toolCallId.isNotBlank() && deltaPart.toolCallId == existing.toolCallId) ||
-                                    (deltaPart.toolName == existing.toolName &&
-                                        (deltaPart.arguments.isBlank() ||
-                                            deltaPart.arguments == existing.arguments)) -> acc
+                                isDuplicateCompletedToolCall(
+                                    existingToolCallId = existing.toolCallId,
+                                    existingToolName = existing.toolName,
+                                    existingArguments = existing.arguments,
+                                    delta = deltaPart,
+                                ) -> acc
 
                                 else -> acc + deltaPart.copy()
                             }
@@ -398,18 +389,15 @@ data class UIMessage(
                 }
             }
             // Handle Reasoning End
-            val hasOnlyStandaloneThoughtSignature = delta.parts.isNotEmpty() &&
-                delta.parts.all { it is UIMessagePart.Text && it.isStandaloneGoogleThoughtSignatureText() }
+            val hasOnlyStandaloneThoughtSignature = hasOnlyStandaloneGoogleThoughtSignature(delta.parts)
             if (delta.parts.isNotEmpty() &&
                 !hasOnlyStandaloneThoughtSignature &&
                 parts.filterIsInstance<UIMessagePart.Reasoning>().isNotEmpty() &&
                 delta.parts.filterIsInstance<UIMessagePart.Reasoning>().isEmpty()
             ) {
                 newParts = newParts.map { part ->
-                    if (part is UIMessagePart.Reasoning && part.finishedAt == null &&
-                        (part.metadata?.get("google_interactions_reasoning_id") == null || delta.parts.any {
-                            it is UIMessagePart.Text && it.text.isNotEmpty() || it is UIMessagePart.ToolCall
-                        })) {
+                    if (part is UIMessagePart.Reasoning &&
+                        shouldFinalizeReasoningPart(part.metadata, part.finishedAt, delta.parts)) {
                         part.copy(finishedAt = Clock.System.now())
                     } else part
                 }
@@ -427,44 +415,11 @@ data class UIMessage(
         } ?: this
     }
 
-    private fun normalizeImageDataUri(url: String): String {
-        return if (url.startsWith("data:image")) {
-            url
-        } else {
-            "data:image/png;base64,$url"
-        }
-    }
-
-    private fun dataUriPrefix(url: String): String {
-        if (!url.startsWith("data:image")) {
-            return "data:image/png;base64,"
-        }
-        val prefix = url.substringBefore("base64,", missingDelimiterValue = "")
-        return if (prefix.isNotEmpty()) "$prefix" + "base64," else "data:image/png;base64,"
-    }
-
     private fun mergePartMetadata(
         existing: JsonObject?,
         incoming: JsonObject?,
     ): JsonObject? {
         return mergeGooglePartMetadata(existing, incoming)
-    }
-
-    private fun extractBase64Payload(url: String): String {
-        return if (url.startsWith("data:image")) {
-            url.substringAfter("base64,", missingDelimiterValue = "")
-        } else {
-            url
-        }
-    }
-
-    private fun hasEarlyPad(base64: String): Boolean {
-        val firstPadIndex = base64.indexOf('=')
-        if (firstPadIndex < 0) {
-            return false
-        }
-        val tail = base64.substring(firstPadIndex)
-        return tail.any { ch -> ch != '=' }
     }
 
     private fun mergeStreamedImageUrl(existingUrl: String, incomingUrl: String): String {
@@ -691,6 +646,117 @@ fun List<UIMessage>.handleMessageChunk(chunk: MessageChunk, model: Model? = null
         val last = this.last() + chunk
         return this.dropLast(1) + last
     }
+}
+
+internal fun mergeTextOrImageMetadata(existing: JsonObject?, incoming: JsonObject?): JsonObject? {
+    return if (existing?.containsKey("interactionSteps") == true ||
+        incoming?.containsKey("interactionSteps") == true
+    ) {
+        mergeGooglePartMetadata(existing, incoming)
+    } else {
+        incoming ?: existing
+    }
+}
+
+internal fun extractReasoningId(metadata: JsonObject?): String? {
+    val element = metadata?.let { it["openai_reasoning_id"] ?: it["google_interactions_reasoning_id"] }
+        ?: return null
+    val primitive = element as? JsonPrimitive ?: return null
+    return primitive.contentOrNull?.takeIf { it.isNotBlank() }
+}
+
+internal fun isGoogleInteractionsReasoning(metadata: JsonObject?): Boolean {
+    return metadata?.containsKey("google_interactions_reasoning_id") == true
+}
+
+internal fun hasOnlyStandaloneGoogleThoughtSignature(parts: List<UIMessagePart>): Boolean {
+    return parts.isNotEmpty() &&
+        parts.all { it is UIMessagePart.Text && it.isStandaloneGoogleThoughtSignatureText() }
+}
+
+internal fun shouldFinalizeReasoningPart(
+    reasoningMetadata: JsonObject?,
+    finishedAt: Instant?,
+    deltaParts: List<UIMessagePart>,
+): Boolean {
+    if (finishedAt != null) return false
+    return reasoningMetadata?.get("google_interactions_reasoning_id") == null ||
+        deltaParts.any { (it is UIMessagePart.Text && it.text.isNotEmpty()) || it is UIMessagePart.ToolCall }
+}
+
+internal fun CharSequence.trimmedEndsWithBrace(): Boolean {
+    var i = length - 1
+    while (i >= 0 && this[i].isWhitespace()) {
+        i--
+    }
+    return i >= 0 && this[i] == '}'
+}
+
+internal fun isCompleteToolCallArguments(arguments: CharSequence): Boolean {
+    if (arguments.isBlank() || !arguments.trimmedEndsWithBrace()) return false
+    return runCatching { json.parseToJsonElement(arguments.toString()) }.isSuccess
+}
+
+internal fun isDuplicateCompletedToolCall(
+    existingToolCallId: String,
+    existingToolName: String,
+    existingArguments: CharSequence,
+    delta: UIMessagePart.ToolCall,
+): Boolean {
+    return (delta.toolCallId.isNotBlank() && delta.toolCallId == existingToolCallId) ||
+        (delta.toolName == existingToolName &&
+            (delta.arguments.isBlank() || delta.arguments.contentEqualsSequence(existingArguments)))
+}
+
+internal fun normalizeImageDataUri(url: String): String {
+    return if (url.startsWith("data:image")) {
+        url
+    } else {
+        "data:image/png;base64,$url"
+    }
+}
+
+internal fun dataUriPrefix(url: String): String {
+    if (!url.startsWith("data:image")) {
+        return "data:image/png;base64,"
+    }
+    val prefix = url.substringBefore("base64,", missingDelimiterValue = "")
+    return if (prefix.isNotEmpty()) "${prefix}base64," else "data:image/png;base64,"
+}
+
+internal fun extractBase64Payload(url: String): String {
+    return if (url.startsWith("data:image")) {
+        url.substringAfter("base64,", missingDelimiterValue = "")
+    } else {
+        url
+    }
+}
+
+internal fun hasEarlyPad(base64: CharSequence): Boolean {
+    val firstPadIndex = base64.indexOf('=')
+    if (firstPadIndex < 0) {
+        return false
+    }
+    for (i in firstPadIndex until base64.length) {
+        if (base64[i] != '=') return true
+    }
+    return false
+}
+
+internal fun CharSequence.contentEqualsSequence(other: CharSequence): Boolean {
+    if (length != other.length) return false
+    for (i in 0 until length) {
+        if (this[i] != other[i]) return false
+    }
+    return true
+}
+
+internal fun CharSequence.startsWithSequence(prefix: CharSequence): Boolean {
+    if (prefix.length > length) return false
+    for (i in 0 until prefix.length) {
+        if (this[i] != prefix[i]) return false
+    }
+    return true
 }
 
 /**
@@ -1308,14 +1374,14 @@ sealed class UIMessagePart {
         companion object {
             // 部分 OpenAI 兼容网关在每个增量里重复携带完整工具名，直接拼接会得到
             // "namename..."，因此相同或空白的增量不再拼接
-            private fun mergeStreamedToolName(current: String, delta: String): String = when {
+            internal fun mergeStreamedToolName(current: String, delta: String): String = when {
                 delta.isBlank() -> current
                 current.isBlank() -> delta
                 current == delta -> current
                 else -> current + delta
             }
 
-            private fun mergeStreamedArguments(current: String, delta: String): String = when {
+            internal fun mergeStreamedArguments(current: String, delta: String): String = when {
                 current.isBlank() -> delta
                 delta.isBlank() -> current
                 current == "{}" -> delta

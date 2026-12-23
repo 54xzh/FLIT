@@ -87,19 +87,33 @@ internal fun mergeGooglePartMetadata(existing: JsonObject?, incoming: JsonObject
     }
 }
 
-internal fun UIMessagePart.sharesGoogleInteractionStep(other: UIMessagePart): Boolean {
-    val own = metadataAs<GoogleThoughtMetadata>()?.interactionSteps.orEmpty()
-    val incoming = other.metadataAs<GoogleThoughtMetadata>()?.interactionSteps.orEmpty()
+internal fun JsonObject?.sharesGoogleInteractionStepWith(other: JsonObject?): Boolean {
+    val own = this?.let { runCatching { json.decodeFromJsonElement<GoogleThoughtMetadata>(it) }.getOrNull() }
+        ?.interactionSteps.orEmpty()
+    val incoming = other?.let { runCatching { json.decodeFromJsonElement<GoogleThoughtMetadata>(it) }.getOrNull() }
+        ?.interactionSteps.orEmpty()
     return own.any { step -> incoming.any { it.turnId == step.turnId && it.index == step.index } }
 }
 
-internal fun UIMessagePart.googleThoughtSignature(): String? =
-    metadataAs<GoogleThoughtMetadata>()?.thoughtSignature?.takeIf { it.isNotBlank() }
+internal fun UIMessagePart.sharesGoogleInteractionStep(other: UIMessagePart): Boolean =
+    metadata.sharesGoogleInteractionStepWith(other.metadata)
+
+internal fun JsonObject?.googleThoughtSignature(): String? =
+    this?.let { runCatching { json.decodeFromJsonElement<GoogleThoughtMetadata>(it) }.getOrNull() }
+        ?.thoughtSignature
+        ?.takeIf { it.isNotBlank() }
+
+internal fun UIMessagePart.googleThoughtSignature(): String? = metadata.googleThoughtSignature()
+
+internal fun isStandaloneGoogleThoughtSignatureText(
+    textLength: Int,
+    metadata: JsonObject?,
+): Boolean = textLength == 0 &&
+    metadata?.containsKey("interactionSteps") != true &&
+    metadata.googleThoughtSignature() != null
 
 internal fun UIMessagePart.Text.isStandaloneGoogleThoughtSignatureText(): Boolean =
-    text.isEmpty() &&
-        metadata?.containsKey("interactionSteps") != true &&
-        googleThoughtSignature() != null
+    isStandaloneGoogleThoughtSignatureText(text.length, metadata)
 
 internal fun UIMessagePart.WebSearch.hasReplayableGoogleServerToolMetadata(): Boolean {
     val googleMeta = metadataAs<GoogleThoughtMetadata>() ?: return false
