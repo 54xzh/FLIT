@@ -53,11 +53,20 @@ import java.util.zip.ZipOutputStream
 private const val TAG = "DataSync"
 private const val BACKUP_FILE_PREFIX = "FLIT_backup_"
 private const val BACKUP_FILE_SUFFIX = ".zip"
+private const val WEBDAV_RESTORE_TEMP_PREFIX = "webdav_restore_"
 // 旧版本导出的备份以 LastChat_backup_ 开头，识别时一并兼容
 private val BACKUP_FILE_PREFIXES = setOf(BACKUP_FILE_PREFIX, "LastChat_backup_")
 private const val DATABASE_SNAPSHOT_PREFIX = "rikka_hub_snapshot_"
 private const val CODEX_CREDENTIALS_ENTRY = "codex_credentials.json"
 private val STALE_BACKUP_TEMP_MAX_AGE_MS = TimeUnit.HOURS.toMillis(24)
+
+internal fun isSafeWebDavBackupDisplayName(displayName: String): Boolean {
+    if (!displayName.endsWith(BACKUP_FILE_SUFFIX)) return false
+    if (displayName.removeSuffix(BACKUP_FILE_SUFFIX).isBlank()) return false
+    if (displayName.any { it == '/' || it == '\\' || it == '\u0000' }) return false
+    if (displayName.contains("..")) return false
+    return true
+}
 
 internal data class RestoreDirectorySnapshot(
     val relativePath: String,
@@ -267,8 +276,11 @@ class WebdavSync(
                 Log.i(TAG, "listBackupFiles: ${response.properties} ${response.href}")
                 if (relation == Response.HrefRelation.MEMBER) {
                     val displayName = response.properties.filterIsInstance<DisplayName>()
-                        .firstOrNull()?.displayName ?: "Unknown"
-                    if (!displayName.endsWith(".zip")) return@propfind
+                        .firstOrNull()?.displayName ?: return@propfind
+                    if (!isSafeWebDavBackupDisplayName(displayName)) {
+                        Log.w(TAG, "listBackupFiles: Skipping unsafe or unsupported displayName: $displayName")
+                        return@propfind
+                    }
                     val size = response.properties.filterIsInstance<GetContentLength>()
                         .firstOrNull()?.contentLength ?: 0L
                     val lastModified = response.properties.filterIsInstance<GetLastModified>()
@@ -292,38 +304,41 @@ class WebdavSync(
                 httpClient = webDavConfig.requireClient(),
                 location = item.href.toHttpUrl(),
             )
-            val backupFile = File(context.cacheDir, item.displayName)
-            if (backupFile.exists()) {
-                backupFile.delete()
+            val cacheDir = context.cacheDir
+            check(cacheDir.mkdirs() || cacheDir.isDirectory) {
+                "Failed to create cache directory for WebDAV restore"
             }
-
-            // 下载备份文件
-            collection.get(
-                accept = "",
-                headers = null
-            ) { response ->
-                if (response.isSuccessful) {
-                    Log.i(
-                        TAG,
-                        "restoreFromWebDav: Downloading ${item.displayName} to ${backupFile.absolutePath}"
-                    )
-                    response.body?.byteStream()?.use { inputStream ->
-                        FileOutputStream(backupFile).use { outputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-                } else {
-                    Log.e(
-                        TAG,
-                        "restoreFromWebDav: Failed to download ${item.displayName}, response: $response"
-                    )
-                    throw Exception("Failed to download backup file: ${response.message}")
-                }
-            }
-
-            Log.i(TAG, "restoreFromWebDav: Downloaded ${backupFile.length()} bytes")
+            val backupFile = File.createTempFile(WEBDAV_RESTORE_TEMP_PREFIX, BACKUP_FILE_SUFFIX, cacheDir)
 
             try {
+                // 下载备份文件
+                collection.get(
+                    accept = "",
+                    headers = null
+                ) { response ->
+                    if (response.isSuccessful) {
+                        Log.i(
+                            TAG,
+                            "restoreFromWebDav: Downloading ${item.displayName} to ${backupFile.absolutePath}"
+                        )
+                        val inputStream = response.body?.byteStream()
+                            ?: throw Exception("Failed to download backup file: empty response body")
+                        inputStream.use { input ->
+                            FileOutputStream(backupFile).use { outputStream ->
+                                input.copyTo(outputStream)
+                            }
+                        }
+                    } else {
+                        Log.e(
+                            TAG,
+                            "restoreFromWebDav: Failed to download ${item.displayName}, response: $response"
+                        )
+                        throw Exception("Failed to download backup file: ${response.message}")
+                    }
+                }
+
+                Log.i(TAG, "restoreFromWebDav: Downloaded ${backupFile.length()} bytes")
+
                 // 解压并恢复备份文件
                 // Force include both DATABASE and FILES during restore to ensure all data is restored
                 val restoreConfig = webDavConfig.copy(
@@ -332,9 +347,12 @@ class WebdavSync(
                 restoreFromBackupFile(backupFile, restoreConfig)
             } finally {
                 // 清理临时文件
-                if (backupFile.exists()) {
-                    backupFile.delete()
-                    Log.i(TAG, "restoreFromWebDav: Cleaned up temporary backup file")
+                runCatching {
+                    if (backupFile.exists() && backupFile.delete()) {
+                        Log.i(TAG, "restoreFromWebDav: Cleaned up temporary backup file")
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "restoreFromWebDav: Failed to clean up temporary backup file", err)
                 }
             }
         }
@@ -1100,7 +1118,8 @@ private fun joinPath(base: String, child: String): String {
 }
 
 private fun File.isBackupZipTempFile(): Boolean {
-    return name.endsWith(BACKUP_FILE_SUFFIX) && BACKUP_FILE_PREFIXES.any { name.startsWith(it) }
+    return name.endsWith(BACKUP_FILE_SUFFIX) &&
+        (BACKUP_FILE_PREFIXES.any { name.startsWith(it) } || name.startsWith(WEBDAV_RESTORE_TEMP_PREFIX))
 }
 
 private suspend fun DavCollection.ensureCollectionExists() = withContext(Dispatchers.IO) {
