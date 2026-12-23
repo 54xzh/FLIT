@@ -71,20 +71,31 @@ import me.rerere.rikkahub.R
 import me.rerere.common.android.appTempFolder
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * A full-screen dialog for cropping an image.
- * 
+ *
  * @param sourceUri The URI of the image to crop
  * @param onCropComplete Called with the URI of the cropped image when complete
  * @param onCancel Called when the user cancels the crop operation
+ * @param lockSquare Whether to lock the crop area to a 1:1 square aspect ratio
+ * @param allowRotation Whether to show the rotate button and allow 90° bitmap rotation
+ * @param correctExifOrientation Whether to apply EXIF orientation correction when decoding
+ * @param outputDir Optional output directory; defaults to [appTempFolder] when null
+ * @param fileNamePrefix Prefix for the saved PNG file name
  */
 @Composable
 fun CropImageScreen(
     sourceUri: Uri,
     onCropComplete: (Uri) -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    lockSquare: Boolean = false,
+    allowRotation: Boolean = true,
+    correctExifOrientation: Boolean = true,
+    outputDir: File? = null,
+    fileNamePrefix: String = "cropped"
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -99,16 +110,20 @@ fun CropImageScreen(
     // Rotation state (counts number of 90° rotations)
     var rotationCount by remember { mutableIntStateOf(0) }
     
-    // Load the original bitmap with EXIF orientation correction
-    LaunchedEffect(sourceUri) {
+    // Load the original bitmap with optional EXIF orientation correction
+    LaunchedEffect(sourceUri, correctExifOrientation) {
         withContext(Dispatchers.IO) {
             try {
                 context.contentResolver.openInputStream(sourceUri)?.use { stream ->
                     val rawBitmap = BitmapFactory.decodeStream(stream)
-                    // Apply EXIF orientation correction to handle camera rotation
-                    val bitmap = me.rerere.rikkahub.utils.ImageUtils.correctImageOrientation(
-                        context, sourceUri, rawBitmap
-                    )
+                    val bitmap = if (correctExifOrientation) {
+                        // Apply EXIF orientation correction to handle camera rotation
+                        me.rerere.rikkahub.utils.ImageUtils.correctImageOrientation(
+                            context, sourceUri, rawBitmap
+                        )
+                    } else {
+                        rawBitmap
+                    }
                     originalBitmap = bitmap
                     displayBitmap = bitmap
                     aspectRatio = bitmap.width.toFloat() / bitmap.height
@@ -121,20 +136,22 @@ fun CropImageScreen(
     }
     
     // Rotate the display bitmap when rotationCount changes
-    LaunchedEffect(rotationCount, originalBitmap) {
-        val original = originalBitmap ?: return@LaunchedEffect
-        if (rotationCount == 0) {
-            displayBitmap = original
-            aspectRatio = original.width.toFloat() / original.height
-        } else {
-            withContext(Dispatchers.Default) {
-                val degrees = (rotationCount * 90) % 360
-                val matrix = Matrix().apply {
-                    postRotate(degrees.toFloat())
+    if (allowRotation) {
+        LaunchedEffect(rotationCount, originalBitmap) {
+            val original = originalBitmap ?: return@LaunchedEffect
+            if (rotationCount == 0) {
+                displayBitmap = original
+                aspectRatio = original.width.toFloat() / original.height
+            } else {
+                withContext(Dispatchers.Default) {
+                    val degrees = (rotationCount * 90) % 360
+                    val matrix = Matrix().apply {
+                        postRotate(degrees.toFloat())
+                    }
+                    val rotated = Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
+                    displayBitmap = rotated
+                    aspectRatio = rotated.width.toFloat() / rotated.height
                 }
-                val rotated = Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
-                displayBitmap = rotated
-                aspectRatio = rotated.width.toFloat() / rotated.height
             }
         }
     }
@@ -210,6 +227,7 @@ fun CropImageScreen(
                                     containerHeight = containerHeight,
                                     mediaAspectRatio = aspectRatio,
                                     enabled = true,
+                                    lockSquare = lockSquare,
                                     onAreaChanged = { area, original ->
                                         cropArea = area
                                         originalSize = original
@@ -268,53 +286,55 @@ fun CropImageScreen(
                         Text(stringResource(R.string.cancel))
                     }
                     
-                    // Rotate button with spring spin animation
-                    val rotateInteractionSource = remember { MutableInteractionSource() }
-                    val rotatePressed by rotateInteractionSource.collectIsPressedAsState()
-                    
-                    // Spring rotation animation:
-                    // - When pressed: slight counter-clockwise wind-up (-15°)
-                    // - When released: spring to current rotation (0° relative, which with increment becomes full spin)
-                    val rotateIconRotation by animateFloatAsState(
-                        targetValue = if (rotatePressed) -15f else (rotationCount * 90f),
-                        animationSpec = spring(
-                            dampingRatio = 0.5f,
-                            stiffness = 400f
-                        ),
-                        label = "rotate_icon_spin"
-                    )
-                    val rotateScale by animateFloatAsState(
-                        targetValue = if (rotatePressed) 0.85f else 1f,
-                        animationSpec = spring(dampingRatio = 0.4f, stiffness = 400f),
-                        label = "rotate_scale"
-                    )
-                    val rotateAlpha by animateFloatAsState(
-                        targetValue = if (rotatePressed) 0.7f else 1f,
-                        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                        label = "rotate_alpha"
-                    )
-                    
-                    FilledTonalIconButton(
-                        onClick = {
-                            rotationCount++
-                        },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .graphicsLayer {
-                                scaleX = rotateScale
-                                scaleY = rotateScale
-                                alpha = rotateAlpha
-                            },
-                        shape = CircleShape,
-                        interactionSource = rotateInteractionSource
-                    ) {
-                        Icon(
-                            Icons.Rounded.RotateRight,
-                            contentDescription = stringResource(R.string.a11y_rotate),
-                            modifier = Modifier.graphicsLayer {
-                                rotationZ = rotateIconRotation
-                            }
+                    if (allowRotation) {
+                        // Rotate button with spring spin animation
+                        val rotateInteractionSource = remember { MutableInteractionSource() }
+                        val rotatePressed by rotateInteractionSource.collectIsPressedAsState()
+
+                        // Spring rotation animation:
+                        // - When pressed: slight counter-clockwise wind-up (-15°)
+                        // - When released: spring to current rotation (0° relative, which with increment becomes full spin)
+                        val rotateIconRotation by animateFloatAsState(
+                            targetValue = if (rotatePressed) -15f else (rotationCount * 90f),
+                            animationSpec = spring(
+                                dampingRatio = 0.5f,
+                                stiffness = 400f
+                            ),
+                            label = "rotate_icon_spin"
                         )
+                        val rotateScale by animateFloatAsState(
+                            targetValue = if (rotatePressed) 0.85f else 1f,
+                            animationSpec = spring(dampingRatio = 0.4f, stiffness = 400f),
+                            label = "rotate_scale"
+                        )
+                        val rotateAlpha by animateFloatAsState(
+                            targetValue = if (rotatePressed) 0.7f else 1f,
+                            animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+                            label = "rotate_alpha"
+                        )
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                rotationCount++
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .graphicsLayer {
+                                    scaleX = rotateScale
+                                    scaleY = rotateScale
+                                    alpha = rotateAlpha
+                                },
+                            shape = CircleShape,
+                            interactionSource = rotateInteractionSource
+                        ) {
+                            Icon(
+                                Icons.Rounded.RotateRight,
+                                contentDescription = stringResource(R.string.a11y_rotate),
+                                modifier = Modifier.graphicsLayer {
+                                    rotationZ = rotateIconRotation
+                                }
+                            )
+                        }
                     }
                     
                     // Done button with physics animation
@@ -339,7 +359,10 @@ fun CropImageScreen(
                                     context = context,
                                     sourceBitmap = bitmap,
                                     cropArea = cropArea,
-                                    originalSize = originalSize
+                                    originalSize = originalSize,
+                                    lockSquare = lockSquare,
+                                    outputDir = outputDir,
+                                    fileNamePrefix = fileNamePrefix
                                 )
                                 if (croppedUri != null) {
                                     onCropComplete(croppedUri)
@@ -371,14 +394,17 @@ fun CropImageScreen(
 
 
 /**
- * Crops the source bitmap according to the crop area and saves it to a temp file.
+ * Crops the source bitmap according to the crop area and saves it to a PNG file.
  * Returns the URI of the saved file, or null on failure.
  */
 private suspend fun cropAndSaveImage(
     context: android.content.Context,
     sourceBitmap: Bitmap,
     cropArea: Rect,
-    originalSize: Size
+    originalSize: Size,
+    lockSquare: Boolean = false,
+    outputDir: File? = null,
+    fileNamePrefix: String = "cropped"
 ): Uri? = withContext(Dispatchers.IO) {
     try {
         // Calculate the scale factor between displayed size and actual bitmap size
@@ -388,20 +414,35 @@ private suspend fun cropAndSaveImage(
         // Calculate crop coordinates in actual bitmap coordinates
         val cropLeft = (cropArea.left * scaleX).roundToInt().coerceIn(0, sourceBitmap.width)
         val cropTop = (cropArea.top * scaleY).roundToInt().coerceIn(0, sourceBitmap.height)
-        val cropWidth = (cropArea.width * scaleX).roundToInt().coerceIn(1, sourceBitmap.width - cropLeft)
-        val cropHeight = (cropArea.height * scaleY).roundToInt().coerceIn(1, sourceBitmap.height - cropTop)
+        val rawCropWidth = (cropArea.width * scaleX).roundToInt().coerceIn(1, sourceBitmap.width - cropLeft)
+        val rawCropHeight = (cropArea.height * scaleY).roundToInt().coerceIn(1, sourceBitmap.height - cropTop)
+
+        val finalWidth: Int
+        val finalHeight: Int
+        if (lockSquare) {
+            val squareSize = min(rawCropWidth, rawCropHeight)
+            finalWidth = squareSize
+            finalHeight = squareSize
+        } else {
+            finalWidth = rawCropWidth
+            finalHeight = rawCropHeight
+        }
         
         // Create cropped bitmap
         val croppedBitmap = Bitmap.createBitmap(
             sourceBitmap,
             cropLeft,
             cropTop,
-            cropWidth,
-            cropHeight
+            finalWidth,
+            finalHeight
         )
         
-        // Save to temp file
-        val outputFile = File(context.appTempFolder, "cropped_${System.currentTimeMillis()}.png")
+        // Save to output directory (defaulting to app temp folder)
+        val targetDir = outputDir ?: context.appTempFolder
+        if (!targetDir.exists()) {
+            targetDir.mkdirs()
+        }
+        val outputFile = File(targetDir, "${fileNamePrefix}_${System.currentTimeMillis()}.png")
         FileOutputStream(outputFile).use { stream ->
             croppedBitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
         }

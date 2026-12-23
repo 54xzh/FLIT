@@ -40,10 +40,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
+import kotlin.math.min
 
 /**
  * A composable that displays a resizable crop box overlay on an image.
  * Users can drag corners, edges, or the entire box to adjust the crop area.
+ * When [lockSquare] is true, the crop area stays square and only corner resizing
+ * and whole-box dragging are enabled.
  */
 @Composable
 fun CropBox(
@@ -52,6 +55,7 @@ fun CropBox(
     mediaAspectRatio: Float,
     enabled: Boolean,
     modifier: Modifier = Modifier,
+    lockSquare: Boolean = false,
     onAreaChanged: (area: Rect, original: Size) -> Unit,
     onCropDone: () -> Unit
 ) {
@@ -78,12 +82,13 @@ fun CropBox(
         )
     }
 
-    var width by rememberSaveable { mutableFloatStateOf(originalWidth) }
-    var height by rememberSaveable { mutableFloatStateOf(originalHeight) }
+    val initialSize = if (lockSquare) min(originalWidth, originalHeight) else null
+    var width by rememberSaveable { mutableFloatStateOf(initialSize ?: originalWidth) }
+    var height by rememberSaveable { mutableFloatStateOf(initialSize ?: originalHeight) }
     var top by rememberSaveable { mutableFloatStateOf((containerHeight - height) / 2) }
     var left by rememberSaveable { mutableFloatStateOf((containerWidth - width) / 2) }
 
-    LaunchedEffect(mediaAspectRatio, containerWidth, containerHeight) {
+    LaunchedEffect(mediaAspectRatio, containerWidth, containerHeight, lockSquare) {
         originalWidth = if (containerAspectRatio > mediaAspectRatio) {
             containerHeight * mediaAspectRatio
         } else {
@@ -95,8 +100,14 @@ fun CropBox(
             containerWidth / mediaAspectRatio
         }
 
-        width = originalWidth
-        height = originalHeight
+        if (lockSquare) {
+            val newSquareSize = min(originalWidth, originalHeight)
+            width = newSquareSize
+            height = newSquareSize
+        } else {
+            width = originalWidth
+            height = originalHeight
+        }
         top = (containerHeight - height) / 2
         left = (containerWidth - width) / 2
     }
@@ -229,9 +240,10 @@ fun CropBox(
                 }
                 .then(
                     if (enabled) {
-                        Modifier.pointerInput(Unit) {
+                        Modifier.pointerInput(lockSquare) {
                             val maxTop = (containerHeight - originalHeight) / 2
                             val maxLeft = (containerWidth - originalWidth) / 2
+                            val minSize = 80.dp.toPx()
 
                             detectDragGestures(
                                 onDrag = { event, offset ->
@@ -243,14 +255,19 @@ fun CropBox(
 
                                     when {
                                         // Center drag (whole crop box)
-                                        (event.position.y in top + height / 3..top + height * 2 / 3 
-                                            && event.position.x in left + width / 3..left + width * 2 / 3) 
+                                        (event.position.y in top + height / 3..top + height * 2 / 3
+                                            && event.position.x in left + width / 3..left + width * 2 / 3)
                                             || selectedArea == SelectedCropArea.Whole -> {
-                                            if (left + offset.x >= maxLeft && left + offset.x + width <= maxLeft + originalWidth) {
-                                                left += offset.x
-                                            }
-                                            if (top + offset.y >= maxTop && top + offset.y + height <= maxTop + originalHeight) {
-                                                top += offset.y
+                                            if (lockSquare) {
+                                                left = (left + offset.x).coerceIn(maxLeft, maxLeft + originalWidth - width)
+                                                top = (top + offset.y).coerceIn(maxTop, maxTop + originalHeight - height)
+                                            } else {
+                                                if (left + offset.x >= maxLeft && left + offset.x + width <= maxLeft + originalWidth) {
+                                                    left += offset.x
+                                                }
+                                                if (top + offset.y >= maxTop && top + offset.y + height <= maxTop + originalHeight) {
+                                                    top += offset.y
+                                                }
                                             }
                                             selectedArea = SelectedCropArea.Whole
                                         }
@@ -260,17 +277,32 @@ fun CropBox(
                                             && (distanceToLeft <= threshold && distanceToLeft <= distanceToRight)
                                             && selectedArea == SelectedCropArea.None)
                                             || selectedArea == SelectedCropArea.TopLeftCorner -> {
-                                            val newTop = top + offset.y
-                                            val newHeight = height - offset.y
-                                            if (newTop >= maxTop && newTop < (newTop + newHeight) - threshold) {
-                                                top = newTop
-                                                height = newHeight
-                                            }
-                                            val newLeft = left + offset.x
-                                            val newWidth = width - offset.x
-                                            if (newLeft >= maxLeft && newLeft < (newLeft + newWidth) - threshold) {
-                                                left = newLeft
-                                                width = newWidth
+                                            if (lockSquare) {
+                                                val delta = (offset.x + offset.y) / 2
+                                                val maxSquareSize = min(originalWidth, originalHeight)
+                                                val newSize = (width - delta).coerceIn(min(minSize, maxSquareSize), maxSquareSize)
+                                                val sizeDiff = width - newSize
+                                                val newLeft = left + sizeDiff
+                                                val newTop = top + sizeDiff
+                                                if (newLeft >= maxLeft && newTop >= maxTop) {
+                                                    width = newSize
+                                                    height = newSize
+                                                    left = newLeft
+                                                    top = newTop
+                                                }
+                                            } else {
+                                                val newTop = top + offset.y
+                                                val newHeight = height - offset.y
+                                                if (newTop >= maxTop && newTop < (newTop + newHeight) - threshold) {
+                                                    top = newTop
+                                                    height = newHeight
+                                                }
+                                                val newLeft = left + offset.x
+                                                val newWidth = width - offset.x
+                                                if (newLeft >= maxLeft && newLeft < (newLeft + newWidth) - threshold) {
+                                                    left = newLeft
+                                                    width = newWidth
+                                                }
                                             }
                                             selectedArea = SelectedCropArea.TopLeftCorner
                                         }
@@ -280,15 +312,28 @@ fun CropBox(
                                             && (distanceToLeft <= threshold && distanceToLeft <= distanceToRight)
                                             && selectedArea == SelectedCropArea.None)
                                             || selectedArea == SelectedCropArea.BottomLeftCorner -> {
-                                            val newHeight = height + offset.y
-                                            if (top + newHeight <= maxTop + originalHeight && newHeight > threshold) {
-                                                height = newHeight
-                                            }
-                                            val newLeft = left + offset.x
-                                            val newWidth = width - offset.x
-                                            if (newLeft >= maxLeft && newLeft < (newLeft + newWidth) - threshold) {
-                                                left = newLeft
-                                                width = newWidth
+                                            if (lockSquare) {
+                                                val delta = (-offset.x + offset.y) / 2
+                                                val maxSquareSize = min(originalWidth, originalHeight)
+                                                val newSize = (width + delta).coerceIn(min(minSize, maxSquareSize), maxSquareSize)
+                                                val sizeDiff = newSize - width
+                                                val newLeft = left - sizeDiff
+                                                if (newLeft >= maxLeft && top + newSize <= maxTop + originalHeight) {
+                                                    width = newSize
+                                                    height = newSize
+                                                    left = newLeft
+                                                }
+                                            } else {
+                                                val newHeight = height + offset.y
+                                                if (top + newHeight <= maxTop + originalHeight && newHeight > threshold) {
+                                                    height = newHeight
+                                                }
+                                                val newLeft = left + offset.x
+                                                val newWidth = width - offset.x
+                                                if (newLeft >= maxLeft && newLeft < (newLeft + newWidth) - threshold) {
+                                                    left = newLeft
+                                                    width = newWidth
+                                                }
                                             }
                                             selectedArea = SelectedCropArea.BottomLeftCorner
                                         }
@@ -298,15 +343,28 @@ fun CropBox(
                                             && (distanceToRight <= threshold && distanceToRight <= distanceToLeft)
                                             && selectedArea == SelectedCropArea.None)
                                             || selectedArea == SelectedCropArea.TopRightCorner -> {
-                                            val newTop = top + offset.y
-                                            val newHeight = height - offset.y
-                                            if (newTop >= maxTop && newTop < (newTop + newHeight) - threshold) {
-                                                top = newTop
-                                                height = newHeight
-                                            }
-                                            val newWidth = width + offset.x
-                                            if (left + newWidth <= maxLeft + originalWidth && newWidth > threshold) {
-                                                width = newWidth
+                                            if (lockSquare) {
+                                                val delta = (offset.x - offset.y) / 2
+                                                val maxSquareSize = min(originalWidth, originalHeight)
+                                                val newSize = (width + delta).coerceIn(min(minSize, maxSquareSize), maxSquareSize)
+                                                val sizeDiff = newSize - width
+                                                val newTop = top - sizeDiff
+                                                if (newTop >= maxTop && left + newSize <= maxLeft + originalWidth) {
+                                                    width = newSize
+                                                    height = newSize
+                                                    top = newTop
+                                                }
+                                            } else {
+                                                val newTop = top + offset.y
+                                                val newHeight = height - offset.y
+                                                if (newTop >= maxTop && newTop < (newTop + newHeight) - threshold) {
+                                                    top = newTop
+                                                    height = newHeight
+                                                }
+                                                val newWidth = width + offset.x
+                                                if (left + newWidth <= maxLeft + originalWidth && newWidth > threshold) {
+                                                    width = newWidth
+                                                }
                                             }
                                             selectedArea = SelectedCropArea.TopRightCorner
                                         }
@@ -316,21 +374,31 @@ fun CropBox(
                                             && (distanceToRight <= threshold && distanceToRight <= distanceToLeft)
                                             && selectedArea == SelectedCropArea.None)
                                             || selectedArea == SelectedCropArea.BottomRightCorner -> {
-                                            val newHeight = height + offset.y
-                                            if (top + newHeight <= maxTop + originalHeight && newHeight > threshold) {
-                                                height = newHeight
-                                            }
-                                            val newWidth = width + offset.x
-                                            if (left + newWidth <= maxLeft + originalWidth && newWidth > threshold) {
-                                                width = newWidth
+                                            if (lockSquare) {
+                                                val delta = (offset.x + offset.y) / 2
+                                                val maxSquareSize = min(originalWidth, originalHeight)
+                                                val newSize = (width + delta).coerceIn(min(minSize, maxSquareSize), maxSquareSize)
+                                                if (left + newSize <= maxLeft + originalWidth && top + newSize <= maxTop + originalHeight) {
+                                                    width = newSize
+                                                    height = newSize
+                                                }
+                                            } else {
+                                                val newHeight = height + offset.y
+                                                if (top + newHeight <= maxTop + originalHeight && newHeight > threshold) {
+                                                    height = newHeight
+                                                }
+                                                val newWidth = width + offset.x
+                                                if (left + newWidth <= maxLeft + originalWidth && newWidth > threshold) {
+                                                    width = newWidth
+                                                }
                                             }
                                             selectedArea = SelectedCropArea.BottomRightCorner
                                         }
 
                                         // Top edge
-                                        ((distanceToTop <= threshold && distanceToTop <= distanceToBottom)
+                                        !lockSquare && (((distanceToTop <= threshold && distanceToTop <= distanceToBottom)
                                             && selectedArea == SelectedCropArea.None)
-                                            || selectedArea == SelectedCropArea.TopEdge -> {
+                                            || selectedArea == SelectedCropArea.TopEdge) -> {
                                             val newTop = top + offset.y
                                             val newHeight = height - offset.y
                                             if (newTop >= maxTop && newTop < (newTop + newHeight) - threshold) {
@@ -341,9 +409,9 @@ fun CropBox(
                                         }
 
                                         // Left edge
-                                        ((distanceToLeft <= threshold && distanceToLeft <= distanceToRight)
+                                        !lockSquare && (((distanceToLeft <= threshold && distanceToLeft <= distanceToRight)
                                             && selectedArea == SelectedCropArea.None)
-                                            || selectedArea == SelectedCropArea.LeftEdge -> {
+                                            || selectedArea == SelectedCropArea.LeftEdge) -> {
                                             val newLeft = left + offset.x
                                             val newWidth = width - offset.x
                                             if (newLeft >= maxLeft && newLeft < (newLeft + newWidth) - threshold) {
@@ -354,9 +422,9 @@ fun CropBox(
                                         }
 
                                         // Bottom edge
-                                        ((distanceToBottom <= threshold && distanceToBottom <= distanceToTop)
+                                        !lockSquare && (((distanceToBottom <= threshold && distanceToBottom <= distanceToTop)
                                             && selectedArea == SelectedCropArea.None)
-                                            || selectedArea == SelectedCropArea.BottomEdge -> {
+                                            || selectedArea == SelectedCropArea.BottomEdge) -> {
                                             val newHeight = height + offset.y
                                             if (top + newHeight <= maxTop + originalHeight && newHeight > threshold) {
                                                 height = newHeight
@@ -365,9 +433,9 @@ fun CropBox(
                                         }
 
                                         // Right edge
-                                        ((distanceToRight <= threshold && distanceToRight <= distanceToLeft)
+                                        !lockSquare && (((distanceToRight <= threshold && distanceToRight <= distanceToLeft)
                                             && selectedArea == SelectedCropArea.None)
-                                            || selectedArea == SelectedCropArea.RightEdge -> {
+                                            || selectedArea == SelectedCropArea.RightEdge) -> {
                                             val newWidth = width + offset.x
                                             if (left + newWidth <= maxLeft + originalWidth && newWidth > threshold) {
                                                 width = newWidth

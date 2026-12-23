@@ -46,8 +46,10 @@ import coil3.request.allowHardware
 import coil3.request.crossfade
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Avatar
+import me.rerere.rikkahub.ui.components.crop.CropImageScreen
 import me.rerere.rikkahub.ui.hooks.rememberAvatarShape
 import me.rerere.rikkahub.utils.createChatFilesByContents
+import java.io.File
 
 @Composable
 fun TextAvatar(
@@ -384,7 +386,7 @@ fun UIAvatar(
     
     // Square cropper dialog
     if (showCropper && selectedImageUri != null) {
-        me.rerere.rikkahub.ui.components.crop.SquareCropImageScreen(
+        CropImageScreen(
             sourceUri = selectedImageUri!!,
             onCropComplete = { croppedUri ->
                 showCropper = false
@@ -394,7 +396,12 @@ fun UIAvatar(
             onCancel = {
                 showCropper = false
                 selectedImageUri = null
-            }
+            },
+            lockSquare = true,
+            allowRotation = false,
+            correctExifOrientation = false,
+            outputDir = File(context.filesDir, "avatars"),
+            fileNamePrefix = "avatar"
         )
     }
 }
