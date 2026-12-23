@@ -826,6 +826,10 @@
     <string name="chat_retrying_connection">Connection lost, retrying (%1$d/%2$d)…</string>
     <string name="chat_retrying_connection_with_tools">Connection lost, retrying (%1$d/%2$d) · kept %3$d tool step(s)…</string>
     <string name="chat_retrying_auto_continue">Connection lost, auto-continuing (%1$d/%2$d)…</string>
+    <string name="chat_generation_error_title">Generation failed</string>
+    <string name="chat_generation_error_default_detail">Something went wrong while generating a response.</string>
+    <string name="chat_generation_error_retry">Retry</string>
+    <string name="chat_generation_error_dismiss">Dismiss</string>
     <string name="chat_continue_only_last_assistant_message">Continue is only available for the latest assistant message.</string>
     <string name="chat_continue_group_chat_not_supported">Continue is not supported in group chat yet.</string>
     <string name="chat_quote_follow_up">Follow up</string>

@@ -69,10 +69,10 @@ import {
   type Settings,
   type UIMessagePart,
 } from "~/types";
-import { MessageSquare } from "lucide-react";
+import { ChevronRight, MessageSquare, OctagonXIcon, RefreshCw, X } from "lucide-react";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
+import { Button } from "~/components/ui/button";
 import i18n from "~/i18n";
 
 type ConversationStreamEvent =
@@ -125,11 +125,52 @@ function applyNodeUpdate(
   };
 }
 
+const MAX_INLINE_ERROR_CHARS = 240;
+const STACK_TRACE_LINE_PATTERN = /^\s*(at\s+[\w.$]+\(|Suppressed:|\.\.\.\s+\d+\s+more).*/;
+
+function formatInlineErrorSummary(rawMessage: string | null | undefined, fallback: string): string {
+  const cleanedLines = (rawMessage ?? "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !STACK_TRACE_LINE_PATTERN.test(line))
+    .slice(0, 3);
+
+  const normalized = cleanedLines.join(" ").replace(/\s+/g, " ").trim() || fallback;
+  if (normalized.length <= MAX_INLINE_ERROR_CHARS) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_INLINE_ERROR_CHARS - 1).trimEnd()}…`;
+}
+
 function useConversationDetail(activeId: string | null, updateSummary: ConversationSummaryUpdater) {
   const { t } = useTranslation("page");
   const [detail, setDetail] = React.useState<ConversationDto | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [sseErrorsByConversation, setSseErrorsByConversation] = React.useState<
+    Record<string, string>
+  >({});
+
+  const clearConversationError = React.useCallback((conversationId: string | null) => {
+    if (!conversationId) return;
+    setSseErrorsByConversation((prev) => {
+      if (!(conversationId in prev)) return prev;
+      const next = { ...prev };
+      delete next[conversationId];
+      return next;
+    });
+    setDetail((prev) => {
+      if (!prev || prev.id !== conversationId) return prev;
+      if (!prev.interruptionReason && !prev.interruptionDetail) return prev;
+      return {
+        ...prev,
+        interruptionReason: null,
+        interruptionDetail: null,
+      };
+    });
+  }, []);
 
   const resetDetail = React.useCallback(() => {
     setDetail(null);
@@ -144,13 +185,14 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     }
 
     let mounted = true;
+    const streamConversationId = activeId;
     setDetailLoading(true);
     setDetailError(null);
 
     const abortController = new AbortController();
 
     api
-      .get<ConversationDto>(`conversations/${activeId}`)
+      .get<ConversationDto>(`conversations/${streamConversationId}`)
       .then((data) => {
         if (!mounted) return;
         setDetail(data);
@@ -167,13 +209,20 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
       });
 
     void sse<ConversationStreamEvent>(
-      `conversations/${activeId}/stream`,
+      `conversations/${streamConversationId}/stream`,
       {
         onMessage: ({ event, data }) => {
           if (!mounted) return;
 
           if (event === "error" && data.type === "error") {
-            toast.error(data.message);
+            const summary = formatInlineErrorSummary(
+              data.message,
+              t("conversations.errors.generation_failed_default"),
+            );
+            setSseErrorsByConversation((prev) => ({
+              ...prev,
+              [streamConversationId]: summary,
+            }));
             return;
           }
 
@@ -181,6 +230,17 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
             useAppStore.getState().setClockOffset(data.serverTime);
             setDetail(data.conversation);
             updateSummary(toConversationSummaryUpdate(data.conversation));
+            if (
+              data.conversation.isGenerating ||
+              data.conversation.interruptionReason !== "generation_failed"
+            ) {
+              setSseErrorsByConversation((prev) => {
+                if (!(streamConversationId in prev)) return prev;
+                const next = { ...prev };
+                delete next[streamConversationId];
+                return next;
+              });
+            }
             setDetailError(null);
             setDetailLoading(false);
             return;
@@ -198,6 +258,14 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
             }
             return next;
           });
+          if (data.isGenerating) {
+            setSseErrorsByConversation((prev) => {
+              if (!(streamConversationId in prev)) return prev;
+              const next = { ...prev };
+              delete next[streamConversationId];
+              return next;
+            });
+          }
           setDetailError(null);
           setDetailLoading(false);
         },
@@ -215,6 +283,23 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     };
   }, [activeId, resetDetail, t, updateSummary]);
 
+  const activeGenerationError = React.useMemo(() => {
+    if (!activeId || !detail || detail.id !== activeId || detail.isGenerating) {
+      return null;
+    }
+    const sseError = sseErrorsByConversation[activeId];
+    if (sseError) {
+      return sseError;
+    }
+    if (detail.interruptionReason === "generation_failed") {
+      return formatInlineErrorSummary(
+        detail.interruptionDetail,
+        t("conversations.errors.generation_failed_default"),
+      );
+    }
+    return null;
+  }, [activeId, detail, sseErrorsByConversation, t]);
+
   const selectedNodeMessages = React.useMemo<SelectedNodeMessage[]>(() => {
     if (!detail) return [];
     return detail.messages.map((node) => ({
@@ -227,6 +312,8 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     detail,
     detailLoading,
     detailError,
+    activeGenerationError,
+    clearConversationError,
     selectedNodeMessages,
     resetDetail,
   };
@@ -357,6 +444,7 @@ const ConversationTimeline = React.memo(({
   isHomeRoute,
   detailLoading,
   detailError,
+  generationError,
   selectedNodeMessages,
   isGenerating,
   settings,
@@ -367,6 +455,8 @@ const ConversationTimeline = React.memo(({
   onDelete,
   onFork,
   onRegenerate,
+  onContinue,
+  onDismissGenerationError,
   onSelectBranch,
   onToolApproval,
 }: {
@@ -374,6 +464,7 @@ const ConversationTimeline = React.memo(({
   isHomeRoute: boolean;
   detailLoading: boolean;
   detailError: string | null;
+  generationError: string | null;
   selectedNodeMessages: SelectedNodeMessage[];
   isGenerating: boolean;
   settings: Settings | null;
@@ -384,6 +475,8 @@ const ConversationTimeline = React.memo(({
   onDelete: (messageId: string) => Promise<void>;
   onFork: (messageId: string) => Promise<void>;
   onRegenerate: (messageId: string) => Promise<void>;
+  onContinue: (messageId: string) => Promise<void>;
+  onDismissGenerationError: () => Promise<void>;
   onSelectBranch: (nodeId: string, selectIndex: number) => Promise<void>;
   onToolApproval: (toolCallId: string, approved: boolean, reason: string, answer?: string) => Promise<void>;
 }) => {
@@ -419,6 +512,20 @@ const ConversationTimeline = React.memo(({
     !detailError &&
     isGenerating &&
     (displayTurns.length === 0 || displayTurns[displayTurns.length - 1]?.kind !== "assistant");
+  const lastTurn = displayTurns.length > 0 ? displayTurns[displayTurns.length - 1] : null;
+  const retryTargetMessageId = React.useMemo(() => {
+    if (!lastTurn) return null;
+    if (lastTurn.kind === "assistant") {
+      return lastTurn.displayMessage.id;
+    }
+    return lastTurn.message.id;
+  }, [lastTurn]);
+  const continueTargetMessageId = React.useMemo(() => {
+    if (!lastTurn || lastTurn.kind !== "assistant") return null;
+    return lastTurn.displayMessage.id;
+  }, [lastTurn]);
+  const showGenerationErrorCard =
+    Boolean(activeId) && !detailLoading && !detailError && !isGenerating && Boolean(generationError);
   const [newlyAppendedTurnIds, setNewlyAppendedTurnIds] = React.useState<Set<string>>(new Set());
   const hasSeededTurnIdsRef = React.useRef(false);
   const seenTurnIdsRef = React.useRef<Set<string>>(new Set());
@@ -579,6 +686,74 @@ const ConversationTimeline = React.memo(({
               <TypingIndicator className="py-2" />
             </motion.div>
           ) : null}
+          {showGenerationErrorCard && generationError ? (
+            <motion.div
+              key="generation-error-card"
+              layout="position"
+              role="alert"
+              initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.99 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, transition: { duration: 0.12 } }}
+              transition={getChatLayoutTransition(reducedMotion)}
+              className="rounded-2xl border border-destructive/30 bg-destructive/8 px-4 py-3.5 text-destructive-foreground shadow-xs"
+            >
+              <div className="flex items-start gap-2.5">
+                <OctagonXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
+                <div className="min-w-0 flex-1 space-y-2.5">
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-foreground">
+                      {t("conversations.errors.generation_failed_title")}
+                    </p>
+                    <p className="line-clamp-4 break-words text-sm text-muted-foreground">
+                      {generationError}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {retryTargetMessageId ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        className="h-8 rounded-full px-3.5"
+                        onClick={() => {
+                          void onRegenerate(retryTargetMessageId);
+                        }}
+                      >
+                        <RefreshCw className="mr-1.5 size-3.5" />
+                        {t("conversations.errors.retry")}
+                      </Button>
+                    ) : null}
+                    {continueTargetMessageId ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 rounded-full px-3.5"
+                        onClick={() => {
+                          void onContinue(continueTargetMessageId);
+                        }}
+                      >
+                        <ChevronRight className="mr-1.5 size-3.5" />
+                        {t("conversations.errors.continue")}
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 rounded-full px-3 text-muted-foreground hover:text-foreground"
+                      onClick={() => {
+                        void onDismissGenerationError();
+                      }}
+                    >
+                      <X className="mr-1 size-3.5" />
+                      {t("conversations.errors.dismiss")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          ) : null}
         </AnimatePresence>
       </ConversationContent>
 
@@ -641,8 +816,15 @@ function ConversationsPageInner() {
   const [homeDraftId, setHomeDraftId] = React.useState(() => createHomeDraftId());
   const [editingSession, setEditingSession] = React.useState<EditingSession | null>(null);
 
-  const { detail, detailLoading, detailError, selectedNodeMessages, resetDetail } =
-    useConversationDetail(activeId, updateConversationSummary);
+  const {
+    detail,
+    detailLoading,
+    detailError,
+    activeGenerationError,
+    clearConversationError,
+    selectedNodeMessages,
+    resetDetail,
+  } = useConversationDetail(activeId, updateConversationSummary);
 
   const {
     draftKey,
@@ -757,12 +939,34 @@ function ConversationsPageInner() {
   const handleRegenerate = React.useCallback(
     async (messageId: string) => {
       if (!activeId) return;
+      clearConversationError(activeId);
       await api.post<{ status: string }>(`conversations/${activeId}/regenerate`, {
         messageId,
       });
     },
-    [activeId],
+    [activeId, clearConversationError],
   );
+
+  const handleContinue = React.useCallback(
+    async (messageId: string) => {
+      if (!activeId) return;
+      clearConversationError(activeId);
+      await api.post<{ status: string }>(`conversations/${activeId}/continue`, {
+        messageId,
+      });
+    },
+    [activeId, clearConversationError],
+  );
+
+  const handleDismissGenerationError = React.useCallback(async () => {
+    if (!activeId) return;
+    clearConversationError(activeId);
+    try {
+      await api.post<{ status: string }>(`conversations/${activeId}/dismiss-error`);
+    } catch (dismissError) {
+      console.error("Failed to dismiss conversation generation error:", dismissError);
+    }
+  }, [activeId, clearConversationError]);
 
   const handleSelectBranch = React.useCallback(
     async (nodeId: string, selectIndex: number) => {
@@ -831,6 +1035,9 @@ function ConversationsPageInner() {
   );
 
   const handleSend = React.useCallback(async () => {
+    if (activeId) {
+      clearConversationError(activeId);
+    }
     if (!editingSession) {
       await handleSubmit();
       return;
@@ -852,6 +1059,7 @@ function ConversationsPageInner() {
     clearCurrentDraft();
   }, [
     activeId,
+    clearConversationError,
     clearCurrentDraft,
     detail?.enabledSkillIds,
     editingSession,
@@ -966,6 +1174,7 @@ function ConversationsPageInner() {
             isHomeRoute={isHomeRoute}
             detailLoading={detailLoading}
             detailError={detailError}
+            generationError={activeGenerationError}
             selectedNodeMessages={selectedNodeMessages}
             isGenerating={detail?.isGenerating ?? false}
             settings={settings}
@@ -975,6 +1184,8 @@ function ConversationsPageInner() {
             onDelete={handleDeleteMessage}
             onFork={handleForkMessage}
             onRegenerate={handleRegenerate}
+            onContinue={handleContinue}
+            onDismissGenerationError={handleDismissGenerationError}
             onSelectBranch={handleSelectBranch}
             onToolApproval={handleToolApproval}
           />

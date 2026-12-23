@@ -780,10 +780,29 @@ fun List<UIMessage>.limitContext(size: Int): List<UIMessage> {
     return this.subList(adjustedStartIndex, this.size)
 }
 
+@Serializable
 enum class InterruptedGenerationReason {
     UserCancelled,
     GenerationFailed,
-    ReplacedByNewRequest,
+    ReplacedByNewRequest;
+
+    val wireValue: String
+        get() = when (this) {
+            UserCancelled -> "user_cancelled"
+            GenerationFailed -> "generation_failed"
+            ReplacedByNewRequest -> "replaced_by_new_request"
+        }
+
+    companion object {
+        fun fromWireValue(value: String?): InterruptedGenerationReason? {
+            return when (value?.trim()?.lowercase()) {
+                "user_cancelled", "usercancelled" -> UserCancelled
+                "generation_failed", "generationfailed" -> GenerationFailed
+                "replaced_by_new_request", "replacedbynewrequest" -> ReplacedByNewRequest
+                else -> null
+            }
+        }
+    }
 }
 
 const val USER_STOPPED_OUTPUT_APP_CONTEXT = "The user stopped the output."
@@ -1013,13 +1032,6 @@ private fun buildInterruptedToolResultContent(
         }
     }
 }
-
-private val InterruptedGenerationReason.wireValue: String
-    get() = when (this) {
-        InterruptedGenerationReason.UserCancelled -> "user_cancelled"
-        InterruptedGenerationReason.GenerationFailed -> "generation_failed"
-        InterruptedGenerationReason.ReplacedByNewRequest -> "replaced_by_new_request"
-    }
 
 private val InterruptedGenerationReason.defaultMessage: String
     get() = when (this) {

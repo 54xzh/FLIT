@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.core.net.toUri
 import kotlinx.serialization.Serializable
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.InterruptedGenerationReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.InstantSerializer
@@ -113,6 +114,8 @@ data class Conversation(
     val loadedNodeStartIndex: Int = 0, // Absolute start index of currently loaded node window
     val totalMessageNodeCount: Int = 0, // Total node count stored in DB for this conversation
     val projectId: Uuid? = null,
+    val interruptionReason: InterruptedGenerationReason? = null,
+    val interruptionDetail: String? = null,
 ) {
     val hasOlderHistoryNodes: Boolean
         get() = loadedNodeStartIndex > 0

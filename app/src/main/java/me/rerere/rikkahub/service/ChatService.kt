@@ -676,9 +676,14 @@ class ChatService(
     // 会因存在性检查未命中 (conversationExists == false) 走 insert 分支复活会话——此标记即用来堵住这条复活路径。
     private val deletedConversationIds = ConcurrentHashMap.newKeySet<Uuid>()
 
-    // 错误流
-    private val _errorFlow = MutableSharedFlow<Throwable>()
-    val errorFlow: SharedFlow<Throwable> = _errorFlow.asSharedFlow()
+    // 每个对话当前的生成失败状态（按 conversationId 隔离，避免跨会话串台或切页丢失）
+    private val _conversationErrors = MutableStateFlow<Map<Uuid, ConversationGenerationError>>(emptyMap())
+    val conversationErrors: StateFlow<Map<Uuid, ConversationGenerationError>> = _conversationErrors
+        .asStateFlow()
+
+    // 非生成类瞬时错误流（同样按 conversationId 隔离）
+    private val _errorFlow = MutableSharedFlow<ScopedChatError>(extraBufferCapacity = 16)
+    val errorFlow: SharedFlow<ScopedChatError> = _errorFlow.asSharedFlow()
 
     // 生成完成流
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
@@ -1447,6 +1452,75 @@ class ChatService(
         }
     }
 
+    // 获取当前对话的生成失败状态流
+    fun getGenerationErrorFlow(conversationId: Uuid): Flow<ConversationGenerationError?> {
+        return conversationErrors.map { errors -> errors[conversationId] }
+    }
+
+    fun getGenerationError(conversationId: Uuid): ConversationGenerationError? {
+        return _conversationErrors.value[conversationId]
+    }
+
+    private fun setGenerationError(conversationId: Uuid, error: ConversationGenerationError?) {
+        _conversationErrors.update { current ->
+            if (error == null) {
+                if (conversationId !in current) current else current - conversationId
+            } else {
+                if (current[conversationId] == error) current else current + (conversationId to error)
+            }
+        }
+    }
+
+    fun clearGenerationError(conversationId: Uuid) {
+        setGenerationError(conversationId, null)
+        val current = conversations[conversationId]?.value ?: return
+        if (current.interruptionReason != null || current.interruptionDetail != null) {
+            updateConversation(
+                conversationId,
+                current.copy(
+                    interruptionReason = null,
+                    interruptionDetail = null,
+                ),
+            )
+        }
+    }
+
+    fun dismissGenerationError(conversationId: Uuid) {
+        setGenerationError(conversationId, null)
+        val current = conversations[conversationId]?.value ?: return
+        if (current.interruptionReason != null || current.interruptionDetail != null) {
+            val cleared = current.copy(
+                interruptionReason = null,
+                interruptionDetail = null,
+                updateAt = Instant.now(),
+            )
+            updateConversation(conversationId, cleared)
+            appScope.launch(Dispatchers.IO) {
+                saveConversation(conversationId, cleared)
+            }
+        }
+    }
+
+    private suspend fun recordGenerationFailure(conversationId: Uuid, throwable: Throwable) {
+        val summary = throwable.toGenerationErrorSummary()
+        setGenerationError(
+            conversationId,
+            ConversationGenerationError(
+                conversationId = conversationId,
+                message = summary,
+                reason = InterruptedGenerationReason.GenerationFailed,
+            ),
+        )
+        val current = getConversationFlow(conversationId).value
+        val updated = current.copy(
+            interruptionReason = InterruptedGenerationReason.GenerationFailed,
+            interruptionDetail = summary,
+            updateAt = Instant.now(),
+        )
+        updateConversation(conversationId, updated)
+        saveConversation(conversationId, updated)
+    }
+
     /**
      * 同步更新内存 StateFlow，不落库。供 ChatVM 在编辑等「先改内存、再异步落库」场景使用。
      *
@@ -1602,11 +1676,7 @@ class ChatService(
     }
 
     private fun Throwable.interruptedGenerationDetail(): String {
-        return message
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?.take(500)
-            ?: javaClass.simpleName
+        return toGenerationErrorSummary()
     }
 
     private fun UIMessagePart.ToolCall.requiresInterruptedToolResult(model: Model?): Boolean =
@@ -1658,6 +1728,11 @@ class ChatService(
         generationDurationMs: Long?,
     ): Conversation {
         val currentConversation = getConversationFlow(conversationId).value
+        val normalizedDetail = if (interruptionReason == InterruptedGenerationReason.GenerationFailed) {
+            formatGenerationErrorSummary(interruptionDetail)
+        } else {
+            null
+        }
         var updatedConversation = currentConversation.copy(
             messageNodes = currentConversation.messageNodes.mapIndexed { index, node ->
                 val isLastNode = index == currentConversation.messageNodes.lastIndex
@@ -1673,15 +1748,29 @@ class ChatService(
                     }
                 })
             },
+            interruptionReason = interruptionReason,
+            interruptionDetail = normalizedDetail,
             updateAt = Instant.now()
         )
         if (interruptionReason != null) {
             updatedConversation = finalizeInterruptedConversation(
                 conversation = updatedConversation,
                 reason = interruptionReason,
-                detail = interruptionDetail,
+                detail = normalizedDetail,
                 model = model,
             )
+        }
+        if (interruptionReason == InterruptedGenerationReason.GenerationFailed) {
+            setGenerationError(
+                conversationId,
+                ConversationGenerationError(
+                    conversationId = conversationId,
+                    message = normalizedDetail.orEmpty(),
+                    reason = InterruptedGenerationReason.GenerationFailed,
+                ),
+            )
+        } else {
+            setGenerationError(conversationId, null)
         }
         updateConversation(conversationId, updatedConversation)
         return updatedConversation
@@ -1787,9 +1876,12 @@ class ChatService(
 
             appScope.launch {
                 _errorFlow.emit(
-                    IllegalStateException(
-                        context.getString(R.string.conversation_load_failed),
-                        loadError
+                    ScopedChatError(
+                        conversationId = conversationId,
+                        error = IllegalStateException(
+                            context.getString(R.string.conversation_load_failed),
+                            loadError
+                        ),
                     )
                 )
             }
@@ -2254,6 +2346,7 @@ class ChatService(
         // 取消现有的生成任务; 仅当确有在跑的生成被取消时, 才需要把上一轮按"被打断"收尾.
         // 无条件 finalize 会在正常完成的助理消息后误插一条独立 user 中断标记, 污染消息序列索引,
         // 导致后续用户消息定位偏移(表现为发送后气泡未被正确顶到屏幕上方).
+        clearGenerationError(conversationId)
         val previousJob = getGenerationJob(conversationId)
         val hadActiveGeneration = cancelGenerationJob(conversationId, GenerationCancelReason.REPLACED)
 
@@ -2289,6 +2382,8 @@ class ChatService(
                 ).toMessageNode()
                 val newConversationRaw = currentConversation.copy(
                     messageNodes = currentConversation.messageNodes + userMessageNode,
+                    interruptionReason = null,
+                    interruptionDetail = null,
                 )
                 val fallbackTitle = buildFallbackTitleFromConversation(newConversationRaw)
                 val newConversation = newConversationRaw.copy(
@@ -2333,7 +2428,7 @@ class ChatService(
             } catch (e: Exception) {
                 if (e is CancellationException) return@launch
                 e.printStackTrace()
-                _errorFlow.emit(e)
+                recordGenerationFailure(conversationId, e)
             }
         }
         setGenerationJob(conversationId, job)
@@ -2357,6 +2452,7 @@ class ChatService(
         message: UIMessage,
         regenerateAssistantMsg: Boolean = true
     ) {
+        clearGenerationError(conversationId)
         val previousJob = getGenerationJob(conversationId)
         cancelGenerationJob(conversationId, GenerationCancelReason.REPLACED)
 
@@ -2373,7 +2469,9 @@ class ChatService(
                     val lastUserNodeIndex = conversation.messageNodes.indexOfLast { it.role == MessageRole.USER }
                     val reuseLastRagMemories = indexAt >= 0 && indexAt == lastUserNodeIndex
                     val newConversation = conversation.copy(
-                        messageNodes = conversation.messageNodes.subList(0, indexAt + 1)
+                        messageNodes = conversation.messageNodes.subList(0, indexAt + 1),
+                        interruptionReason = null,
+                        interruptionDetail = null,
                     )
                     saveConversation(conversationId, newConversation)
                     handleMessageComplete(
@@ -2395,14 +2493,20 @@ class ChatService(
                             reuseLastRagMemories = reuseLastRagMemories,
                         )
                     } else {
-                        saveConversation(conversationId, conversation)
+                        saveConversation(
+                            conversationId,
+                            conversation.copy(
+                                interruptionReason = null,
+                                interruptionDetail = null,
+                            ),
+                        )
                     }
                 }
 
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) return@launch
-                _errorFlow.emit(e)
+                recordGenerationFailure(conversationId, e)
             }
         }
 
@@ -2431,6 +2535,7 @@ class ChatService(
         // 先取旧 job 引用再 cancel: 新一轮 launch 内部会 join() 它,
         // 等旧 assistant 流的 onCompletion 收尾 (finalizeGenerationState / flushGenerationDraftSave)
         // 跑完再开始新一轮, 避免旧半截回复脏数据喂给下一轮补全.
+        clearGenerationError(conversationId)
         val previousJob = getGenerationJob(conversationId)
         cancelGenerationJob(conversationId, GenerationCancelReason.REPLACED)
 
@@ -2447,7 +2552,10 @@ class ChatService(
                     // messageId 已失效 (过期/被删/不属于本会话): 不追加版本, 不触发补全,
                     // 避免无意义再跑一轮 AI (与 continueAtMessage 的防御式 return 风格一致).
                     _errorFlow.emit(
-                        IllegalStateException("editUserMessageAndComplete: messageId $messageId not found in conversation $conversationId")
+                        ScopedChatError(
+                            conversationId = conversationId,
+                            error = IllegalStateException("editUserMessageAndComplete: messageId $messageId not found in conversation $conversationId"),
+                        )
                     )
                     return@launch
                 }
@@ -2465,13 +2573,15 @@ class ChatService(
                             selectIndex = node.messages.size,
                         )
                     },
+                    interruptionReason = null,
+                    interruptionDetail = null,
                 )
                 saveConversation(conversationId, newConversation)
                 handleMessageComplete(conversationId)
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) return@launch
-                _errorFlow.emit(e)
+                recordGenerationFailure(conversationId, e)
             }
         }
 
@@ -2492,6 +2602,7 @@ class ChatService(
         conversationId: Uuid,
         message: UIMessage,
     ) {
+        clearGenerationError(conversationId)
         val previousJob = getGenerationJob(conversationId)
         cancelGenerationJob(conversationId, GenerationCancelReason.REPLACED)
 
@@ -2504,7 +2615,10 @@ class ChatService(
                 val isGroupChat = settings.groupChatTemplates.any { it.id == conversation.assistantId }
                 if (isGroupChat) {
                     _errorFlow.emit(
-                        IllegalStateException(context.getString(R.string.chat_continue_group_chat_not_supported))
+                        ScopedChatError(
+                            conversationId = conversationId,
+                            error = IllegalStateException(context.getString(R.string.chat_continue_group_chat_not_supported)),
+                        )
                     )
                     return@launch
                 }
@@ -2512,7 +2626,10 @@ class ChatService(
                 val resumePlan = resolveResumePlan(conversation, message)
                 if (resumePlan == null) {
                     _errorFlow.emit(
-                        IllegalStateException(context.getString(R.string.chat_continue_only_last_assistant_message))
+                        ScopedChatError(
+                            conversationId = conversationId,
+                            error = IllegalStateException(context.getString(R.string.chat_continue_only_last_assistant_message)),
+                        )
                     )
                     return@launch
                 }
@@ -2570,7 +2687,7 @@ class ChatService(
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) return@launch
-                _errorFlow.emit(e)
+                recordGenerationFailure(conversationId, e)
             }
         }
 
@@ -3324,9 +3441,6 @@ class ChatService(
                 clearLiveUpdateSession(conversationId)
             }
             it.printStackTrace()
-            if (!isUserCancelled) {
-                _errorFlow.emit(it)
-            }
             finalizeGenerationState(
                 conversationId = conversationId,
                 interruptionReason = if (it is CancellationException) {
@@ -6115,7 +6229,7 @@ class ChatService(
             } catch (e: Exception) {
                 // Clear translation field on error
                 clearTranslationField(conversationId, message.id)
-                _errorFlow.emit(e)
+                _errorFlow.emit(ScopedChatError(conversationId = conversationId, error = e))
             }
         }
     }

@@ -70,6 +70,8 @@ export interface ConversationDto {
   createAt: number;
   updateAt: number;
   isGenerating: boolean;
+  interruptionReason?: string | null;
+  interruptionDetail?: string | null;
 }
 
 export interface ConversationSnapshotEventDto {

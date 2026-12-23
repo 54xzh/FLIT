@@ -66,4 +66,8 @@ data class ConversationEntity(
     val workspaceCwd: String? = null,
     @ColumnInfo(name = "project_id", defaultValue = "NULL")
     val projectId: String? = null,
+    @ColumnInfo(name = "interruption_reason", defaultValue = "NULL")
+    val interruptionReason: String? = null,
+    @ColumnInfo(name = "interruption_detail", defaultValue = "NULL")
+    val interruptionDetail: String? = null,
 )

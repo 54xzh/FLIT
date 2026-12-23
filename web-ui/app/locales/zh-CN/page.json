@@ -16,7 +16,12 @@
       "tool_with_name": "[\u5de5\u5177] {{name}}"
     },
     "errors": {
-      "load_detail_failed": "\u52a0\u8f7d\u4f1a\u8bdd\u8be6\u60c5\u5931\u8d25"
+      "load_detail_failed": "\u52a0\u8f7d\u4f1a\u8bdd\u8be6\u60c5\u5931\u8d25",
+      "generation_failed_title": "\u751f\u6210\u5931\u8d25",
+      "generation_failed_default": "\u751f\u6210\u56de\u590d\u65f6\u53d1\u751f\u9519\u8bef\uff0c\u8bf7\u91cd\u8bd5\u3002",
+      "retry": "\u91cd\u8bd5",
+      "continue": "\u7ee7\u7eed\u751f\u6210",
+      "dismiss": "\u5ffd\u7565"
     },
     "empty_state": {
       "select_title": "\u8bf7\u9009\u62e9\u4f1a\u8bdd",

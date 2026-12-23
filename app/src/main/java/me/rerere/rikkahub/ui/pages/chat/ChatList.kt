@@ -130,7 +130,11 @@ import me.rerere.rikkahub.data.model.Project
 import me.rerere.rikkahub.data.model.WorkspaceFileReferenceContext
 import me.rerere.rikkahub.data.model.buildSeatDisplayNames
 import me.rerere.rikkahub.data.model.resolveEffectiveWorkspaceLocation
+import me.rerere.rikkahub.service.ConversationGenerationError
 import me.rerere.rikkahub.service.isTrailingTurnInterrupted
+import me.rerere.rikkahub.service.resolveContinueTargetMessage
+import me.rerere.rikkahub.service.resolveRetryTargetMessage
+import me.rerere.rikkahub.ui.components.message.ChatGenerationErrorCard
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.ChatMessageAssistantAvatar
 import me.rerere.rikkahub.ui.components.message.ChatProcessTimeline
@@ -170,6 +174,7 @@ import kotlin.math.abs
 
 private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
+private const val GenerationErrorCardKey = "GenerationErrorCard"
 private const val ScrollBottomKey = "ScrollBottomKey"
 private const val SendScrollMaxAnimationRetryCount = 20
 private const val SendScrollAnimationRetryDelayMs = 40L
@@ -395,6 +400,10 @@ internal fun ChatList(
     state: LazyListState,
     loading: Boolean,
     generationRetryStatus: GenerationRetryStatus? = null,
+    generationError: ConversationGenerationError? = null,
+    onRetryFailedTurn: () -> Unit = {},
+    onContinueFailedTurn: () -> Unit = {},
+    onDismissGenerationError: () -> Unit = {},
     liveTranscripts: Flow<List<MessageNode>>?,
     previewMode: Boolean,
     settings: Settings,
@@ -463,6 +472,10 @@ internal fun ChatList(
                         state = state,
                         loading = loading,
                         generationRetryStatus = generationRetryStatus,
+                        generationError = generationError,
+                        onRetryFailedTurn = onRetryFailedTurn,
+                        onContinueFailedTurn = onContinueFailedTurn,
+                        onDismissGenerationError = onDismissGenerationError,
                         liveTranscripts = liveTranscripts,
                         settings = settings,
                         activeProject = activeProject,
@@ -581,6 +594,10 @@ private fun SharedTransitionScope.ChatListNormal(
     liveTranscripts: Flow<List<MessageNode>>?,
     loading: Boolean,
     generationRetryStatus: GenerationRetryStatus? = null,
+    generationError: ConversationGenerationError? = null,
+    onRetryFailedTurn: () -> Unit = {},
+    onContinueFailedTurn: () -> Unit = {},
+    onDismissGenerationError: () -> Unit = {},
     settings: Settings,
     activeProject: Project? = null,
     recentlyRestoredNodeIds: Set<Uuid> = emptySet(),
@@ -696,6 +713,12 @@ private fun SharedTransitionScope.ChatListNormal(
     }
     val isTrailingInterrupted = remember(conversation.messageNodes) {
         isTrailingTurnInterrupted(conversation.messageNodes)
+    }
+    val canRetryFailedTurn = remember(conversation.messageNodes) {
+        resolveRetryTargetMessage(conversation) != null
+    }
+    val canContinueFailedTurn = remember(conversation.messageNodes, groupChatTemplateForConversation) {
+        groupChatTemplateForConversation == null && resolveContinueTargetMessage(conversation) != null
     }
     val currentGenerationNodeIndexes = remember(conversation.messageNodes) {
         findCurrentGenerationNodeIndexes(conversation.messageNodes)
@@ -1742,6 +1765,22 @@ private fun SharedTransitionScope.ChatListNormal(
                             }
                         }
                     }
+                }
+            }
+
+            if (!loading && generationError != null) {
+                item(
+                    key = GenerationErrorCardKey,
+                    contentType = "generation_error_card",
+                ) {
+                    ChatGenerationErrorCard(
+                        error = generationError,
+                        canRetry = canRetryFailedTurn,
+                        canContinue = canContinueFailedTurn,
+                        onRetry = onRetryFailedTurn,
+                        onContinue = onContinueFailedTurn,
+                        onDismiss = onDismissGenerationError,
+                    )
                 }
             }
 
