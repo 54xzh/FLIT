@@ -109,66 +109,78 @@ class MemoryRetrievalService(
                 }
             }
 
-            MemoryRetrievalMode.VECTOR -> {
-                if (limit <= 0) {
-                    return MemoryRetrievalResult(
-                        hits = pinnedHits(request),
-                        outcome = MemoryRetrievalOutcome.SUCCESS,
-                    )
-                }
-                if (request.query.isBlank()) {
-                    return MemoryRetrievalResult(
-                        hits = pinnedHits(request),
-                        outcome = MemoryRetrievalOutcome.EMPTY_QUERY,
-                    )
-                }
-                val timeoutMillis = request.timeoutMillis
-                    ?: embeddingService.getRetrievalTimeoutMillis()
-                val startedAtNanos = System.nanoTime()
-                val fallbackPinned = if (request.includePinnedOnFailure) {
+            MemoryRetrievalMode.VECTOR -> retrieveVector(request, limit)
+
+            MemoryRetrievalMode.HYBRID -> retrieveHybrid(request, limit)
+        }
+    }
+
+    private suspend fun retrieveVector(
+        request: MemoryRetrievalRequest,
+        limit: Int,
+    ): MemoryRetrievalResult {
+        if (limit <= 0) {
+            return MemoryRetrievalResult(
+                hits = pinnedHits(request),
+                outcome = MemoryRetrievalOutcome.SUCCESS,
+            )
+        }
+        if (request.query.isBlank()) {
+            return MemoryRetrievalResult(
+                hits = pinnedHits(request),
+                outcome = MemoryRetrievalOutcome.EMPTY_QUERY,
+            )
+        }
+        val timeoutMillis = request.timeoutMillis
+            ?: embeddingService.getRetrievalTimeoutMillis()
+        if (timeoutMillis <= 0L) {
+            return MemoryRetrievalResult(
+                hits = emptyList(),
+                outcome = MemoryRetrievalOutcome.FAILED,
+            )
+        }
+        return coroutineScope {
+            val pinnedFallback = if (request.includePinnedOnFailure) {
+                async {
                     withTimeoutOrNull(timeoutMillis) { pinnedHitsOnFailure(request) }.orEmpty()
-                } else {
-                    emptyList()
                 }
-                val remainingMillis = remainingTimeoutMillis(startedAtNanos, timeoutMillis)
-                if (remainingMillis <= 0L) {
-                    return MemoryRetrievalResult(
-                        hits = fallbackPinned,
-                        outcome = MemoryRetrievalOutcome.FAILED,
-                    )
-                }
-                try {
-                    memoryRepository.scheduleEmbeddingBackfillIfNeeded(
+            } else {
+                null
+            }
+            try {
+                memoryRepository.scheduleEmbeddingBackfillIfNeeded(
+                    assistantId = request.assistantId,
+                    includeCore = request.includeCore,
+                    includeEpisodes = request.includeEpisodes,
+                )
+                val scoredHits = withTimeoutOrNull(timeoutMillis) {
+                    val queryEmbedding = embeddingService.embed(
+                        text = request.query,
                         assistantId = request.assistantId,
-                        includeCore = request.includeCore,
-                        includeEpisodes = request.includeEpisodes,
+                        source = AIRequestSource.MEMORY_RETRIEVAL,
+                        timeoutPolicy = EmbeddingTimeoutPolicy.RETRIEVAL,
                     )
-                    val scoredHits = withTimeoutOrNull(
-                        remainingMillis
-                    ) {
-                        val queryEmbedding = embeddingService.embed(
-                            text = request.query,
+                    withContext(Dispatchers.IO) {
+                        memoryRepository.retrieveRelevantMemoriesWithScoresByEmbedding(
                             assistantId = request.assistantId,
-                            source = AIRequestSource.MEMORY_RETRIEVAL,
-                            timeoutPolicy = EmbeddingTimeoutPolicy.RETRIEVAL,
+                            queryEmbedding = queryEmbedding,
+                            limit = limit,
+                            similarityThreshold = request.similarityThreshold,
+                            includeCore = request.includeCore,
+                            includeEpisodes = request.includeEpisodes,
+                            recordAccess = request.recordAccess,
+                            projectId = request.projectId,
+                            readExternal = request.readExternal,
                         )
-                        withContext(Dispatchers.IO) {
-                            memoryRepository.retrieveRelevantMemoriesWithScoresByEmbedding(
-                                assistantId = request.assistantId,
-                                queryEmbedding = queryEmbedding,
-                                limit = limit,
-                                similarityThreshold = request.similarityThreshold,
-                                includeCore = request.includeCore,
-                                includeEpisodes = request.includeEpisodes,
-                                recordAccess = request.recordAccess,
-                                projectId = request.projectId,
-                                readExternal = request.readExternal,
-                            )
-                        }
-                    } ?: return MemoryRetrievalResult(
-                        hits = fallbackPinned,
+                    }
+                }
+                if (scoredHits == null) {
+                    MemoryRetrievalResult(
+                        hits = pinnedFallback?.await().orEmpty(),
                         outcome = MemoryRetrievalOutcome.FAILED,
                     )
+                } else {
+                    pinnedFallback?.cancel()
                     val hits = scoredHits.map { (memory, score) ->
                         MemoryRetrievalHit(
                             memory = memory,
@@ -177,16 +189,17 @@ class MemoryRetrievalService(
                         )
                     }
                     MemoryRetrievalResult(hits, MemoryRetrievalOutcome.SUCCESS)
-                } catch (error: Throwable) {
-                    if (error is CancellationException) throw error
-                    MemoryRetrievalResult(
-                        hits = fallbackPinned,
-                        outcome = MemoryRetrievalOutcome.FAILED,
-                    )
                 }
+            } catch (error: Throwable) {
+                if (error is CancellationException) {
+                    pinnedFallback?.cancel()
+                    throw error
+                }
+                MemoryRetrievalResult(
+                    hits = pinnedFallback?.await().orEmpty(),
+                    outcome = MemoryRetrievalOutcome.FAILED,
+                )
             }
-
-            MemoryRetrievalMode.HYBRID -> retrieveHybrid(request, limit)
         }
     }
 

@@ -38,6 +38,17 @@ data class MemoryRetrievalRow(
     val projectId: String?,
 )
 
+/** Lightweight projected row for pinned memories in retrieval scope. Excludes the embedding blob. */
+data class PinnedMemoryRow(
+    val id: Int,
+    val content: String,
+    val type: Int,
+    val hasEmbedding: Boolean,
+    val embeddingModelId: String?,
+    val createdAt: Long,
+    val projectId: String?,
+)
+
 @Dao
 interface MemoryDAO {
     @Query(
@@ -116,6 +127,33 @@ interface MemoryDAO {
         projectId: String?,
         readExternal: Boolean,
     ): List<MemoryEntity>
+
+    /** Projected pinned-only variant of [getMemoriesInRetrievalScope] that omits the embedding column. */
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+          AND pinned = 1
+          AND (
+              (:projectId IS NOT NULL AND (project_id = :projectId OR (:readExternal = 1 AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1)))))
+              OR (:projectId IS NULL AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1)))
+          )
+        ORDER BY created_at ASC, id ASC
+        """
+    )
+    suspend fun getPinnedMemoriesInRetrievalScope(
+        assistantId: String,
+        projectId: String?,
+        readExternal: Boolean,
+    ): List<PinnedMemoryRow>
 
     @Query("""
         SELECT * FROM memoryentity 

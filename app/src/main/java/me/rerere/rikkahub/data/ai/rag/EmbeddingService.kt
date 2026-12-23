@@ -24,21 +24,43 @@ data class EmbeddingResult(
     val modelId: String
 )
 
-class EmbeddingService(
-    private val providerManager: ProviderManager,
-    private val settingsStore: SettingsStore,
-    private val requestLogManager: AIRequestLogManager,
+open class EmbeddingService private constructor(
+    private val providerManager: ProviderManager?,
+    private val settingsStore: SettingsStore?,
+    private val requestLogManager: AIRequestLogManager?,
     private val appScope: AppScope,
+    @Suppress("UNUSED_PARAMETER") marker: Unit,
 ) {
-    fun getRetrievalTimeoutMillis(): Long {
-        return settingsStore.settingsFlow.value.getEmbeddingRetrievalTimeoutMillis()
+    constructor(
+        providerManager: ProviderManager,
+        settingsStore: SettingsStore,
+        requestLogManager: AIRequestLogManager,
+        appScope: AppScope,
+    ) : this(
+        providerManager = providerManager,
+        settingsStore = settingsStore,
+        requestLogManager = requestLogManager,
+        appScope = appScope,
+        marker = Unit,
+    )
+
+    internal constructor(appScope: AppScope) : this(
+        providerManager = null,
+        settingsStore = null,
+        requestLogManager = null,
+        appScope = appScope,
+        marker = Unit,
+    )
+
+    open fun getRetrievalTimeoutMillis(): Long {
+        return checkNotNull(settingsStore).settingsFlow.value.getEmbeddingRetrievalTimeoutMillis()
     }
 
     /**
      * Get the current embedding model ID for an assistant (or global if not set)
      */
-    fun getEmbeddingModelId(assistantId: String? = null): String {
-        val settings = settingsStore.settingsFlow.value
+    open fun getEmbeddingModelId(assistantId: String? = null): String {
+        val settings = checkNotNull(settingsStore).settingsFlow.value
         val modelId = if (assistantId != null) {
             val assistant = settings.assistants.find { it.id.toString() == assistantId }
             assistant?.embeddingModelId ?: settings.embeddingModelId
@@ -48,7 +70,7 @@ class EmbeddingService(
         return modelId.toString()
     }
 
-    suspend fun embed(
+    open suspend fun embed(
         text: String,
         assistantId: String? = null,
         source: AIRequestSource = AIRequestSource.OTHER,
@@ -57,7 +79,7 @@ class EmbeddingService(
         return embedBatch(listOf(text), assistantId, source, timeoutPolicy).embeddings.first()
     }
 
-    suspend fun embedWithModelId(
+    open suspend fun embedWithModelId(
         text: String,
         assistantId: String? = null,
         source: AIRequestSource = AIRequestSource.OTHER,
@@ -67,13 +89,13 @@ class EmbeddingService(
         return EmbeddingResult(result.embeddings, result.modelId)
     }
 
-    suspend fun embedBatch(
+    open suspend fun embedBatch(
         texts: List<String>,
         assistantId: String? = null,
         source: AIRequestSource = AIRequestSource.OTHER,
         timeoutPolicy: EmbeddingTimeoutPolicy = EmbeddingTimeoutPolicy.DEFAULT,
     ): EmbeddingResult {
-        val settings = settingsStore.settingsFlow.value
+        val settings = checkNotNull(settingsStore).settingsFlow.value
         
         // Use assistant embedding model if available, otherwise use global
         val modelId = if (assistantId != null) {
@@ -87,7 +109,7 @@ class EmbeddingService(
         
         // Check if provider supports embeddings
         val providerSetting = model.findProvider(settings.providers) ?: error("Provider not found for embedding model")
-        val provider = providerManager.getProviderByType(providerSetting)
+        val provider = checkNotNull(providerManager).getProviderByType(providerSetting)
         val callTimeoutMillis = when (timeoutPolicy) {
             EmbeddingTimeoutPolicy.DEFAULT -> null
             EmbeddingTimeoutPolicy.RETRIEVAL -> settings.getEmbeddingRetrievalTimeoutMillis()
@@ -114,7 +136,7 @@ class EmbeddingService(
         } finally {
             val logInputs = texts.toList()
             suspend fun writeLog() {
-                requestLogManager.logEmbedding(
+                checkNotNull(requestLogManager).logEmbedding(
                     source = source,
                     providerSetting = providerSetting,
                     model = model,
