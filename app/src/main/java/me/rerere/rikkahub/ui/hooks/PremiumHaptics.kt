@@ -262,9 +262,16 @@ fun rememberPremiumHaptics(enabled: Boolean? = null): PremiumHaptics {
     val isEnabled = if (enabled != null) {
         enabled
     } else {
-        val settingsStore = org.koin.compose.koinInject<me.rerere.rikkahub.data.datastore.SettingsStore>()
-        val settings by settingsStore.settingsFlow.collectAsState()
-        settings.displaySetting.enableUIHaptics
+        val settingsStore = remember {
+            org.koin.core.context.GlobalContext.getOrNull()
+                ?.getOrNull<me.rerere.rikkahub.data.datastore.SettingsStore>()
+        }
+        if (settingsStore != null) {
+            val settings by settingsStore.settingsFlow.collectAsState()
+            settings.displaySetting.enableUIHaptics
+        } else {
+            true
+        }
     }
     
     val vibrator = remember {

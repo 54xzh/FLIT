@@ -35,7 +35,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -43,7 +46,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.annotation.StringRes
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -52,6 +57,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.heroAnimation
 import me.rerere.rikkahub.ui.pages.setting.components.SettingsGroup
 import me.rerere.rikkahub.ui.pages.setting.components.SettingGroupItem
@@ -60,7 +66,7 @@ import org.koin.core.parameter.parametersOf
 import me.rerere.rikkahub.data.model.Tag as DataTag
 
 // Sub-routes within assistant detail
-private object AssistantDetailRoutes {
+internal object AssistantDetailRoutes {
     const val HOME = "home"
     const val PROFILE = "profile"
     const val MODEL = "model"
@@ -71,6 +77,31 @@ private object AssistantDetailRoutes {
     const val MEMORY = "memory"
     const val UI = "ui"
     const val ADVANCED = "advanced"
+}
+
+@StringRes
+internal fun assistantDetailSubPageTitleRes(route: String?): Int? = when (route) {
+    AssistantDetailRoutes.PROFILE -> R.string.assistant_page_tab_profile
+    AssistantDetailRoutes.PROMPTS -> R.string.assistant_page_tab_prompt
+    AssistantDetailRoutes.CONTEXT_MANAGEMENT -> R.string.context_management_title
+    AssistantDetailRoutes.LOREBOOKS -> R.string.assistant_lorebooks_title
+    AssistantDetailRoutes.MODEL -> R.string.assistant_page_group_models
+    AssistantDetailRoutes.MEMORY -> R.string.assistant_page_tab_memory
+    AssistantDetailRoutes.TOOLS -> R.string.assistant_page_tab_tools_search
+    AssistantDetailRoutes.UI -> R.string.assistant_page_tab_ui_customization
+    AssistantDetailRoutes.ADVANCED -> R.string.assistant_page_tab_advanced
+    else -> null
+}
+
+internal fun navigateBackFromAssistantDetail(
+    currentRoute: String?,
+    nestedNavController: NavHostController,
+    rootNavController: NavHostController,
+) {
+    val isSubRoute = currentRoute != null && currentRoute != AssistantDetailRoutes.HOME
+    if (!isSubRoute || !nestedNavController.popBackStack()) {
+        rootNavController.popBackStack()
+    }
 }
 
 @Composable
@@ -86,9 +117,6 @@ fun AssistantDetailPage(
         }
     )
 
-    val navController = rememberNavController()
-    val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = navBackStackEntry?.destination?.route
     val mcpServerConfigs by vm.mcpServerConfigs.collectAsStateWithLifecycle()
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val memoryStats by vm.memoryStats.collectAsStateWithLifecycle()
@@ -103,18 +131,160 @@ fun AssistantDetailPage(
             vm.clearSnackbarMessage()
         }
     }
-    
+
+    fun onUpdate(assistant: Assistant) {
+        vm.update(assistant)
+    }
+
+    AssistantDetailScaffold(
+        assistant = assistant,
+        startRoute = startRoute,
+        snackbarHostState = snackbarHostState,
+        homeContent = { onNavigateToProfile, onNavigateToModel, onNavigateToPrompts, onNavigateToContextManagement, onNavigateToTools, onNavigateToMemory, onNavigateToUI, onNavigateToAdvanced ->
+            AssistantDetailHome(
+                assistant = assistant,
+                onNavigateToProfile = onNavigateToProfile,
+                onNavigateToModel = onNavigateToModel,
+                onNavigateToPrompts = onNavigateToPrompts,
+                onNavigateToContextManagement = onNavigateToContextManagement,
+                onNavigateToTools = onNavigateToTools,
+                onNavigateToMemory = onNavigateToMemory,
+                onNavigateToUI = onNavigateToUI,
+                onNavigateToAdvanced = onNavigateToAdvanced
+            )
+        },
+        profileContent = {
+            AssistantProfileSubPage(
+                assistant = assistant,
+                tags = tags,
+                onUpdate = { onUpdate(it) },
+                vm = vm
+            )
+        },
+        modelContent = {
+            AssistantModelSubPage(
+                assistant = assistant,
+                providers = providers,
+                onUpdate = { onUpdate(it) },
+                onApplyBackgroundPromptToAll = { vm.applyBackgroundPromptToAll(it) },
+                onApplyConsolidationPromptToAll = { vm.applyConsolidationPromptToAll(it) },
+                onApplyMemorySummaryPromptToAll = { vm.applyMemorySummaryPromptToAll(it) },
+                onApplyContextSummaryPromptToAll = { vm.applyContextSummaryPromptToAll(it) },
+            )
+        },
+        promptsContent = {
+            AssistantPromptSubPage(
+                assistant = assistant,
+                onUpdate = { onUpdate(it) },
+                vm = vm
+            )
+        },
+        contextManagementContent = { onNavigateToLorebooks, onNavigateToModels ->
+            AssistantContextManagementSubPage(
+                assistant = assistant,
+                onUpdate = { onUpdate(it) },
+                onNavigateToLorebooks = onNavigateToLorebooks,
+                onNavigateToModels = onNavigateToModels
+            )
+        },
+        lorebooksContent = {
+            AssistantLorebooksSubPage(
+                assistant = assistant,
+                onUpdate = { onUpdate(it) },
+                vm = vm
+            )
+        },
+        toolsContent = {
+            AssistantToolsSubPage(
+                assistant = assistant,
+                onUpdate = { onUpdate(it) },
+                vm = vm,
+                mcpServerConfigs = mcpServerConfigs
+            )
+        },
+        memoryContent = {
+            val embeddingProgress by vm.embeddingProgress.collectAsStateWithLifecycle()
+            val estimatedMemoryCapacity by vm.estimatedMemoryCapacity.collectAsStateWithLifecycle()
+            val needsEmbeddingRegeneration by vm.needsEmbeddingRegeneration.collectAsStateWithLifecycle()
+            val retrievalResults by vm.retrievalResults.collectAsStateWithLifecycle()
+            AssistantMemorySettings(
+                assistant = assistant,
+                memoryStats = memoryStats,
+                onUpdateAssistant = { assistant -> onUpdate(assistant) },
+                onDeleteMemory = { memory -> vm.deleteMemory(memory) },
+                onAddMemory = { memory -> vm.addMemory(memory) },
+                onUpdateMemory = { memory -> vm.updateMemory(memory) },
+                onRegenerateEmbeddings = { vm.regenerateEmbeddings() },
+                embeddingProgress = embeddingProgress,
+                onTestRetrieval = { query -> vm.testRetrieval(query) },
+                retrievalResults = retrievalResults,
+                assistantDetailVM = vm,
+                estimatedMemoryCapacity = estimatedMemoryCapacity,
+                needsEmbeddingRegeneration = needsEmbeddingRegeneration,
+                initialMemoryTab = initialMemoryTab,
+                scrollToMemoryId = scrollToMemoryId
+            )
+        },
+        uiContent = {
+            AssistantUISubPage(
+                assistant = assistant,
+                onUpdate = { onUpdate(it) }
+            )
+        },
+        advancedContent = {
+            AssistantAdvancedSubPage(
+                assistant = assistant,
+                onUpdate = { onUpdate(it) }
+            )
+        },
+    )
+}
+
+@Composable
+internal fun AssistantDetailScaffold(
+    assistant: Assistant,
+    startRoute: String? = null,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    navController: NavHostController = rememberNavController(),
+    homeContent: @Composable (
+        onNavigateToProfile: () -> Unit,
+        onNavigateToModel: () -> Unit,
+        onNavigateToPrompts: () -> Unit,
+        onNavigateToContextManagement: () -> Unit,
+        onNavigateToTools: () -> Unit,
+        onNavigateToMemory: () -> Unit,
+        onNavigateToUI: () -> Unit,
+        onNavigateToAdvanced: () -> Unit,
+    ) -> Unit,
+    profileContent: @Composable () -> Unit,
+    modelContent: @Composable () -> Unit,
+    promptsContent: @Composable () -> Unit,
+    contextManagementContent: @Composable (
+        onNavigateToLorebooks: () -> Unit,
+        onNavigateToModels: () -> Unit,
+    ) -> Unit,
+    lorebooksContent: @Composable () -> Unit,
+    toolsContent: @Composable () -> Unit,
+    memoryContent: @Composable () -> Unit,
+    uiContent: @Composable () -> Unit,
+    advancedContent: @Composable () -> Unit,
+) {
+    val rootNavController = LocalNavController.current
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route
+
     // Auto-navigate to start route if specified (e.g., for deep linking to memory)
-    LaunchedEffect(startRoute) {
-        if (startRoute == AssistantDetailRoutes.MEMORY) {
+    var hasNavigatedToStartRoute by rememberSaveable(startRoute) { mutableStateOf(false) }
+    LaunchedEffect(startRoute, currentRoute) {
+        if (!hasNavigatedToStartRoute &&
+            startRoute == AssistantDetailRoutes.MEMORY &&
+            currentRoute == AssistantDetailRoutes.HOME
+        ) {
+            hasNavigatedToStartRoute = true
             navController.navigate(AssistantDetailRoutes.MEMORY) {
                 popUpTo(AssistantDetailRoutes.HOME) { inclusive = false }
             }
         }
-    }
-
-    fun onUpdate(assistant: Assistant) {
-        vm.update(assistant)
     }
 
     Scaffold(
@@ -128,16 +298,31 @@ fun AssistantDetailPage(
                         enter = fadeIn(),
                         exit = fadeOut(animationSpec = tween(0)) // Instant exit to avoid fade artifact
                     ) {
-                        Text(
-                            text = assistant.name.ifBlank {
+                        val titleRes = assistantDetailSubPageTitleRes(currentRoute)
+                        val titleText = if (titleRes != null) {
+                            stringResource(titleRes)
+                        } else {
+                            assistant.name.ifBlank {
                                 stringResource(R.string.assistant_page_default_assistant)
-                            },
+                            }
+                        }
+                        Text(
+                            text = titleText,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
                 navigationIcon = {
-                    BackButton()
+                    BackButton(
+                        onClick = {
+                            navigateBackFromAssistantDetail(
+                                currentRoute = currentRoute,
+                                nestedNavController = navController,
+                                rootNavController = rootNavController,
+                            )
+                        }
+                    )
                 },
             )
         },
@@ -174,119 +359,64 @@ fun AssistantDetailPage(
             }
         ) {
             composable(AssistantDetailRoutes.HOME) {
-                AssistantDetailHome(
-                    assistant = assistant,
-                    onNavigateToProfile = { navController.navigate(AssistantDetailRoutes.PROFILE) },
-                    onNavigateToModel = { navController.navigate(AssistantDetailRoutes.MODEL) },
-                    onNavigateToPrompts = { navController.navigate(AssistantDetailRoutes.PROMPTS) },
-                    onNavigateToContextManagement = { navController.navigate(AssistantDetailRoutes.CONTEXT_MANAGEMENT) },
-                    onNavigateToTools = { navController.navigate(AssistantDetailRoutes.TOOLS) },
-                    onNavigateToMemory = { navController.navigate(AssistantDetailRoutes.MEMORY) },
-                    onNavigateToUI = { navController.navigate(AssistantDetailRoutes.UI) },
-                    onNavigateToAdvanced = { navController.navigate(AssistantDetailRoutes.ADVANCED) }
+                homeContent(
+                    { navController.navigate(AssistantDetailRoutes.PROFILE) },
+                    { navController.navigate(AssistantDetailRoutes.MODEL) },
+                    { navController.navigate(AssistantDetailRoutes.PROMPTS) },
+                    { navController.navigate(AssistantDetailRoutes.CONTEXT_MANAGEMENT) },
+                    { navController.navigate(AssistantDetailRoutes.TOOLS) },
+                    { navController.navigate(AssistantDetailRoutes.MEMORY) },
+                    { navController.navigate(AssistantDetailRoutes.UI) },
+                    { navController.navigate(AssistantDetailRoutes.ADVANCED) },
                 )
             }
 
             // Profile (Identity, Tags, Appearance)
             composable(AssistantDetailRoutes.PROFILE) {
-                AssistantProfileSubPage(
-                    assistant = assistant,
-                    tags = tags,
-                    onUpdate = { onUpdate(it) },
-                    vm = vm
-                )
+                profileContent()
             }
 
             // Model (Chat model, parameters, reasoning)
             composable(AssistantDetailRoutes.MODEL) {
-                AssistantModelSubPage(
-                    assistant = assistant,
-                    providers = providers,
-                    onUpdate = { onUpdate(it) },
-                    onApplyBackgroundPromptToAll = { vm.applyBackgroundPromptToAll(it) },
-                    onApplyConsolidationPromptToAll = { vm.applyConsolidationPromptToAll(it) },
-                    onApplyMemorySummaryPromptToAll = { vm.applyMemorySummaryPromptToAll(it) },
-                    onApplyContextSummaryPromptToAll = { vm.applyContextSummaryPromptToAll(it) },
-                )
+                modelContent()
             }
 
             // Prompts
             composable(AssistantDetailRoutes.PROMPTS) {
-                AssistantPromptSubPage(
-                    assistant = assistant,
-                    onUpdate = { onUpdate(it) },
-                    vm = vm
-                )
+                promptsContent()
             }
 
             // Context Management
             composable(AssistantDetailRoutes.CONTEXT_MANAGEMENT) {
-                AssistantContextManagementSubPage(
-                    assistant = assistant,
-                    onUpdate = { onUpdate(it) },
-                    onNavigateToLorebooks = { navController.navigate(AssistantDetailRoutes.LOREBOOKS) },
-                    onNavigateToModels = { navController.navigate(AssistantDetailRoutes.MODEL) }
+                contextManagementContent(
+                    { navController.navigate(AssistantDetailRoutes.LOREBOOKS) },
+                    { navController.navigate(AssistantDetailRoutes.MODEL) },
                 )
             }
 
             // Lorebooks (nested under Context Management)
             composable(AssistantDetailRoutes.LOREBOOKS) {
-                AssistantLorebooksSubPage(
-                    assistant = assistant,
-                    onUpdate = { onUpdate(it) },
-                    vm = vm
-                )
+                lorebooksContent()
             }
 
             // Tools
             composable(AssistantDetailRoutes.TOOLS) {
-                AssistantToolsSubPage(
-                    assistant = assistant,
-                    onUpdate = { onUpdate(it) },
-                    vm = vm,
-                    mcpServerConfigs = mcpServerConfigs
-                )
+                toolsContent()
             }
 
             // Memory
             composable(AssistantDetailRoutes.MEMORY) {
-                val embeddingProgress by vm.embeddingProgress.collectAsStateWithLifecycle()
-                val estimatedMemoryCapacity by vm.estimatedMemoryCapacity.collectAsStateWithLifecycle()
-                val needsEmbeddingRegeneration by vm.needsEmbeddingRegeneration.collectAsStateWithLifecycle()
-                val retrievalResults by vm.retrievalResults.collectAsStateWithLifecycle()
-                AssistantMemorySettings(
-                    assistant = assistant,
-                    memoryStats = memoryStats,
-                    onUpdateAssistant = { assistant -> onUpdate(assistant) },
-                    onDeleteMemory = { memory -> vm.deleteMemory(memory) },
-                    onAddMemory = { memory -> vm.addMemory(memory) },
-                    onUpdateMemory = { memory -> vm.updateMemory(memory) },
-                    onRegenerateEmbeddings = { vm.regenerateEmbeddings() },
-                    embeddingProgress = embeddingProgress,
-                    onTestRetrieval = { query -> vm.testRetrieval(query) },
-                    retrievalResults = retrievalResults,
-                    assistantDetailVM = vm,
-                    estimatedMemoryCapacity = estimatedMemoryCapacity,
-                    needsEmbeddingRegeneration = needsEmbeddingRegeneration,
-                    initialMemoryTab = initialMemoryTab,
-                    scrollToMemoryId = scrollToMemoryId
-                )
+                memoryContent()
             }
 
             // UI Customization
             composable(AssistantDetailRoutes.UI) {
-                AssistantUISubPage(
-                    assistant = assistant,
-                    onUpdate = { onUpdate(it) }
-                )
+                uiContent()
             }
 
             // Advanced
             composable(AssistantDetailRoutes.ADVANCED) {
-                AssistantAdvancedSubPage(
-                    assistant = assistant,
-                    onUpdate = { onUpdate(it) }
-                )
+                advancedContent()
             }
         }
     }
