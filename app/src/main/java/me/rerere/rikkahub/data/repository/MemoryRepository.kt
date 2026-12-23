@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.ai.AIRequestSource
+import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
 import me.rerere.rikkahub.data.ai.rag.EmbeddingService
 import me.rerere.rikkahub.data.ai.rag.EmbeddingTimeoutPolicy
 import me.rerere.rikkahub.data.ai.rag.VectorEngine
@@ -118,6 +119,7 @@ class MemoryRepository internal constructor(
     private val appScope: AppScope,
     private val keywordTokenizer: MemoryKeywordTokenizer,
     private val memorySummaryRepository: MemorySummaryRepository? = null,
+    private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
 ) {
     constructor(
         memoryDAO: MemoryDAO,
@@ -661,7 +663,7 @@ class MemoryRepository internal constructor(
     /**
      * Load an existing embedding without issuing a network request.
      */
-    private suspend fun getExistingEmbedding(
+    internal suspend fun getExistingEmbedding(
         memoryId: Int,
         memoryType: Int,
         assistantId: String,
@@ -669,23 +671,48 @@ class MemoryRepository internal constructor(
         existingModelId: String? = null,
         // 非空表示调用方已批量查过嵌入缓存表；未命中时不再发单点查询
         preloadedCache: Map<Int, EmbeddingCacheEntity>? = null,
+        preloadedDecodedCache: Map<Int, VectorEngine.PreparedVector>? = null,
         modelId: String,
-    ): List<Float>? {
+    ): VectorEngine.PreparedVector? = withContext(Dispatchers.IO) {
+        val ramCached = if (preloadedDecodedCache != null) {
+            preloadedDecodedCache[memoryId]
+        } else {
+            decodedEmbeddingCache.get(memoryType, memoryId, modelId)
+        }
+        if (ramCached != null) return@withContext ramCached
+
         val cached = if (preloadedCache != null) {
             preloadedCache[memoryId]
         } else {
             embeddingCacheDAO.getEmbedding(memoryId, memoryType, modelId)
         }
         if (cached != null) {
-            val decoded = runCatching {
-                JsonInstant.decodeFromString<List<Float>>(cached.embedding)
-            }.getOrNull()
-            if (decoded != null) return decoded
+            val decoded = decodedEmbeddingCache.decodeAndPut(
+                memoryType = memoryType,
+                memoryId = memoryId,
+                modelId = modelId,
+                rawJson = cached.embedding,
+            )
+            if (decoded != null) return@withContext decoded
         }
 
         if (existingEmbedding != null && existingModelId == modelId) {
-            return try {
-                val emb = JsonInstant.decodeFromString<List<Float>>(existingEmbedding)
+            return@withContext try {
+                val emb = decodedEmbeddingCache.decodeAndPut(
+                    memoryType = memoryType,
+                    memoryId = memoryId,
+                    modelId = modelId,
+                    rawJson = existingEmbedding,
+                )
+                if (emb == null) {
+                    scheduleEmbeddingBackfillIfNeeded(
+                        assistantId = assistantId,
+                        includeCore = memoryType == MemoryType.CORE,
+                        includeEpisodes = memoryType == MemoryType.EPISODIC,
+                        force = true,
+                    )
+                    return@withContext null
+                }
                 embeddingCacheDAO.insertEmbedding(
                     EmbeddingCacheEntity(
                         memoryId = memoryId,
@@ -706,7 +733,7 @@ class MemoryRepository internal constructor(
                 null
             }
         }
-        return null
+        null
     }
 
     /**
@@ -739,9 +766,11 @@ class MemoryRepository internal constructor(
         chatEpisodeDAO.deleteEpisodesOfAssistant(assistantId)
         if (memoryIds.isNotEmpty()) {
             memoryIds.chunked(500).forEach { ids -> embeddingCacheDAO.deleteByMemoryIds(MemoryType.CORE, ids) }
+            decodedEmbeddingCache.evictByMemoryIds(MemoryType.CORE, memoryIds)
         }
         if (episodeIds.isNotEmpty()) {
             episodeIds.chunked(500).forEach { ids -> embeddingCacheDAO.deleteByMemoryIds(MemoryType.EPISODIC, ids) }
+            decodedEmbeddingCache.evictByMemoryIds(MemoryType.EPISODIC, episodeIds)
         }
         memoryIds.forEach { id ->
             memorySummaryRepository?.recordChange(
@@ -777,6 +806,7 @@ class MemoryRepository internal constructor(
 
         if (contentChanged) {
             embeddingCacheDAO.deleteByMemoryId(id, MemoryType.CORE)
+            decodedEmbeddingCache.evictByMemoryId(MemoryType.CORE, id)
             if (generateEmbedding) {
                 scheduleEmbeddingBackfillIfNeeded(
                     assistantId = memory.assistantId,
@@ -827,6 +857,7 @@ class MemoryRepository internal constructor(
         if (contentChanged) {
             // Invalidate cache
             embeddingCacheDAO.deleteByMemoryId(id, MemoryType.CORE)
+            decodedEmbeddingCache.evictByMemoryId(MemoryType.CORE, id)
         }
         if (contentChanged && generateEmbedding) {
             scheduleEmbeddingBackfillIfNeeded(
@@ -877,6 +908,7 @@ class MemoryRepository internal constructor(
 
         // Invalidate cache
         embeddingCacheDAO.deleteByMemoryId(id, MemoryType.EPISODIC)
+        decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, id)
         if (generateEmbedding) {
             scheduleEmbeddingBackfillIfNeeded(
                 assistantId = episode.assistantId,
@@ -969,6 +1001,7 @@ class MemoryRepository internal constructor(
                     embedding = JsonInstant.encodeToString(embedding)
                 )
              )
+             decodedEmbeddingCache.put(MemoryType.CORE, id.toInt(), embeddingResult.modelId, embedding)
         } else if (generateEmbedding) {
             scheduleEmbeddingBackfillIfNeeded(
                 assistantId = assistantId,
@@ -992,6 +1025,7 @@ class MemoryRepository internal constructor(
         val memory = memoryDAO.getMemoryById(id) ?: return
         memoryDAO.deleteMemory(id)
         embeddingCacheDAO.deleteByMemoryId(id, MemoryType.CORE)
+        decodedEmbeddingCache.evictByMemoryId(MemoryType.CORE, id)
         memorySummaryRepository?.recordChange(
             memory.assistantId,
             MemoryType.CORE,
@@ -1008,6 +1042,7 @@ class MemoryRepository internal constructor(
         val episode = chatEpisodeDAO.getEpisodeById(id) ?: return
         chatEpisodeDAO.deleteEpisode(id)
         embeddingCacheDAO.deleteByMemoryId(id, MemoryType.EPISODIC)
+        decodedEmbeddingCache.evictByMemoryId(MemoryType.EPISODIC, id)
         memorySummaryRepository?.recordChange(
             episode.assistantId,
             MemoryType.EPISODIC,
@@ -1051,6 +1086,8 @@ class MemoryRepository internal constructor(
                 scheduleAutomatically = false,
             )
         }
+
+        decodedEmbeddingCache.evictByMemoryIds(MemoryType.EPISODIC, episodeIds)
 
         for (assistantId in episodeIdsByAssistant.keys) {
             invalidateKeywordMemoryCache(assistantId)
@@ -1169,25 +1206,55 @@ class MemoryRepository internal constructor(
         val limitInt = limit.coerceAtLeast(0)
 
         // Get both core memories and episodes
-        val memories = if (includeCore) memoryDAO.getMemoriesInRetrievalScope(
-            assistantId, projectId, readExternal
-        ) else emptyList()
-        val episodes = if (includeEpisodes) chatEpisodeDAO.getEpisodesInRetrievalScope(
-            assistantId, projectId, readExternal
-        ) else emptyList()
+        val (memories, episodes, embeddingModelId) = withContext(Dispatchers.IO) {
+            val loadedMemories = if (includeCore) memoryDAO.getMemoriesInRetrievalScope(
+                assistantId, projectId, readExternal
+            ) else emptyList()
+            val loadedEpisodes = if (includeEpisodes) chatEpisodeDAO.getEpisodesInRetrievalScope(
+                assistantId, projectId, readExternal
+            ) else emptyList()
+            val modelId = embeddingService.getEmbeddingModelId(assistantId)
+            Triple(loadedMemories, loadedEpisodes, modelId)
+        }
+
+        val preparedQuery = VectorEngine.prepare(queryEmbedding)
 
         // 批量预取嵌入缓存：此前每条记忆各发一次单点查询（N+1），记忆多时发消息前会明显停顿。
-        // 按块「预取 + 打分」以约束缓存副本的额外驻留（每行携带十几 KB 向量 JSON）；
-        // 注意上方实体列表本身仍是整表加载（既有行为），检索峰值内存的主导项不在此处
-        val embeddingModelId = embeddingService.getEmbeddingModelId(assistantId)
-
-        val scoredCore = memories.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { memoryChunk ->
-            val cachedMemoryEmbeddings =
-                batchLoadEmbeddingCache(memoryChunk.map { it.id }, MemoryType.CORE, embeddingModelId)
-            memoryChunk.mapNotNull { memory ->
-                currentCoroutineContext().ensureActive()
-                if (memory.pinned) {
-                    val score = try {
+        // 优先命中内存解码向量缓存，仅对未命中的 ID 访问 SQLite 嵌入缓存表并按块预取。
+        val (scoredCore, scoredEpisodes) = withContext(Dispatchers.IO) {
+            val core = memories.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { memoryChunk ->
+                val chunkIds = memoryChunk.map { it.id }
+                val decodedMemoryEmbeddings =
+                    decodedEmbeddingCache.getBatch(MemoryType.CORE, chunkIds, embeddingModelId)
+                val uncachedIds = chunkIds.filterNot { it in decodedMemoryEmbeddings }
+                val cachedMemoryEmbeddings =
+                    batchLoadEmbeddingCache(uncachedIds, MemoryType.CORE, embeddingModelId)
+                memoryChunk.mapNotNull { memory ->
+                    currentCoroutineContext().ensureActive()
+                    if (memory.pinned) {
+                        val score = try {
+                            val embedding = getExistingEmbedding(
+                                memoryId = memory.id,
+                                memoryType = MemoryType.CORE,
+                                assistantId = assistantId,
+                                existingEmbedding = memory.embedding,
+                                existingModelId = memory.embeddingModelId,
+                                preloadedCache = cachedMemoryEmbeddings,
+                                preloadedDecodedCache = decodedMemoryEmbeddings,
+                                modelId = embeddingModelId,
+                            )
+                            if (embedding != null) {
+                                val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
+                                similarity * 1.05f
+                            } else {
+                                1f
+                            }
+                        } catch (error: Throwable) {
+                            if (error is CancellationException) throw error
+                            1f
+                        }
+                        ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = true)
+                    } else {
                         val embedding = getExistingEmbedding(
                             memoryId = memory.id,
                             memoryType = MemoryType.CORE,
@@ -1195,71 +1262,59 @@ class MemoryRepository internal constructor(
                             existingEmbedding = memory.embedding,
                             existingModelId = memory.embeddingModelId,
                             preloadedCache = cachedMemoryEmbeddings,
+                            preloadedDecodedCache = decodedMemoryEmbeddings,
                             modelId = embeddingModelId,
-                        )
-                        if (embedding != null) {
-                            val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
-                            similarity * 1.05f
+                        ) ?: return@mapNotNull null
+
+                        val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
+                        val score = similarity * 1.05f
+                        if (score >= similarityThreshold) {
+                            ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = false)
                         } else {
-                            1f
+                            null
                         }
-                    } catch (error: Throwable) {
-                        if (error is CancellationException) throw error
-                        1f
                     }
-                    ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = true)
-                } else {
+                }
+            }
+
+            val ep = episodes.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { episodeChunk ->
+                val chunkIds = episodeChunk.map { it.id }
+                val decodedEpisodeEmbeddings =
+                    decodedEmbeddingCache.getBatch(MemoryType.EPISODIC, chunkIds, embeddingModelId)
+                val uncachedIds = chunkIds.filterNot { it in decodedEpisodeEmbeddings }
+                val cachedEpisodeEmbeddings =
+                    batchLoadEmbeddingCache(uncachedIds, MemoryType.EPISODIC, embeddingModelId)
+                episodeChunk.mapNotNull { episode ->
+                    currentCoroutineContext().ensureActive()
                     val embedding = getExistingEmbedding(
-                        memoryId = memory.id,
-                        memoryType = MemoryType.CORE,
+                        memoryId = episode.id,
+                        memoryType = MemoryType.EPISODIC,
                         assistantId = assistantId,
-                        existingEmbedding = memory.embedding,
-                        existingModelId = memory.embeddingModelId,
-                        preloadedCache = cachedMemoryEmbeddings,
+                        existingEmbedding = episode.embedding,
+                        existingModelId = episode.embeddingModelId,
+                        preloadedCache = cachedEpisodeEmbeddings,
+                        preloadedDecodedCache = decodedEpisodeEmbeddings,
                         modelId = embeddingModelId,
                     ) ?: return@mapNotNull null
 
-                    val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
-                    val score = similarity * 1.05f
+                    val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
+
+                    // Calculate Recency Score (7 days half-life)
+                    val ageInMillis = System.currentTimeMillis() - episode.startTime
+                    val ageInDays = ageInMillis / (1000.0 * 60 * 60 * 24)
+                    val recency = (1.0 / (1.0 + (ageInDays / 7.0))).toFloat()
+
+                    val score = (similarity * 0.7f) + (recency * 0.3f)
+
                     if (score >= similarityThreshold) {
-                        ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = false)
+                        ScoredCandidate(item = episode, score = score, isMemory = false, isPinned = false)
                     } else {
                         null
                     }
                 }
             }
-        }
 
-        val scoredEpisodes = episodes.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { episodeChunk ->
-            val cachedEpisodeEmbeddings =
-                batchLoadEmbeddingCache(episodeChunk.map { it.id }, MemoryType.EPISODIC, embeddingModelId)
-            episodeChunk.mapNotNull { episode ->
-                currentCoroutineContext().ensureActive()
-                val embedding = getExistingEmbedding(
-                    memoryId = episode.id,
-                    memoryType = MemoryType.EPISODIC,
-                    assistantId = assistantId,
-                    existingEmbedding = episode.embedding,
-                    existingModelId = episode.embeddingModelId,
-                    preloadedCache = cachedEpisodeEmbeddings,
-                    modelId = embeddingModelId,
-                ) ?: return@mapNotNull null
-
-                val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
-
-                // Calculate Recency Score (7 days half-life)
-                val ageInMillis = System.currentTimeMillis() - episode.startTime
-                val ageInDays = ageInMillis / (1000.0 * 60 * 60 * 24)
-                val recency = (1.0 / (1.0 + (ageInDays / 7.0))).toFloat()
-
-                val score = (similarity * 0.7f) + (recency * 0.3f)
-
-                if (score >= similarityThreshold) {
-                    ScoredCandidate(item = episode, score = score, isMemory = false, isPinned = false)
-                } else {
-                    null
-                }
-            }
+            core to ep
         }
 
         fun ScoredCandidate.timestampForSort(): Long = if (isMemory) {
@@ -1418,21 +1473,50 @@ class MemoryRepository internal constructor(
         val limitInt = limit.coerceAtLeast(0)
 
         // Get both core memories and episodes
-        val memories = if (includeCore) memoryDAO.getMemoriesOfAssistant(assistantId) else emptyList()
-        val episodes = if (includeEpisodes) chatEpisodeDAO.getEpisodesOfAssistant(assistantId) else emptyList()
+        val (memories, episodes, embeddingModelId) = withContext(Dispatchers.IO) {
+            val loadedMemories = if (includeCore) memoryDAO.getMemoriesOfAssistant(assistantId) else emptyList()
+            val loadedEpisodes = if (includeEpisodes) chatEpisodeDAO.getEpisodesOfAssistant(assistantId) else emptyList()
+            val modelId = embeddingService.getEmbeddingModelId(assistantId)
+            Triple(loadedMemories, loadedEpisodes, modelId)
+        }
 
-        // 批量预取嵌入缓存：此前每条记忆各发一次单点查询（N+1），记忆多时发消息前会明显停顿。
-        // 按块「预取 + 打分」以约束缓存副本的额外驻留（每行携带十几 KB 向量 JSON）；
-        // 注意上方实体列表本身仍是整表加载（既有行为），检索峰值内存的主导项不在此处
-        val embeddingModelId = embeddingService.getEmbeddingModelId(assistantId)
+        val preparedQuery = VectorEngine.prepare(queryEmbedding)
 
-        val scoredCore = memories.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { memoryChunk ->
-            val cachedMemoryEmbeddings =
-                batchLoadEmbeddingCache(memoryChunk.map { it.id }, MemoryType.CORE, embeddingModelId)
-            memoryChunk.mapNotNull { memory ->
-                currentCoroutineContext().ensureActive()
-                if (memory.pinned) {
-                    val score = try {
+        // 批量预取嵌入缓存：优先命中内存解码向量缓存，仅对未命中的 ID 访问 SQLite 嵌入缓存表并按块预取。
+        val (scoredCore, scoredEpisodes) = withContext(Dispatchers.IO) {
+            val core = memories.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { memoryChunk ->
+                val chunkIds = memoryChunk.map { it.id }
+                val decodedMemoryEmbeddings =
+                    decodedEmbeddingCache.getBatch(MemoryType.CORE, chunkIds, embeddingModelId)
+                val uncachedIds = chunkIds.filterNot { it in decodedMemoryEmbeddings }
+                val cachedMemoryEmbeddings =
+                    batchLoadEmbeddingCache(uncachedIds, MemoryType.CORE, embeddingModelId)
+                memoryChunk.mapNotNull { memory ->
+                    currentCoroutineContext().ensureActive()
+                    if (memory.pinned) {
+                        val score = try {
+                            val embedding = getExistingEmbedding(
+                                memoryId = memory.id,
+                                memoryType = MemoryType.CORE,
+                                assistantId = assistantId,
+                                existingEmbedding = memory.embedding,
+                                existingModelId = memory.embeddingModelId,
+                                preloadedCache = cachedMemoryEmbeddings,
+                                preloadedDecodedCache = decodedMemoryEmbeddings,
+                                modelId = embeddingModelId,
+                            )
+                            if (embedding != null) {
+                                val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
+                                similarity * 1.05f
+                            } else {
+                                1f
+                            }
+                        } catch (error: Throwable) {
+                            if (error is CancellationException) throw error
+                            1f
+                        }
+                        ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = true)
+                    } else {
                         val embedding = getExistingEmbedding(
                             memoryId = memory.id,
                             memoryType = MemoryType.CORE,
@@ -1440,71 +1524,59 @@ class MemoryRepository internal constructor(
                             existingEmbedding = memory.embedding,
                             existingModelId = memory.embeddingModelId,
                             preloadedCache = cachedMemoryEmbeddings,
+                            preloadedDecodedCache = decodedMemoryEmbeddings,
                             modelId = embeddingModelId,
-                        )
-                        if (embedding != null) {
-                            val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
-                            similarity * 1.05f
+                        ) ?: return@mapNotNull null
+
+                        val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
+                        val score = similarity * 1.05f
+                        if (score >= similarityThreshold) {
+                            ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = false)
                         } else {
-                            1f
+                            null
                         }
-                    } catch (error: Throwable) {
-                        if (error is CancellationException) throw error
-                        1f
                     }
-                    ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = true)
-                } else {
+                }
+            }
+
+            val ep = episodes.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { episodeChunk ->
+                val chunkIds = episodeChunk.map { it.id }
+                val decodedEpisodeEmbeddings =
+                    decodedEmbeddingCache.getBatch(MemoryType.EPISODIC, chunkIds, embeddingModelId)
+                val uncachedIds = chunkIds.filterNot { it in decodedEpisodeEmbeddings }
+                val cachedEpisodeEmbeddings =
+                    batchLoadEmbeddingCache(uncachedIds, MemoryType.EPISODIC, embeddingModelId)
+                episodeChunk.mapNotNull { episode ->
+                    currentCoroutineContext().ensureActive()
                     val embedding = getExistingEmbedding(
-                        memoryId = memory.id,
-                        memoryType = MemoryType.CORE,
+                        memoryId = episode.id,
+                        memoryType = MemoryType.EPISODIC,
                         assistantId = assistantId,
-                        existingEmbedding = memory.embedding,
-                        existingModelId = memory.embeddingModelId,
-                        preloadedCache = cachedMemoryEmbeddings,
+                        existingEmbedding = episode.embedding,
+                        existingModelId = episode.embeddingModelId,
+                        preloadedCache = cachedEpisodeEmbeddings,
+                        preloadedDecodedCache = decodedEpisodeEmbeddings,
                         modelId = embeddingModelId,
                     ) ?: return@mapNotNull null
 
-                    val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
-                    val score = similarity * 1.05f
+                    val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
+
+                    // Calculate Recency Score (7 days half-life)
+                    val ageInMillis = System.currentTimeMillis() - episode.startTime
+                    val ageInDays = ageInMillis / (1000.0 * 60 * 60 * 24)
+                    val recency = (1.0 / (1.0 + (ageInDays / 7.0))).toFloat()
+
+                    val score = (similarity * 0.7f) + (recency * 0.3f)
+
                     if (score >= similarityThreshold) {
-                        ScoredCandidate(item = memory, score = score, isMemory = true, isPinned = false)
+                        ScoredCandidate(item = episode, score = score, isMemory = false, isPinned = false)
                     } else {
                         null
                     }
                 }
             }
-        }
 
-        val scoredEpisodes = episodes.chunked(EMBEDDING_SCORING_CHUNK_SIZE).flatMap { episodeChunk ->
-            val cachedEpisodeEmbeddings =
-                batchLoadEmbeddingCache(episodeChunk.map { it.id }, MemoryType.EPISODIC, embeddingModelId)
-            episodeChunk.mapNotNull { episode ->
-                currentCoroutineContext().ensureActive()
-                val embedding = getExistingEmbedding(
-                    memoryId = episode.id,
-                    memoryType = MemoryType.EPISODIC,
-                    assistantId = assistantId,
-                    existingEmbedding = episode.embedding,
-                    existingModelId = episode.embeddingModelId,
-                    preloadedCache = cachedEpisodeEmbeddings,
-                    modelId = embeddingModelId,
-                ) ?: return@mapNotNull null
-
-                val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
-
-                // Calculate Recency Score (7 days half-life)
-                val ageInMillis = System.currentTimeMillis() - episode.startTime
-                val ageInDays = ageInMillis / (1000.0 * 60 * 60 * 24)
-                val recency = (1.0 / (1.0 + (ageInDays / 7.0))).toFloat()
-
-                val score = (similarity * 0.7f) + (recency * 0.3f)
-
-                if (score >= similarityThreshold) {
-                    ScoredCandidate(item = episode, score = score, isMemory = false, isPinned = false)
-                } else {
-                    null
-                }
-            }
+            core to ep
         }
 
         val pinnedCandidates = scoredCore.filter { it.isPinned }
@@ -1663,6 +1735,7 @@ class MemoryRepository internal constructor(
                         embedding = embeddingJson
                     )
                 )
+                decodedEmbeddingCache.put(MemoryType.CORE, memory.id, currentModelId, embedding)
                 successCount++
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -1692,6 +1765,7 @@ class MemoryRepository internal constructor(
                         embedding = embeddingJson
                     )
                 )
+                decodedEmbeddingCache.put(MemoryType.EPISODIC, episode.id, currentModelId, embedding)
                 successCount++
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -1770,7 +1844,10 @@ class MemoryRepository internal constructor(
                     modelId = modelId,
                 )
             }.onSuccess { persisted ->
-                if (persisted) successCount++
+                if (persisted) {
+                    decodedEmbeddingCache.put(target.memoryType, target.id, modelId, embedding)
+                    successCount++
+                }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
                 failureCount++

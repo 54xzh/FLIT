@@ -16,6 +16,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.AIRequestSource
+import me.rerere.rikkahub.data.ai.rag.DecodedEmbeddingCache
 import me.rerere.rikkahub.data.ai.rag.EmbeddingService
 import me.rerere.rikkahub.data.ai.rag.EmbeddingTimeoutPolicy
 import me.rerere.rikkahub.data.ai.rag.VectorEngine
@@ -36,6 +37,7 @@ class ToolResultArchiveRepository(
     private val embeddingService: EmbeddingService,
     private val embeddingCacheDAO: EmbeddingCacheDAO,
     private val appScope: AppScope,
+    private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
 ) {
     private companion object {
         const val TAG = "ToolResultArchiveRepo"
@@ -323,6 +325,7 @@ class ToolResultArchiveRepository(
                         embedding = embeddingJson,
                     )
                 )
+                decodedEmbeddingCache.put(MemoryType.TOOL_RESULT_CHUNK, chunk.id, result.modelId, embedding)
             }
         }
     }
@@ -551,9 +554,11 @@ class ToolResultArchiveRepository(
             return@withContext emptyList()
         }
 
+        val preparedQuery = VectorEngine.prepare(queryEmbedding)
+
         val scored = candidates.mapNotNull { entity ->
             val embedding = getOrCreateEmbedding(entity, assistantId) ?: return@mapNotNull null
-            val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
+            val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
             if (similarity >= similarityThreshold) entity to similarity else null
         }.sortedByDescending { it.second }
             .take(limit)
@@ -593,6 +598,7 @@ class ToolResultArchiveRepository(
             )
         }.getOrNull() ?: return@withContext emptyList()
 
+        val preparedQuery = VectorEngine.prepare(queryEmbedding)
         val embeddingModelId = embeddingService.getEmbeddingModelId(assistantId)
 
         val scored = mutableListOf<Pair<ToolResultArchiveChunkEntity, Float>>()
@@ -604,10 +610,14 @@ class ToolResultArchiveRepository(
                 !it.embedding.isNullOrBlank() && it.embeddingModelId == embeddingModelId
             }
             ready.forEach { chunk ->
-                val embedding = runCatching {
-                    JsonInstant.decodeFromString<List<Float>>(chunk.embedding ?: "")
-                }.getOrNull() ?: return@forEach
-                val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
+                val rawEmbedding = chunk.embedding ?: return@forEach
+                val embedding = decodedEmbeddingCache.getOrDecode(
+                    memoryType = MemoryType.TOOL_RESULT_CHUNK,
+                    memoryId = chunk.id,
+                    modelId = embeddingModelId,
+                    rawJson = rawEmbedding,
+                ) ?: return@forEach
+                val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
                 scored.add(chunk to similarity)
             }
         }
@@ -616,7 +626,7 @@ class ToolResultArchiveRepository(
             val additional = retrieveChunksByToolLevelPreselection(
                 conversationId = conversationId,
                 assistantId = assistantId,
-                queryEmbedding = queryEmbedding,
+                preparedQuery = preparedQuery,
                 maxUserTurnIndexExclusive = maxUserTurnIndexExclusive,
                 limit = limit,
                 similarityThreshold = similarityThreshold,
@@ -644,7 +654,7 @@ class ToolResultArchiveRepository(
     private suspend fun retrieveChunksByToolLevelPreselection(
         conversationId: String,
         assistantId: String,
-        queryEmbedding: List<Float>,
+        preparedQuery: VectorEngine.PreparedVector,
         maxUserTurnIndexExclusive: Int,
         limit: Int,
         similarityThreshold: Float,
@@ -667,7 +677,7 @@ class ToolResultArchiveRepository(
             .take(80)
             .forEach { entity ->
                 val embedding = getOrCreateEmbedding(entity, assistantId) ?: return@forEach
-                val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
+                val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
                 scoredTools.add(entity to similarity)
             }
         scoredTools.sortByDescending { it.second }
@@ -731,7 +741,7 @@ class ToolResultArchiveRepository(
 
         val scoredChunks = chunkEmbeddings
             .map { (chunk, embedding) ->
-                val similarity = VectorEngine.cosineSimilarity(queryEmbedding, embedding)
+                val similarity = VectorEngine.cosineSimilarity(preparedQuery, embedding)
                 chunk to similarity
             }
             .sortedByDescending { it.second }
@@ -746,22 +756,32 @@ class ToolResultArchiveRepository(
     private suspend fun getOrCreateEmbedding(
         entity: ToolResultArchiveEntity,
         assistantId: String,
-    ): List<Float>? {
+    ): VectorEngine.PreparedVector? {
         val modelId = embeddingService.getEmbeddingModelId(assistantId)
 
-        // Check cache first
+        // Check in-memory decoded vector cache first
+        decodedEmbeddingCache.get(MemoryType.TOOL_RESULT, entity.id, modelId)?.let { return it }
+
+        // Check persistent cache
         val cached = embeddingCacheDAO.getEmbedding(entity.id, MemoryType.TOOL_RESULT, modelId)
         if (cached != null) {
-            return runCatching {
-                JsonInstant.decodeFromString<List<Float>>(cached.embedding)
-            }.getOrNull()
+            val decoded = decodedEmbeddingCache.decodeAndPut(
+                memoryType = MemoryType.TOOL_RESULT,
+                memoryId = entity.id,
+                modelId = modelId,
+                rawJson = cached.embedding,
+            )
+            if (decoded != null) return decoded
         }
 
         // Check existing embedding in entity (fallback)
         if (!entity.embedding.isNullOrBlank() && entity.embeddingModelId == modelId) {
-            val decoded = runCatching {
-                JsonInstant.decodeFromString<List<Float>>(entity.embedding)
-            }.getOrNull()
+            val decoded = decodedEmbeddingCache.decodeAndPut(
+                memoryType = MemoryType.TOOL_RESULT,
+                memoryId = entity.id,
+                modelId = modelId,
+                rawJson = entity.embedding,
+            )
             if (decoded != null) {
                 embeddingCacheDAO.insertEmbedding(
                     EmbeddingCacheEntity(
@@ -794,25 +814,29 @@ class ToolResultArchiveRepository(
                 embedding = embeddingJson,
             )
         )
-        return embedding
+        return decodedEmbeddingCache.put(MemoryType.TOOL_RESULT, entity.id, modelId, embedding)
     }
 
     private suspend fun getOrCreateChunkEmbeddings(
         chunks: List<ToolResultArchiveChunkEntity>,
         assistantId: String,
-    ): List<Pair<ToolResultArchiveChunkEntity, List<Float>>> = withContext(Dispatchers.IO) {
+    ): List<Pair<ToolResultArchiveChunkEntity, VectorEngine.PreparedVector>> = withContext(Dispatchers.IO) {
         if (chunks.isEmpty()) return@withContext emptyList()
         val modelId = embeddingService.getEmbeddingModelId(assistantId)
 
-        val results = mutableListOf<Pair<ToolResultArchiveChunkEntity, List<Float>>>()
+        val results = mutableListOf<Pair<ToolResultArchiveChunkEntity, VectorEngine.PreparedVector>>()
         val (ready, needsEmbedding) = chunks.partition { chunk ->
             !chunk.embedding.isNullOrBlank() && chunk.embeddingModelId == modelId
         }
 
         ready.forEach { chunk ->
-            val embedding = runCatching {
-                JsonInstant.decodeFromString<List<Float>>(chunk.embedding ?: "")
-            }.getOrNull() ?: return@forEach
+            val rawEmbedding = chunk.embedding ?: return@forEach
+            val embedding = decodedEmbeddingCache.getOrDecode(
+                memoryType = MemoryType.TOOL_RESULT_CHUNK,
+                memoryId = chunk.id,
+                modelId = modelId,
+                rawJson = rawEmbedding,
+            ) ?: return@forEach
             results.add(chunk to embedding)
         }
 
@@ -844,7 +868,13 @@ class ToolResultArchiveRepository(
                         embedding = embeddingJson,
                     )
                 )
-                results.add(chunk.copy(embedding = embeddingJson, embeddingModelId = embeddingResult.modelId) to embedding)
+                val prepared = decodedEmbeddingCache.put(
+                    memoryType = MemoryType.TOOL_RESULT_CHUNK,
+                    memoryId = chunk.id,
+                    modelId = embeddingResult.modelId,
+                    values = embedding,
+                )
+                results.add(chunk.copy(embedding = embeddingJson, embeddingModelId = embeddingResult.modelId) to prepared)
             }
         }
 
