@@ -400,22 +400,22 @@ class MemoryRepository internal constructor(
         assistantId: String,
         projectId: String?,
         readExternal: Boolean,
-    ): List<AssistantMemory> = memoryDAO.getMemoriesInRetrievalScope(
+    ): List<AssistantMemory> = memoryDAO.getPinnedMemoriesInRetrievalScope(
         assistantId = assistantId,
         projectId = projectId,
         readExternal = readExternal,
-    ).asSequence().filter { it.pinned }.map { memory ->
+    ).map { memory ->
         AssistantMemory(
             id = memory.id,
             content = memory.content,
             type = memory.type,
-            hasEmbedding = memory.embedding != null,
+            hasEmbedding = memory.hasEmbedding,
             embeddingModelId = memory.embeddingModelId,
             timestamp = memory.createdAt,
             pinned = true,
             projectId = memory.projectId,
         )
-    }.toList()
+    }
 
     suspend fun getCoreMemoryById(id: Int): AssistantMemory? {
         val memory = memoryDAO.getMemoryById(id) ?: return null

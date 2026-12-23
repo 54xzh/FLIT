@@ -36,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -781,37 +782,6 @@ class ChatService(
             }
         } catch (_: TimeoutCancellationException) {
             emptyList()
-        }
-    }
-
-    private fun filterMemoriesForRagOptions(
-        memories: List<AssistantMemory>,
-        includeCore: Boolean,
-        includeEpisodes: Boolean,
-    ): List<AssistantMemory> {
-        if (includeCore && includeEpisodes) return memories
-        return memories.filter { memory ->
-            when (memory.type) {
-                0 -> includeCore // CORE
-                1 -> includeEpisodes // EPISODIC
-                else -> true
-            }
-        }
-    }
-
-    private fun combineRetrievedMemories(
-        pinned: List<AssistantMemory>,
-        retrieved: List<AssistantMemory>,
-        mode: MemoryRetrievalMode,
-    ): List<AssistantMemory> {
-        val byIdentity = (pinned + retrieved).distinctBy { "${it.type}:${it.id}" }
-        if (mode != MemoryRetrievalMode.HYBRID) return byIdentity
-        return byIdentity.distinctBy { memory ->
-            memory.content
-                .trim()
-                .lowercase()
-                .replace(Regex("\\s+"), " ")
-                .ifBlank { "${memory.type}:${memory.id}" }
         }
     }
 
@@ -2858,95 +2828,65 @@ class ChatService(
                         val limit = assistant.ragLimit.coerceIn(0, 50)
                         val retrievalTimeoutMs = settings.getEmbeddingRetrievalTimeoutMillis()
                         val retrievalStartedAt = SystemClock.elapsedRealtime()
-                        val pinnedMemories = if (retrievalMode.requiresEmbedding) {
-                            loadPinnedMemoriesWithinRetrievalTimeout(
-                                assistantId = assistantId,
-                                includeCore = assistant.ragIncludeCore,
-                                startedAt = retrievalStartedAt,
-                                totalTimeoutMillis = retrievalTimeoutMs,
-                                projectId = currentProject?.id?.toString(),
-                                readExternal = currentProject?.readExternalMemory ?: true,
-                            )
-                        } else {
-                            emptyList()
-                        }
+                        val projectId = currentProject?.id?.toString()
+                        val readExternal = currentProject?.readExternalMemory ?: true
                         val canUseLastTurnMemory = settings.displaySetting.useLastTurnMemoryOnSkip
                         val lastTurnMemories = lastInjectedMemoriesByConversationAndAssistant[memoryCacheKey]
-                        if (retrievalMode.requiresEmbedding && reuseLastRagMemories && lastTurnMemories != null) {
-                            // Recent retry: reuse dynamic results while loading pinned memories again.
-                            val filteredReuse = filterMemoriesForRagOptions(
-                                memories = lastTurnMemories,
-                                includeCore = assistant.ragIncludeCore,
-                                includeEpisodes = assistant.ragIncludeEpisodes,
-                            )
-                            val resolved = combineRetrievedMemories(
-                                pinned = pinnedMemories,
-                                retrieved = filteredReuse,
-                                mode = retrievalMode,
-                            )
-                            if (settings.enableRagLogging) {
-                                Log.d("MemoryRetrieval", "Reuse last memories on regenerate (${resolved.size})")
-                            }
-                            resolved
-                        } else {
-                            if (settings.enableRagLogging) {
-                                Log.d("MemoryRetrieval", "Query: $lastUserMessage")
-                            }
-
-                            val result = memoryRetrievalService.retrieve(
-                                MemoryRetrievalRequest(
+                        val turnResult = resolveDynamicTurnMemories(
+                            mode = retrievalMode,
+                            includeCore = assistant.ragIncludeCore,
+                            includeEpisodes = assistant.ragIncludeEpisodes,
+                            reuseLastRagMemories = reuseLastRagMemories,
+                            canUseLastTurnMemory = canUseLastTurnMemory,
+                            lastTurnMemories = lastTurnMemories,
+                            loadPinned = {
+                                loadPinnedMemoriesWithinRetrievalTimeout(
                                     assistantId = assistantId,
-                                    mode = retrievalMode,
-                                    query = lastUserMessage,
-                                    limit = limit,
-                                    similarityThreshold = assistant.ragSimilarityThreshold,
                                     includeCore = assistant.ragIncludeCore,
-                                    includeEpisodes = assistant.ragIncludeEpisodes,
-                                    timeoutMillis = remainingRetrievalTimeoutMillis(
-                                        retrievalStartedAt,
-                                        retrievalTimeoutMs,
-                                    ),
-                                    includePinnedOnFailure = false,
-                                    projectId = currentProject?.id?.toString(),
-                                    readExternal = currentProject?.readExternalMemory ?: true,
+                                    startedAt = retrievalStartedAt,
+                                    totalTimeoutMillis = retrievalTimeoutMs,
+                                    projectId = projectId,
+                                    readExternal = readExternal,
                                 )
-                            )
-                            val retrievalFailed = result.outcome == MemoryRetrievalOutcome.FAILED
-                            val resolved = if (retrievalFailed && retrievalMode.requiresEmbedding) {
-                                val fallback = if (canUseLastTurnMemory) lastTurnMemories else null
-                                val filteredFallback = fallback?.let {
-                                    filterMemoriesForRagOptions(
-                                        memories = it,
+                            },
+                            retrieve = {
+                                if (settings.enableRagLogging) {
+                                    Log.d("MemoryRetrieval", "Query: $lastUserMessage")
+                                }
+                                memoryRetrievalService.retrieve(
+                                    MemoryRetrievalRequest(
+                                        assistantId = assistantId,
+                                        mode = retrievalMode,
+                                        query = lastUserMessage,
+                                        limit = limit,
+                                        similarityThreshold = assistant.ragSimilarityThreshold,
                                         includeCore = assistant.ragIncludeCore,
                                         includeEpisodes = assistant.ragIncludeEpisodes,
+                                        timeoutMillis = remainingRetrievalTimeoutMillis(
+                                            retrievalStartedAt,
+                                            retrievalTimeoutMs,
+                                        ),
+                                        includePinnedOnFailure = false,
+                                        projectId = projectId,
+                                        readExternal = readExternal,
                                     )
-                                }.orEmpty()
-                                combineRetrievedMemories(
-                                    pinned = pinnedMemories,
-                                    retrieved = filteredFallback,
-                                    mode = retrievalMode,
                                 )
+                            },
+                        )
+                        if (turnResult.shouldCache) {
+                            lastInjectedMemoriesByConversationAndAssistant[memoryCacheKey] = turnResult.memories
+                        }
+                        if (settings.enableRagLogging) {
+                            if (turnResult.reusedLastTurn) {
+                                Log.d("MemoryRetrieval", "Reuse last memories on regenerate (${turnResult.memories.size})")
                             } else {
-                                combineRetrievedMemories(
-                                    pinned = pinnedMemories,
-                                    retrieved = result.hits.map { it.memory },
-                                    mode = retrievalMode,
-                                )
-                            }
-                            if (
-                                !retrievalFailed &&
-                                result.outcome != MemoryRetrievalOutcome.EMPTY_QUERY
-                            ) {
-                                lastInjectedMemoriesByConversationAndAssistant[memoryCacheKey] = resolved
-                            }
-                            if (settings.enableRagLogging) {
                                 Log.d(
                                     "MemoryRetrieval",
-                                    "${retrievalMode.name} retrieval ${result.outcome}: ${resolved.size} memories",
+                                    "${retrievalMode.name} retrieval ${turnResult.retrievalResult?.outcome}: ${turnResult.memories.size} memories",
                                 )
                             }
-                            resolved
                         }
+                        turnResult.memories
                     } else {
                         // Simple mode: inject all memories
                         val resolved = withContext(Dispatchers.IO) {
@@ -3677,16 +3617,6 @@ class ChatService(
                 val retrievalMode = seatAssistant.effectiveMemoryRetrievalMode()
                 val retrievalTimeoutMs = settings.getEmbeddingRetrievalTimeoutMillis()
                 val retrievalStartedAt = SystemClock.elapsedRealtime()
-                val pinnedMemories = if (retrievalMode.requiresEmbedding) {
-                    loadPinnedMemoriesWithinRetrievalTimeout(
-                        assistantId = assistantId,
-                        includeCore = seatAssistant.ragIncludeCore,
-                        startedAt = retrievalStartedAt,
-                        totalTimeoutMillis = retrievalTimeoutMs,
-                    )
-                } else {
-                    emptyList()
-                }
                 val canUseLastTurnMemory = settings.displaySetting.useLastTurnMemoryOnSkip
                 val lastTurnMemories = lastInjectedMemoriesByConversationAndAssistant[memoryCacheKey]
                 when {
@@ -3696,51 +3626,44 @@ class ChatService(
                         resolved
                     }
                     else -> {
-                        val result = memoryRetrievalService.retrieve(
-                            MemoryRetrievalRequest(
-                                assistantId = assistantId,
-                                mode = retrievalMode,
-                                query = query,
-                                limit = limit,
-                                similarityThreshold = seatAssistant.ragSimilarityThreshold,
-                                includeCore = seatAssistant.ragIncludeCore,
-                                includeEpisodes = seatAssistant.ragIncludeEpisodes,
-                                timeoutMillis = remainingRetrievalTimeoutMillis(
-                                    retrievalStartedAt,
-                                    retrievalTimeoutMs,
-                                ),
-                                includePinnedOnFailure = false,
-                            )
-                        )
-                        val retrievalFailed = result.outcome == MemoryRetrievalOutcome.FAILED
-                        val resolved = if (retrievalFailed && retrievalMode.requiresEmbedding) {
-                            val fallback = if (canUseLastTurnMemory) lastTurnMemories else null
-                            val filteredFallback = fallback?.let {
-                                filterMemoriesForRagOptions(
-                                    memories = it,
+                        val turnResult = resolveDynamicTurnMemories(
+                            mode = retrievalMode,
+                            includeCore = seatAssistant.ragIncludeCore,
+                            includeEpisodes = seatAssistant.ragIncludeEpisodes,
+                            reuseLastRagMemories = false,
+                            canUseLastTurnMemory = canUseLastTurnMemory,
+                            lastTurnMemories = lastTurnMemories,
+                            loadPinned = {
+                                loadPinnedMemoriesWithinRetrievalTimeout(
+                                    assistantId = assistantId,
                                     includeCore = seatAssistant.ragIncludeCore,
-                                    includeEpisodes = seatAssistant.ragIncludeEpisodes,
+                                    startedAt = retrievalStartedAt,
+                                    totalTimeoutMillis = retrievalTimeoutMs,
                                 )
-                            }.orEmpty()
-                            combineRetrievedMemories(
-                                pinned = pinnedMemories,
-                                retrieved = filteredFallback,
-                                mode = retrievalMode,
-                            )
-                        } else {
-                            combineRetrievedMemories(
-                                pinned = pinnedMemories,
-                                retrieved = result.hits.map { it.memory },
-                                mode = retrievalMode,
-                            )
+                            },
+                            retrieve = {
+                                memoryRetrievalService.retrieve(
+                                    MemoryRetrievalRequest(
+                                        assistantId = assistantId,
+                                        mode = retrievalMode,
+                                        query = query,
+                                        limit = limit,
+                                        similarityThreshold = seatAssistant.ragSimilarityThreshold,
+                                        includeCore = seatAssistant.ragIncludeCore,
+                                        includeEpisodes = seatAssistant.ragIncludeEpisodes,
+                                        timeoutMillis = remainingRetrievalTimeoutMillis(
+                                            retrievalStartedAt,
+                                            retrievalTimeoutMs,
+                                        ),
+                                        includePinnedOnFailure = false,
+                                    )
+                                )
+                            },
+                        )
+                        if (turnResult.shouldCache) {
+                            lastInjectedMemoriesByConversationAndAssistant[memoryCacheKey] = turnResult.memories
                         }
-                        if (
-                            !retrievalFailed &&
-                            result.outcome != MemoryRetrievalOutcome.EMPTY_QUERY
-                        ) {
-                            lastInjectedMemoriesByConversationAndAssistant[memoryCacheKey] = resolved
-                        }
-                        resolved
+                        turnResult.memories
                     }
                 }
             } else {
@@ -6187,4 +6110,114 @@ class ChatService(
             "cleanupConversation: removed $conversationId (current references: ${conversationReferences.size}, generation jobs: ${_generationJobs.value.size})"
         )
     }
+}
+
+internal data class ResolvedTurnMemories(
+    val memories: List<AssistantMemory>,
+    val reusedLastTurn: Boolean,
+    val retrievalResult: MemoryRetrievalResult? = null,
+    val shouldCache: Boolean = false,
+)
+
+internal fun filterMemoriesForRagOptions(
+    memories: List<AssistantMemory>,
+    includeCore: Boolean,
+    includeEpisodes: Boolean,
+): List<AssistantMemory> {
+    if (includeCore && includeEpisodes) return memories
+    return memories.filter { memory ->
+        when (memory.type) {
+            0 -> includeCore // CORE
+            1 -> includeEpisodes // EPISODIC
+            else -> true
+        }
+    }
+}
+
+internal fun combineRetrievedMemories(
+    pinned: List<AssistantMemory>,
+    retrieved: List<AssistantMemory>,
+    mode: MemoryRetrievalMode,
+): List<AssistantMemory> {
+    val byIdentity = (pinned + retrieved).distinctBy { "${it.type}:${it.id}" }
+    if (mode != MemoryRetrievalMode.HYBRID) return byIdentity
+    return byIdentity.distinctBy { memory ->
+        memory.content
+            .trim()
+            .lowercase()
+            .replace(Regex("\\s+"), " ")
+            .ifBlank { "${memory.type}:${memory.id}" }
+    }
+}
+
+internal suspend fun resolveDynamicTurnMemories(
+    mode: MemoryRetrievalMode,
+    includeCore: Boolean,
+    includeEpisodes: Boolean,
+    reuseLastRagMemories: Boolean,
+    canUseLastTurnMemory: Boolean,
+    lastTurnMemories: List<AssistantMemory>?,
+    loadPinned: suspend () -> List<AssistantMemory>,
+    retrieve: suspend () -> MemoryRetrievalResult,
+): ResolvedTurnMemories {
+    if (mode.requiresEmbedding && reuseLastRagMemories && lastTurnMemories != null) {
+        val pinnedMemories = loadPinned()
+        val filteredReuse = filterMemoriesForRagOptions(
+            memories = lastTurnMemories,
+            includeCore = includeCore,
+            includeEpisodes = includeEpisodes,
+        )
+        val resolved = combineRetrievedMemories(
+            pinned = pinnedMemories,
+            retrieved = filteredReuse,
+            mode = mode,
+        )
+        return ResolvedTurnMemories(
+            memories = resolved,
+            reusedLastTurn = true,
+            shouldCache = false,
+        )
+    }
+
+    val (pinnedMemories, result) = coroutineScope {
+        val pinnedDeferred = if (mode.requiresEmbedding) {
+            async { loadPinned() }
+        } else {
+            null
+        }
+        val retrievalDeferred = async { retrieve() }
+        val retrievalResult = retrievalDeferred.await()
+        val pinned = pinnedDeferred?.await().orEmpty()
+        pinned to retrievalResult
+    }
+
+    val retrievalFailed = result.outcome == MemoryRetrievalOutcome.FAILED
+    val resolved = if (retrievalFailed && mode.requiresEmbedding) {
+        val fallback = if (canUseLastTurnMemory) lastTurnMemories else null
+        val filteredFallback = fallback?.let {
+            filterMemoriesForRagOptions(
+                memories = it,
+                includeCore = includeCore,
+                includeEpisodes = includeEpisodes,
+            )
+        }.orEmpty()
+        combineRetrievedMemories(
+            pinned = pinnedMemories,
+            retrieved = filteredFallback,
+            mode = mode,
+        )
+    } else {
+        combineRetrievedMemories(
+            pinned = pinnedMemories,
+            retrieved = result.hits.map { it.memory },
+            mode = mode,
+        )
+    }
+
+    return ResolvedTurnMemories(
+        memories = resolved,
+        reusedLastTurn = false,
+        retrievalResult = result,
+        shouldCache = !retrievalFailed && result.outcome != MemoryRetrievalOutcome.EMPTY_QUERY,
+    )
 }
