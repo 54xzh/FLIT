@@ -75,11 +75,21 @@ class ConversationRepository(
     private val memorySummaryRepository: MemorySummaryRepository? = null,
     private val decodedEmbeddingCache: DecodedEmbeddingCache = DecodedEmbeddingCache(),
 ) {
-    private val conversationWriteMutex = Mutex()
+    private val conversationWriteMutexShards: Array<Mutex> = Array(WRITE_MUTEX_SHARD_COUNT) { Mutex() }
     private val unavailableWorkspaceOverrideIds = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun writeMutexShardIndex(conversationId: Uuid): Int {
+        // Match ChatService.writeMutexFor: mask sign bit (Kotlin Uuid.hashCode may be negative) and take low 4 bits.
+        return (conversationId.hashCode() and 0x7FFFFFFF) and (WRITE_MUTEX_SHARD_COUNT - 1)
+    }
+
+    private fun writeMutexFor(conversationId: Uuid): Mutex {
+        return conversationWriteMutexShards[writeMutexShardIndex(conversationId)]
+    }
 
     companion object {
         private const val TAG = "ConversationRepository"
+        internal const val WRITE_MUTEX_SHARD_COUNT = 16
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
         private const val MAX_LOADED_MESSAGE_NODES_FOR_HUGE_CHAT = 320
@@ -177,7 +187,7 @@ class ConversationRepository(
     }
 
     suspend fun moveConversationToProject(conversationId: Uuid, projectId: Uuid?) = withContext(Dispatchers.IO) {
-        conversationWriteMutex.withLock {
+        writeMutexFor(conversationId).withLock {
             conversationDAO.updateProjectId(conversationId.toString(), projectId?.toString())
         }
     }
@@ -292,9 +302,9 @@ class ConversationRepository(
         JsonInstantPretty.encodeToString(payload)
     }
 
-    suspend fun insertConversation(conversation: Conversation) {
+    suspend fun insertConversation(conversation: Conversation) = withContext(Dispatchers.IO) {
         val preparedConversation = prepareConversationForStorage(conversation)
-        conversationWriteMutex.withLock {
+        writeMutexFor(conversation.id).withLock {
             val conversationToStore = sanitizeWorkspaceOverride(preparedConversation)
             conversationDAO.insert(
                 conversationToConversationEntity(conversationToStore)
@@ -305,9 +315,9 @@ class ConversationRepository(
     suspend fun updateConversation(
         conversation: Conversation,
         preserveConsolidation: Boolean = false,
-    ) {
+    ) = withContext(Dispatchers.IO) {
         val preparedConversation = prepareConversationForStorage(conversation)
-        conversationWriteMutex.withLock {
+        writeMutexFor(conversation.id).withLock {
             val conversationToStore = sanitizeWorkspaceOverride(preparedConversation)
             val conversationId = conversation.id.toString()
             val persistedConsolidated = conversationDAO.getConsolidatedStatus(conversationId) == true
@@ -389,13 +399,23 @@ class ConversationRepository(
     /**
      * 工作区删除后，阻止任何已取得的旧会话快照把该覆写重新写回。
      *
-     * 标记与列清理和完整会话写入共用同一把锁：清理前完成的写入会被随后清掉，
-     * 清理后到达的旧写入则会先经 [sanitizeWorkspaceOverride] 移除失效值。
+     * 先把 [workspaceId] 加入 [unavailableWorkspaceOverrideIds]，再按 0..15 升序获取全部分片写锁
+     * 以排空在途写入并避免与单分片写入死锁：清理前完成的写入会被随后清掉，清理后到达的旧写入
+     * 则会先经 [sanitizeWorkspaceOverride] 移除失效值。
      */
-    suspend fun clearWorkspaceOverrideByWorkspaceId(workspaceId: String) {
-        conversationWriteMutex.withLock {
-            unavailableWorkspaceOverrideIds.add(workspaceId)
+    suspend fun clearWorkspaceOverrideByWorkspaceId(workspaceId: String) = withContext(Dispatchers.IO) {
+        unavailableWorkspaceOverrideIds.add(workspaceId)
+        var lockedCount = 0
+        try {
+            for (index in conversationWriteMutexShards.indices) {
+                conversationWriteMutexShards[index].lock()
+                lockedCount = index + 1
+            }
             conversationDAO.clearWorkspaceOverrideByWorkspaceId(workspaceId)
+        } finally {
+            for (index in (lockedCount - 1) downTo 0) {
+                conversationWriteMutexShards[index].unlock()
+            }
         }
     }
 
@@ -429,7 +449,7 @@ class ConversationRepository(
     ): Conversation = withContext(Dispatchers.IO) {
         val branchNumber = conversationDAO.reserveNextBranchNumber(rootId.toString())
         val preparedConversation = prepareConversationForStorage(buildConversation(branchNumber))
-        conversationWriteMutex.withLock {
+        writeMutexFor(preparedConversation.id).withLock {
             val conversationToStore = sanitizeWorkspaceOverride(preparedConversation)
             conversationDAO.insert(conversationToConversationEntity(conversationToStore))
             conversationToStore
