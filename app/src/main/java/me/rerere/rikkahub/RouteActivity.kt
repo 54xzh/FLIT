@@ -14,9 +14,20 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -26,6 +37,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,6 +63,8 @@ import kotlinx.serialization.Serializable
 import me.rerere.highlight.Highlighter
 import me.rerere.highlight.LocalHighlighter
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.migration.AppStartupGate
+import me.rerere.rikkahub.data.migration.StartupState
 import me.rerere.rikkahub.ui.components.ui.TTSController
 import me.rerere.rikkahub.ui.context.LocalAnimatedVisibilityScope
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -56,9 +72,11 @@ import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalSharedTransitionScope
 import me.rerere.rikkahub.ui.context.LocalTTSState
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.hooks.HapticPattern
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.rememberCustomTtsState
+import me.rerere.rikkahub.ui.hooks.rememberPremiumHaptics
 import me.rerere.rikkahub.ui.pages.assistant.AssistantPage
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantDetailPage
 import me.rerere.rikkahub.ui.pages.assistant.groupchat.GroupChatTemplateDetailPage
@@ -110,6 +128,7 @@ import me.rerere.rikkahub.ui.pages.setting.SettingMessageToolbarPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.motion.LocalMotionPolicy
 import me.rerere.rikkahub.ui.motion.rememberSystemMotionPolicy
+import me.rerere.rikkahub.ui.theme.AppShapes
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import androidx.lifecycle.lifecycleScope
@@ -152,6 +171,7 @@ data class DirectChatData(
 )
 
 class RouteActivity : ComponentActivity() {
+    private val startupGate by inject<AppStartupGate>()
     private val highlighter by inject<Highlighter>()
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsStore>()
@@ -172,8 +192,9 @@ class RouteActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         refreshPendingIntentData(intent)
 
-        // Track app launch and initialize usage stats
+        // Track app launch and initialize usage stats (gated until startup migration finishes)
         lifecycleScope.launch(Dispatchers.IO) {
+            startupGate.awaitReady()
             runCatching { conversationRepo.initUsageStats() }
                 .onFailure { android.util.Log.e(TAG, "initUsageStats failed", it) }
             runCatching { conversationRepo.backfillDailyActivityFromConversationHistoryIfNeeded() }
@@ -185,37 +206,141 @@ class RouteActivity : ComponentActivity() {
         }
 
         setContent {
-            val navStack = rememberNavController()
-            this.navStack = navStack
-            ShareHandler(navStack)
-            AssistantShortcutHandler(navStack)
-            DirectChatHandler(navStack)
-            TextSelectionHandler(navStack)
-            NotificationHandler(navStack)
-            WebServerSettingsHandler(navStack)
-            MediaCreationSessionHandler(navStack)
-            RikkahubTheme {
-                setSingletonImageLoaderFactory { context ->
-                    ImageLoader.Builder(context)
-                        .crossfade(true)
-                        .memoryCache {
-                            MemoryCache.Builder()
-                                .maxSizePercent(context, 0.25) // Use 25% of app's memory for image cache
+            val startupState by startupGate.state.collectAsStateWithLifecycle()
+            when (val state = startupState) {
+                StartupState.Ready -> {
+                    val navStack = rememberNavController()
+                    this.navStack = navStack
+                    ShareHandler(navStack)
+                    AssistantShortcutHandler(navStack)
+                    DirectChatHandler(navStack)
+                    TextSelectionHandler(navStack)
+                    NotificationHandler(navStack)
+                    WebServerSettingsHandler(navStack)
+                    MediaCreationSessionHandler(navStack)
+                    RikkahubTheme {
+                        setSingletonImageLoaderFactory { context ->
+                            ImageLoader.Builder(context)
+                                .crossfade(true)
+                                .memoryCache {
+                                    MemoryCache.Builder()
+                                        .maxSizePercent(context, 0.25) // Use 25% of app's memory for image cache
+                                        .build()
+                                }
+                                .diskCache {
+                                    DiskCache.Builder()
+                                        .directory(context.filesDir.resolve("icon_cache").toOkioPath())
+                                        .maxSizeBytes(50 * 1024 * 1024) // 50 MB persistent disk cache for icons
+                                        .build()
+                                }
+                                .components {
+                                    add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
+                                    add(SvgDecoder.Factory(scaleToDensity = true))
+                                }
                                 .build()
                         }
-                        .diskCache {
-                            DiskCache.Builder()
-                                .directory(context.filesDir.resolve("icon_cache").toOkioPath())
-                                .maxSizeBytes(50 * 1024 * 1024) // 50 MB persistent disk cache for icons
-                                .build()
-                        }
-                        .components {
-                            add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
-                            add(SvgDecoder.Factory(scaleToDensity = true))
-                        }
-                        .build()
+                        AppRoutes(navStack)
+                    }
                 }
-                AppRoutes(navStack)
+                StartupState.Checking,
+                StartupState.Migrating,
+                is StartupState.Failed -> {
+                    StartupGateScreen(
+                        state = state,
+                        onRetry = startupGate::retry,
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun StartupGateScreen(
+        state: StartupState,
+        onRetry: () -> Unit,
+    ) {
+        val darkTheme = isSystemInDarkTheme()
+        val colorScheme = remember(darkTheme) {
+            if (darkTheme) {
+                darkColorScheme(
+                    background = Color.Black,
+                    surface = Color.Black,
+                )
+            } else {
+                lightColorScheme()
+            }
+        }
+
+        MaterialTheme(colorScheme = colorScheme) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(horizontal = 32.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                when (state) {
+                    StartupState.Checking -> {
+                        // Brief IO flag check: keep a clean surface to avoid flashing a spinner
+                        // on already-migrated cold starts.
+                    }
+                    StartupState.Migrating -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator()
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = stringResource(R.string.startup_migration_in_progress),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                    is StartupState.Failed -> {
+                        val haptics = rememberPremiumHaptics(enabled = true)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.startup_migration_failed_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = stringResource(R.string.startup_migration_failed_desc),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            state.error.localizedMessage?.takeIf { it.isNotBlank() }?.let { details ->
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = details,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(20.dp))
+                            Button(
+                                onClick = {
+                                    haptics.perform(HapticPattern.Pop)
+                                    onRetry()
+                                },
+                                shape = AppShapes.ButtonPill,
+                            ) {
+                                Text(text = stringResource(R.string.startup_migration_retry))
+                            }
+                        }
+                    }
+                    StartupState.Ready -> Unit
+                }
             }
         }
     }

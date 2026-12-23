@@ -51,9 +51,9 @@ import java.io.File
  */
 class SkillUuidMigration(
     private val context: Context,
-    private val conversationDAO: ConversationDAO,
+    private val conversationDAOProvider: () -> ConversationDAO,
 ) {
-    private val dataStore = context.settingsDataStore
+    private val dataStore by lazy { context.settingsDataStore }
     /**
      * 迁移作用的目标存储。把"读写设置 JSON"和"读写会话技能上下文列"抽象出来，
      * 升级路径用正式 DataStore + 正式 Room，恢复路径用内存 JSON + 临时 SQLiteDatabase。
@@ -77,6 +77,8 @@ class SkillUuidMigration(
 
     /** 升级路径：操作正式 DataStore + 正式 Room，并清除脚本权限残留键。 */
     private inner class LiveTargets : Targets {
+        private val conversationDAO: ConversationDAO by lazy { conversationDAOProvider() }
+
         override suspend fun readSkillsJson() = readRawPreference(SKILLS_KEY)
         override suspend fun readAssistantsJson() = readRawPreference(ASSISTANTS_KEY)
         override suspend fun writeSkillsJson(value: String) {
@@ -102,7 +104,7 @@ class SkillUuidMigration(
      * 升级路径：应用启动时调用一次。已迁移过则直接短路。
      */
     suspend fun migrateIfNeeded(prefs: android.content.SharedPreferences) {
-        if (prefs.getBoolean(KEY_DONE, false)) return
+        if (isDone(prefs)) return
         val stage = prefs.getInt(KEY_STAGE, STAGE_NOT_STARTED)
         try {
             Companion.runMigration(
@@ -184,8 +186,12 @@ class SkillUuidMigration(
 
     companion object {
         private const val TAG = "SkillUuidMigration"
-        private const val KEY_DONE = "skill_uuid_migrated_v1"
+        const val APP_MIGRATIONS_PREFS = "app_migrations"
+        const val KEY_DONE = "skill_uuid_migrated_v1"
         private const val KEY_STAGE = "skill_uuid_migration_stage"
+
+        fun isDone(prefs: android.content.SharedPreferences): Boolean =
+            prefs.getBoolean(KEY_DONE, false)
 
         private const val STAGE_NOT_STARTED = 0
         private const val STAGE_MAP_BUILT = 1
