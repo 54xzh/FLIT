@@ -15,6 +15,7 @@ data class Tool(
     val systemPrompt: (model: Model, messages: List<UIMessage>) -> String = { _, _ -> "" },
     val systemPromptVariables: (model: Model, messages: List<UIMessage>) -> Map<String, String> = { _, _ -> emptyMap() },
     val requiresUserApproval: Boolean = false,
+    val isConcurrencySafe: Boolean = false,
     val execute: suspend (JsonElement) -> JsonElement
 )
 

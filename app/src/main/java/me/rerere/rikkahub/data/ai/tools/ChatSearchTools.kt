@@ -45,6 +45,7 @@ object ChatSearchTools {
         return Tool(
             name = "chat_search",
             description = TOOL_DESCRIPTION,
+            isConcurrencySafe = true,
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {

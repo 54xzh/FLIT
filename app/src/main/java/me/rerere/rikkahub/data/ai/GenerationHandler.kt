@@ -734,6 +734,446 @@ private fun IOException.isCanceledIOException(): Boolean {
     return normalizedMessage == "canceled" || normalizedMessage == "cancelled"
 }
 
+private sealed interface PreparedGenerationToolCall {
+    val toolCall: UIMessagePart.ToolCall
+
+    data class Valid(
+        override val toolCall: UIMessagePart.ToolCall,
+        val tool: Tool,
+        val args: JsonElement,
+    ) : PreparedGenerationToolCall
+
+    data class Invalid(
+        override val toolCall: UIMessagePart.ToolCall,
+        val error: Throwable,
+    ) : PreparedGenerationToolCall
+}
+
+private fun prepareGenerationToolCall(
+    toolCall: UIMessagePart.ToolCall,
+    tools: List<Tool>,
+    json: Json,
+): PreparedGenerationToolCall {
+    return runCatching {
+        val tool = tools.find { candidate -> candidate.name == toolCall.toolName }
+            ?: throw ToolCallInputException(
+                if (toolCall.toolName.isBlank()) {
+                    "Tool call is missing the tool name (it may have been lost in streaming). Please call the tool again."
+                } else {
+                    "Tool ${toolCall.toolName} not found"
+                }
+            )
+        // 参数为空却调用了有必填参数的工具（常见于流式传输中参数丢失），
+        // 明确报错让模型重试，而不是静默用 {} 执行
+        val requiredParams = (tool.parameters() as? InputSchema.Obj)?.required.orEmpty()
+        if (toolCall.arguments.isBlank() && requiredParams.isNotEmpty()) {
+            throw ToolCallInputException(
+                "Tool call arguments were empty, but tool ${tool.name} requires: " +
+                    "${requiredParams.joinToString()}. Please call the tool again and " +
+                    "provide all required arguments."
+            )
+        }
+        val args = runCatching { json.parseToJsonElement(toolCall.arguments.ifBlank { "{}" }) }
+            .getOrElse {
+                // 非空但解析失败的参数多半是流式截断，给模型可执行的重试指引，
+                // 而不是抛出原始反序列化异常
+                throw ToolCallInputException(
+                    "Tool call arguments are not valid JSON (possibly truncated). " +
+                        "Please call the tool again with complete arguments."
+                )
+            }
+        PreparedGenerationToolCall.Valid(
+            toolCall = toolCall,
+            tool = tool,
+            args = args,
+        )
+    }.getOrElse { error ->
+        if (error is CancellationException) throw error
+        PreparedGenerationToolCall.Invalid(
+            toolCall = toolCall,
+            error = error,
+        )
+    }
+}
+
+private data class ToolExecutionOutput(
+    val content: JsonElement,
+    val metadata: JsonObject?,
+    val images: List<ToolResultImage>,
+)
+
+private fun JsonElement.extractToolResultMetadata(json: Json): ToolExecutionOutput {
+    val obj = this as? JsonObject ?: return ToolExecutionOutput(content = this, metadata = null, images = emptyList())
+    val metadata = obj["_tool_result_metadata"] as? JsonObject
+    val images = (obj[TOOL_RESULT_IMAGES_KEY] as? JsonArray)
+        ?.mapNotNull { image ->
+            runCatching { json.decodeFromJsonElement(ToolResultImage.serializer(), image) }.getOrNull()
+        }
+        .orEmpty()
+    if (metadata == null && images.isEmpty()) {
+        return ToolExecutionOutput(content = this, metadata = null, images = emptyList())
+    }
+    val content = JsonObject(
+        obj.filterKeys { key -> key != "_tool_result_metadata" && key != TOOL_RESULT_IMAGES_KEY },
+    )
+    return ToolExecutionOutput(content = content, metadata = metadata, images = images)
+}
+
+private fun JsonElement.withImageModelUnsupportedError(): JsonElement {
+    val original = this as? JsonObject ?: JsonObject(emptyMap())
+    return JsonObject(
+        original + mapOf(
+            "ok" to JsonPrimitive(false),
+            "error_code" to JsonPrimitive("model_image_input_unsupported"),
+            "error" to JsonPrimitive(
+                "The current model does not support image input. Switch to an image-capable model and call the tool again.",
+            ),
+        ),
+    )
+}
+
+private fun mergeToolResultMetadata(
+    callMetadata: JsonObject?,
+    resultMetadata: JsonObject?,
+): JsonObject? {
+    if (callMetadata == null) return resultMetadata
+    if (resultMetadata == null) return callMetadata
+    return JsonObject(callMetadata + resultMetadata)
+}
+
+private fun formatGenerationToolSuccessResult(
+    toolCall: UIMessagePart.ToolCall,
+    args: JsonElement,
+    result: JsonElement,
+    model: Model,
+    json: Json,
+): UIMessagePart.ToolResult {
+    val toolOutput = result.extractToolResultMetadata(json)
+    val modelSupportsImages = Modality.IMAGE in model.inputModalities
+    val resultImages = if (modelSupportsImages) {
+        toolOutput.images
+    } else {
+        toolOutput.images.map { image -> image.copy(includeInModel = false) }
+    }
+    val resultContent = if (!modelSupportsImages && toolOutput.images.isNotEmpty()) {
+        toolOutput.content.withImageModelUnsupportedError()
+    } else {
+        toolOutput.content
+    }
+    return UIMessagePart.ToolResult(
+        toolName = toolCall.toolName,
+        toolCallId = toolCall.toolCallId,
+        content = resultContent,
+        arguments = args,
+        images = resultImages,
+        metadata = mergeToolResultMetadata(toolCall.metadata, toolOutput.metadata)
+    )
+}
+
+private fun formatGenerationToolFailureResult(
+    toolCall: UIMessagePart.ToolCall,
+    throwable: Throwable,
+    json: Json,
+): UIMessagePart.ToolResult {
+    throwable.printStackTrace()
+    return UIMessagePart.ToolResult(
+        toolName = toolCall.toolName,
+        toolCallId = toolCall.toolCallId,
+        metadata = toolCall.metadata,
+        content = buildJsonObject {
+            put(
+                "error",
+                JsonPrimitive(
+                    if (throwable is ToolCallInputException) {
+                        // 调用入参问题的提示语本身已可执行，堆栈只会浪费模型上下文
+                        throwable.message.orEmpty()
+                    } else {
+                        buildString {
+                            append("[${throwable.javaClass.name}] ${throwable.message}")
+                            append("\n${throwable.stackTraceToString()}")
+                        }
+                    }
+                )
+            )
+        },
+        arguments = runCatching {
+            json.parseToJsonElement(toolCall.arguments)
+        }.getOrElse { JsonObject(emptyMap()) }
+    )
+}
+
+internal suspend fun executeGenerationToolCalls(
+    resolvedToolCalls: List<UIMessagePart.ToolCall>,
+    tools: List<Tool>,
+    json: Json,
+    model: Model,
+    conversationId: Uuid? = null,
+    toolApprovalHandler: ToolApprovalHandler? = null,
+    askUserHandler: AskUserHandler? = null,
+    updateToolApproval: suspend (
+        toolCallId: String,
+        toolName: String,
+        state: ToolApprovalState,
+    ) -> Unit = { _, _, _ -> },
+    updateAskUser: suspend (
+        toolCallId: String,
+        question: String,
+        options: List<String>,
+        state: AskUserState,
+        answer: String?,
+        questions: List<UIMessagePart.AskUserQuestion>?,
+        answers: List<String>?,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    maxConcurrency: Int = DEFAULT_MAX_CONCURRENT_TOOL_CALLS,
+    debugLog: (String) -> Unit = { message ->
+        if (BuildConfig.DEBUG) Log.i(TAG, message)
+    },
+): List<UIMessagePart.ToolResult> {
+    if (resolvedToolCalls.isEmpty()) return emptyList()
+
+    val preparedCalls = resolvedToolCalls.map { toolCall ->
+        prepareGenerationToolCall(toolCall = toolCall, tools = tools, json = json)
+    }
+
+    return executeWithPhasedBarrier(
+        items = preparedCalls,
+        maxConcurrency = maxConcurrency,
+        isParallelSafe = { prepared ->
+            prepared is PreparedGenerationToolCall.Valid &&
+                prepared.tool.isConcurrencySafe &&
+                !prepared.tool.requiresUserApproval &&
+                prepared.toolCall.toolName != "ask_user"
+        },
+        executeParallel = { _, prepared ->
+            val valid = prepared as PreparedGenerationToolCall.Valid
+            val toolCall = valid.toolCall
+            val resolvedToolCallId = toolCall.toolCallId
+            runCatching {
+                // 工具参数常内嵌用户内容，发布版不写入日志
+                debugLog("generateText: executing tool ${valid.tool.name} with args: ${valid.args}")
+                val result = withContext(ToolCallContext(resolvedToolCallId)) {
+                    valid.tool.execute(valid.args)
+                }
+                formatGenerationToolSuccessResult(
+                    toolCall = toolCall,
+                    args = valid.args,
+                    result = result,
+                    model = model,
+                    json = json,
+                )
+            }.getOrElse { error ->
+                if (error is CancellationException) throw error
+                formatGenerationToolFailureResult(
+                    toolCall = toolCall,
+                    throwable = error,
+                    json = json,
+                )
+            }
+        },
+        executeSequential = { _, prepared ->
+            when (prepared) {
+                is PreparedGenerationToolCall.Invalid -> formatGenerationToolFailureResult(
+                    toolCall = prepared.toolCall,
+                    throwable = prepared.error,
+                    json = json,
+                )
+
+                is PreparedGenerationToolCall.Valid -> {
+                    val toolCall = prepared.toolCall
+                    val resolvedToolCallId = toolCall.toolCallId
+                    val tool = prepared.tool
+                    val args = prepared.args
+                    runCatching {
+                        val result = if (tool.requiresUserApproval) {
+                            val rejectionText = MCP_TOOL_APPROVAL_REJECTED_TEXT
+                            val cid = conversationId
+                            val handler = toolApprovalHandler
+                            if (cid == null || handler == null) {
+                                JsonPrimitive(rejectionText)
+                            } else {
+                                updateToolApproval(
+                                    resolvedToolCallId,
+                                    toolCall.toolName,
+                                    ToolApprovalState.Pending,
+                                )
+                                val approved = runCatching {
+                                    handler.requestApproval(
+                                        ToolApprovalRequest(
+                                            conversationId = cid,
+                                            toolCallId = resolvedToolCallId,
+                                            toolName = toolCall.toolName,
+                                            arguments = args,
+                                        )
+                                    )
+                                }.getOrElse { error ->
+                                    if (error is CancellationException) throw error
+                                    false
+                                }
+                                updateToolApproval(
+                                    resolvedToolCallId,
+                                    toolCall.toolName,
+                                    if (approved) ToolApprovalState.Approved else ToolApprovalState.Rejected,
+                                )
+                                if (approved) {
+                                    // 工具参数常内嵌用户内容，发布版不写入日志
+                                    debugLog("generateText: executing tool ${tool.name} with args: $args")
+                                    withContext(ToolCallContext(resolvedToolCallId)) {
+                                        tool.execute(args)
+                                    }
+                                } else {
+                                    JsonPrimitive(rejectionText)
+                                }
+                            }
+                        } else if (toolCall.toolName == "ask_user" && conversationId != null && askUserHandler != null) {
+                            val questionsArray = args.jsonObject["questions"]?.jsonArray
+                            val parsedQuestions = if (questionsArray != null && questionsArray.isNotEmpty()) {
+                                questionsArray.mapNotNull { item ->
+                                    val obj = item.jsonObjectOrNull ?: return@mapNotNull null
+                                    val q = obj["question"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                                    val opts = obj["options"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                                    UIMessagePart.AskUserQuestion(question = q, options = opts)
+                                }
+                            } else {
+                                val singleQuestion = args.jsonObject["question"]?.jsonPrimitive?.contentOrNull ?: ""
+                                val singleOptions = args.jsonObject["options"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+                                if (singleQuestion.isNotBlank()) listOf(UIMessagePart.AskUserQuestion(question = singleQuestion, options = singleOptions)) else emptyList()
+                            }
+
+                            if (parsedQuestions.isEmpty()) {
+                                JsonPrimitive("No valid questions provided.")
+                            } else if (parsedQuestions.size == 1) {
+                                val q = parsedQuestions.first()
+                                updateAskUser(
+                                    resolvedToolCallId,
+                                    q.question,
+                                    q.options,
+                                    AskUserState.Pending,
+                                    null,
+                                    null,
+                                    null,
+                                )
+                                val answer = runCatching {
+                                    askUserHandler.askUser(
+                                        AskUserRequest(
+                                            conversationId = conversationId,
+                                            toolCallId = resolvedToolCallId,
+                                            question = q.question,
+                                            options = q.options,
+                                        )
+                                    )
+                                }.getOrElse { error ->
+                                    if (error is CancellationException) throw error
+                                    null
+                                }
+                                if (answer != null) {
+                                    updateAskUser(
+                                        resolvedToolCallId,
+                                        q.question,
+                                        q.options,
+                                        AskUserState.Answered,
+                                        answer,
+                                        null,
+                                        null,
+                                    )
+                                    buildJsonObject { put("answer", answer) }
+                                } else {
+                                    updateAskUser(
+                                        resolvedToolCallId,
+                                        q.question,
+                                        q.options,
+                                        AskUserState.Dismissed,
+                                        null,
+                                        null,
+                                        null,
+                                    )
+                                    JsonPrimitive("The user dismissed the question without answering.")
+                                }
+                            } else {
+                                val firstQ = parsedQuestions.first()
+                                updateAskUser(
+                                    resolvedToolCallId,
+                                    firstQ.question,
+                                    firstQ.options,
+                                    AskUserState.Pending,
+                                    null,
+                                    parsedQuestions,
+                                    null,
+                                )
+                                val allAnswers = runCatching {
+                                    askUserHandler.askUser(
+                                        AskUserRequest(
+                                            conversationId = conversationId,
+                                            toolCallId = resolvedToolCallId,
+                                            question = firstQ.question,
+                                            options = firstQ.options,
+                                        )
+                                    )
+                                }.getOrElse { error ->
+                                    if (error is CancellationException) throw error
+                                    null
+                                }
+                                if (allAnswers != null) {
+                                    val answerList = allAnswers.split("\n---\n")
+                                    updateAskUser(
+                                        resolvedToolCallId,
+                                        firstQ.question,
+                                        firstQ.options,
+                                        AskUserState.Answered,
+                                        null,
+                                        parsedQuestions,
+                                        answerList,
+                                    )
+                                    buildJsonObject {
+                                        put("answers", buildJsonArray {
+                                            parsedQuestions.forEachIndexed { index, q ->
+                                                add(buildJsonObject {
+                                                    put("question", q.question)
+                                                    put("answer", answerList.getOrElse(index) { "No answer" })
+                                                })
+                                            }
+                                        })
+                                    }
+                                } else {
+                                    updateAskUser(
+                                        resolvedToolCallId,
+                                        firstQ.question,
+                                        firstQ.options,
+                                        AskUserState.Dismissed,
+                                        null,
+                                        parsedQuestions,
+                                        null,
+                                    )
+                                    JsonPrimitive("The user dismissed the questions without answering.")
+                                }
+                            }
+                        } else {
+                            // 工具参数常内嵌用户内容，发布版不写入日志
+                            debugLog("generateText: executing tool ${tool.name} with args: $args")
+                            withContext(ToolCallContext(resolvedToolCallId)) {
+                                tool.execute(args)
+                            }
+                        }
+                        formatGenerationToolSuccessResult(
+                            toolCall = toolCall,
+                            args = args,
+                            result = result,
+                            model = model,
+                            json = json,
+                        )
+                    }.getOrElse { error ->
+                        if (error is CancellationException) throw error
+                        formatGenerationToolFailureResult(
+                            toolCall = toolCall,
+                            throwable = error,
+                            json = json,
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
 class GenerationHandler(
     private val context: Context,
     private val providerManager: ProviderManager,
@@ -1137,234 +1577,27 @@ class GenerationHandler(
             }
 
             // handle tool calls
-            val results = arrayListOf<UIMessagePart.ToolResult>()
-            resolvedToolCalls.forEach { toolCall ->
-                val resolvedToolCallId = toolCall.toolCallId
-                runCatching {
-                    val tool = toolsInternal.find { tool -> tool.name == toolCall.toolName }
-                        ?: throw ToolCallInputException(
-                            if (toolCall.toolName.isBlank()) {
-                                "Tool call is missing the tool name (it may have been lost in streaming). Please call the tool again."
-                            } else {
-                                "Tool ${toolCall.toolName} not found"
-                            }
-                        )
-                    // 参数为空却调用了有必填参数的工具（常见于流式传输中参数丢失），
-                    // 明确报错让模型重试，而不是静默用 {} 执行
-                    val requiredParams = (tool.parameters() as? InputSchema.Obj)?.required.orEmpty()
-                    if (toolCall.arguments.isBlank() && requiredParams.isNotEmpty()) {
-                        throw ToolCallInputException(
-                            "Tool call arguments were empty, but tool ${tool.name} requires: " +
-                                "${requiredParams.joinToString()}. Please call the tool again and " +
-                                "provide all required arguments."
-                        )
-                    }
-                    val args = runCatching { json.parseToJsonElement(toolCall.arguments.ifBlank { "{}" }) }
-                        .getOrElse {
-                            // 非空但解析失败的参数多半是流式截断，给模型可执行的重试指引，
-                            // 而不是抛出原始反序列化异常
-                            throw ToolCallInputException(
-                                "Tool call arguments are not valid JSON (possibly truncated). " +
-                                    "Please call the tool again with complete arguments."
-                            )
-                        }
-
-                    val result = if (tool.requiresUserApproval) {
-                        val rejectionText = MCP_TOOL_APPROVAL_REJECTED_TEXT
-                        val cid = conversationId
-                        val handler = toolApprovalHandler
-                        if (cid == null || handler == null) {
-                            JsonPrimitive(rejectionText)
-                        } else {
-                            updateToolApproval(
-                                toolCallId = resolvedToolCallId,
-                                toolName = toolCall.toolName,
-                                state = ToolApprovalState.Pending,
-                            )
-                            val approved = runCatching {
-                                handler.requestApproval(
-                                    ToolApprovalRequest(
-                                        conversationId = cid,
-                                        toolCallId = resolvedToolCallId,
-                                        toolName = toolCall.toolName,
-                                        arguments = args,
-                                    )
-                                )
-                            }.getOrElse { false }
-                            updateToolApproval(
-                                toolCallId = resolvedToolCallId,
-                                toolName = toolCall.toolName,
-                                state = if (approved) ToolApprovalState.Approved else ToolApprovalState.Rejected,
-                            )
-                            if (approved) {
-                                // 工具参数常内嵌用户内容，发布版不写入日志
-                                if (BuildConfig.DEBUG) Log.i(TAG, "generateText: executing tool ${tool.name} with args: $args")
-                                withContext(ToolCallContext(resolvedToolCallId)) {
-                                    tool.execute(args)
-                                }
-                            } else {
-                                JsonPrimitive(rejectionText)
-                            }
-                        }
-                    } else if (toolCall.toolName == "ask_user" && conversationId != null && askUserHandler != null) {
-                        val questionsArray = args.jsonObject["questions"]?.jsonArray
-                        val parsedQuestions = if (questionsArray != null && questionsArray.isNotEmpty()) {
-                            questionsArray.mapNotNull { item ->
-                                val obj = item.jsonObjectOrNull ?: return@mapNotNull null
-                                val q = obj["question"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                                val opts = obj["options"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
-                                UIMessagePart.AskUserQuestion(question = q, options = opts)
-                            }
-                        } else {
-                            val singleQuestion = args.jsonObject["question"]?.jsonPrimitive?.contentOrNull ?: ""
-                            val singleOptions = args.jsonObject["options"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
-                            if (singleQuestion.isNotBlank()) listOf(UIMessagePart.AskUserQuestion(question = singleQuestion, options = singleOptions)) else emptyList()
-                        }
-
-                        if (parsedQuestions.isEmpty()) {
-                            JsonPrimitive("No valid questions provided.")
-                        } else if (parsedQuestions.size == 1) {
-                            val q = parsedQuestions.first()
-                            updateAskUser(
-                                toolCallId = resolvedToolCallId,
-                                question = q.question,
-                                options = q.options,
-                                state = AskUserState.Pending,
-                            )
-                            val answer = runCatching {
-                                askUserHandler.askUser(
-                                    AskUserRequest(
-                                        conversationId = conversationId,
-                                        toolCallId = resolvedToolCallId,
-                                        question = q.question,
-                                        options = q.options,
-                                    )
-                                )
-                            }.getOrNull()
-                            if (answer != null) {
-                                updateAskUser(
-                                    toolCallId = resolvedToolCallId,
-                                    question = q.question,
-                                    options = q.options,
-                                    state = AskUserState.Answered,
-                                    answer = answer,
-                                )
-                                buildJsonObject { put("answer", answer) }
-                            } else {
-                                updateAskUser(
-                                    toolCallId = resolvedToolCallId,
-                                    question = q.question,
-                                    options = q.options,
-                                    state = AskUserState.Dismissed,
-                                )
-                                JsonPrimitive("The user dismissed the question without answering.")
-                            }
-                        } else {
-                            val firstQ = parsedQuestions.first()
-                            updateAskUser(
-                                toolCallId = resolvedToolCallId,
-                                question = firstQ.question,
-                                options = firstQ.options,
-                                questions = parsedQuestions,
-                                state = AskUserState.Pending,
-                            )
-                            val allAnswers = runCatching {
-                                askUserHandler.askUser(
-                                    AskUserRequest(
-                                        conversationId = conversationId,
-                                        toolCallId = resolvedToolCallId,
-                                        question = firstQ.question,
-                                        options = firstQ.options,
-                                    )
-                                )
-                            }.getOrNull()
-                            if (allAnswers != null) {
-                                val answerList = allAnswers.split("\n---\n")
-                                updateAskUser(
-                                    toolCallId = resolvedToolCallId,
-                                    question = firstQ.question,
-                                    options = firstQ.options,
-                                    questions = parsedQuestions,
-                                    state = AskUserState.Answered,
-                                    answers = answerList,
-                                )
-                                buildJsonObject {
-                                    put("answers", buildJsonArray {
-                                        parsedQuestions.forEachIndexed { index, q ->
-                                            add(buildJsonObject {
-                                                put("question", q.question)
-                                                put("answer", answerList.getOrElse(index) { "No answer" })
-                                            })
-                                        }
-                                    })
-                                }
-                            } else {
-                                updateAskUser(
-                                    toolCallId = resolvedToolCallId,
-                                    question = firstQ.question,
-                                    options = firstQ.options,
-                                    questions = parsedQuestions,
-                                    state = AskUserState.Dismissed,
-                                )
-                                JsonPrimitive("The user dismissed the questions without answering.")
-                            }
-                        }
-                    } else {
-                        // 工具参数常内嵌用户内容，发布版不写入日志
-                        if (BuildConfig.DEBUG) Log.i(TAG, "generateText: executing tool ${tool.name} with args: $args")
-                        withContext(ToolCallContext(resolvedToolCallId)) {
-                            tool.execute(args)
-                        }
-                    }
-
-                    val toolOutput = result.extractToolResultMetadata()
-                    val modelSupportsImages = Modality.IMAGE in model.inputModalities
-                    val resultImages = if (modelSupportsImages) {
-                        toolOutput.images
-                    } else {
-                        toolOutput.images.map { image -> image.copy(includeInModel = false) }
-                    }
-                    val resultContent = if (!modelSupportsImages && toolOutput.images.isNotEmpty()) {
-                        toolOutput.content.withImageModelUnsupportedError()
-                    } else {
-                        toolOutput.content
-                    }
-                    results += UIMessagePart.ToolResult(
-                        toolName = toolCall.toolName,
-                        toolCallId = resolvedToolCallId,
-                        content = resultContent,
-                        arguments = args,
-                        images = resultImages,
-                        metadata = mergeToolResultMetadata(toolCall.metadata, toolOutput.metadata)
+            val results = executeGenerationToolCalls(
+                resolvedToolCalls = resolvedToolCalls,
+                tools = toolsInternal,
+                json = json,
+                model = model,
+                conversationId = conversationId,
+                toolApprovalHandler = toolApprovalHandler,
+                askUserHandler = askUserHandler,
+                updateToolApproval = ::updateToolApproval,
+                updateAskUser = { toolCallId, question, options, state, answer, questions, answers ->
+                    updateAskUser(
+                        toolCallId = toolCallId,
+                        question = question,
+                        options = options,
+                        state = state,
+                        answer = answer,
+                        questions = questions,
+                        answers = answers,
                     )
-                }.onFailure {
-                    it.printStackTrace()
-                    results += UIMessagePart.ToolResult(
-                        toolName = toolCall.toolName,
-                        toolCallId = resolvedToolCallId,
-                        metadata = toolCall.metadata,
-                        content = buildJsonObject {
-                            put(
-                                "error",
-                                JsonPrimitive(
-                                    if (it is ToolCallInputException) {
-                                        // 调用入参问题的提示语本身已可执行，堆栈只会浪费模型上下文
-                                        it.message.orEmpty()
-                                    } else {
-                                        buildString {
-                                            append("[${it.javaClass.name}] ${it.message}")
-                                            append("\n${it.stackTraceToString()}")
-                                        }
-                                    }
-                                )
-                            )
-                        },
-                        arguments = runCatching {
-                            json.parseToJsonElement(toolCall.arguments)
-                        }.getOrElse { JsonObject(emptyMap()) }
-                    )
-                }
-            }
+                },
+            ).toMutableList()
 
             conversationId?.let { id ->
                 if (results.isNotEmpty()) {
@@ -2523,51 +2756,6 @@ class GenerationHandler(
                 )
             }
         }
-    }
-
-    private data class ToolExecutionOutput(
-        val content: JsonElement,
-        val metadata: JsonObject?,
-        val images: List<ToolResultImage>,
-    )
-
-    private fun JsonElement.extractToolResultMetadata(): ToolExecutionOutput {
-        val obj = this as? JsonObject ?: return ToolExecutionOutput(content = this, metadata = null, images = emptyList())
-        val metadata = obj["_tool_result_metadata"] as? JsonObject
-        val images = (obj[TOOL_RESULT_IMAGES_KEY] as? kotlinx.serialization.json.JsonArray)
-            ?.mapNotNull { image ->
-                runCatching { json.decodeFromJsonElement(ToolResultImage.serializer(), image) }.getOrNull()
-            }
-            .orEmpty()
-        if (metadata == null && images.isEmpty()) {
-            return ToolExecutionOutput(content = this, metadata = null, images = emptyList())
-        }
-        val content = JsonObject(
-            obj.filterKeys { key -> key != "_tool_result_metadata" && key != TOOL_RESULT_IMAGES_KEY },
-        )
-        return ToolExecutionOutput(content = content, metadata = metadata, images = images)
-    }
-
-    private fun JsonElement.withImageModelUnsupportedError(): JsonElement {
-        val original = this as? JsonObject ?: JsonObject(emptyMap())
-        return JsonObject(
-            original + mapOf(
-                "ok" to JsonPrimitive(false),
-                "error_code" to JsonPrimitive("model_image_input_unsupported"),
-                "error" to JsonPrimitive(
-                    "The current model does not support image input. Switch to an image-capable model and call the tool again.",
-                ),
-            ),
-        )
-    }
-
-    private fun mergeToolResultMetadata(
-        callMetadata: JsonObject?,
-        resultMetadata: JsonObject?,
-    ): JsonObject? {
-        if (callMetadata == null) return resultMetadata
-        if (resultMetadata == null) return callMetadata
-        return JsonObject(callMetadata + resultMetadata)
     }
 
     private fun formatAbnormalFinishReasonMessage(reason: AbnormalFinishReason): String {

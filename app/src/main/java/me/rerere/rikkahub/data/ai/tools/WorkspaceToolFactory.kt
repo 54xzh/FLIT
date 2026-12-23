@@ -450,6 +450,7 @@ class WorkspaceToolFactory(
                 )
             },
             requiresUserApproval = requiresApproval,
+            isConcurrencySafe = true,
             execute = { args ->
                 val obj = args.jsonObject
                 val hasExplicitPath = obj.containsKey("path") || obj.containsKey("dir") || obj.containsKey("directory")
@@ -577,6 +578,7 @@ class WorkspaceToolFactory(
                 )
             },
             requiresUserApproval = requiresApproval,
+            isConcurrencySafe = true,
             execute = { args ->
                 val obj = args.jsonObject
                 val rawPath = parseWorkspaceToolString(obj, "path", "file")
