@@ -38,6 +38,33 @@ data class MemoryRetrievalRow(
     val projectId: String?,
 )
 
+/** Lightweight core memory projection that omits the embedding payload and computes hasEmbedding in SQL. */
+data class MemoryProjectionRow(
+    val id: Int,
+    val content: String,
+    val type: Int,
+    val hasEmbedding: Boolean,
+    val embeddingModelId: String?,
+    val createdAt: Long,
+    val pinned: Boolean,
+    val projectId: String?,
+)
+
+/** Lightweight core memory projection for building memory summary sources without reading embeddings. */
+data class MemorySummarySourceRow(
+    val id: Int,
+    val content: String,
+    val createdAt: Long,
+    val updatedAt: Long?,
+)
+
+/** Minimal core memory metadata for reconciling pending summary changes without reading content or embeddings. */
+data class MemorySyncMetadataRow(
+    val id: Int,
+    val createdAt: Long,
+    val updatedAt: Long?,
+)
+
 @Dao
 interface MemoryDAO {
     @Query(
@@ -148,6 +175,213 @@ interface MemoryDAO {
 
     @Query("SELECT * FROM memoryentity WHERE assistant_id = :assistantId ORDER BY created_at DESC LIMIT :limit")
     fun getRecentMemoriesOfAssistantFlow(assistantId: String, limit: Int): Flow<List<MemoryEntity>>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId AND (
+            (:projectId IS NOT NULL AND (project_id = :projectId OR (:readExternal = 1 AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1)))))
+            OR (:projectId IS NULL AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1)))
+        )
+        """
+    )
+    suspend fun getMemoryProjectionsInRetrievalScope(
+        assistantId: String,
+        projectId: String?,
+        readExternal: Boolean,
+    ): List<MemoryProjectionRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+          AND pinned = 1
+          AND (
+              (:projectId IS NOT NULL AND (project_id = :projectId OR (:readExternal = 1 AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1)))))
+              OR (:projectId IS NULL AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1)))
+          )
+        """
+    )
+    suspend fun getPinnedMemoryProjectionsInRetrievalScope(
+        assistantId: String,
+        projectId: String?,
+        readExternal: Boolean,
+    ): List<MemoryProjectionRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+        """
+    )
+    fun getMemoryProjectionsOfAssistantFlow(assistantId: String): Flow<List<MemoryProjectionRow>>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+        """
+    )
+    suspend fun getMemoryProjectionsOfAssistant(assistantId: String): List<MemoryProjectionRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId AND pinned = 1
+        ORDER BY created_at ASC, id ASC
+        """
+    )
+    suspend fun getPinnedMemoryProjectionsOfAssistant(assistantId: String): List<MemoryProjectionRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+        ORDER BY created_at DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getRecentMemoryProjectionsOfAssistant(assistantId: String, limit: Int): List<MemoryProjectionRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            type AS type,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            created_at AS createdAt,
+            pinned AS pinned,
+            project_id AS projectId
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+        ORDER BY created_at DESC
+        LIMIT :limit
+        """
+    )
+    fun getRecentMemoryProjectionsOfAssistantFlow(assistantId: String, limit: Int): Flow<List<MemoryProjectionRow>>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM memoryentity
+        WHERE assistant_id = :assistantId
+          AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1))
+        """
+    )
+    suspend fun getExposedMemoryCountOfAssistant(assistantId: String): Int
+
+    @Query("SELECT COUNT(*) FROM memoryentity WHERE assistant_id = :assistantId AND project_id = :projectId")
+    suspend fun getMemoryCountOfProject(assistantId: String, projectId: String): Int
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            created_at AS createdAt,
+            updated_at AS updatedAt
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+          AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1))
+        """
+    )
+    suspend fun getExposedMemorySummarySourcesOfAssistant(assistantId: String): List<MemorySummarySourceRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            created_at AS createdAt,
+            updated_at AS updatedAt
+        FROM memoryentity
+        WHERE assistant_id = :assistantId AND project_id = :projectId
+        """
+    )
+    suspend fun getProjectMemorySummarySources(assistantId: String, projectId: String): List<MemorySummarySourceRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            created_at AS createdAt,
+            updated_at AS updatedAt
+        FROM memoryentity
+        WHERE assistant_id = :assistantId
+          AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1))
+        """
+    )
+    suspend fun getExposedMemorySyncMetadataOfAssistant(assistantId: String): List<MemorySyncMetadataRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            created_at AS createdAt,
+            updated_at AS updatedAt
+        FROM memoryentity
+        WHERE assistant_id = :assistantId AND project_id = :projectId
+        """
+    )
+    suspend fun getProjectMemorySyncMetadata(assistantId: String, projectId: String): List<MemorySyncMetadataRow>
+
+    @Query("SELECT id FROM memoryentity WHERE assistant_id = :assistantId")
+    suspend fun getMemoryIdsOfAssistant(assistantId: String): List<Int>
 
     @Query(
         """

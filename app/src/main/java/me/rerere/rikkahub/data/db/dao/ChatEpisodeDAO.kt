@@ -24,6 +24,33 @@ data class ChatEpisodeOverviewStats(
     val averageSignificance: Double?,
 )
 
+/** Lightweight episode projection that omits the embedding payload and computes hasEmbedding in SQL. */
+data class ChatEpisodeProjectionRow(
+    val id: Int,
+    val content: String,
+    val hasEmbedding: Boolean,
+    val embeddingModelId: String?,
+    val startTime: Long,
+    val endTime: Long,
+    val significance: Int,
+    val projectId: String?,
+)
+
+/** Lightweight episode projection for building memory summary sources without reading embeddings. */
+data class ChatEpisodeSummarySourceRow(
+    val id: Int,
+    val content: String,
+    val endTime: Long,
+    val updatedAt: Long?,
+)
+
+/** Minimal episode metadata for reconciling pending summary changes without reading content or embeddings. */
+data class ChatEpisodeSyncMetadataRow(
+    val id: Int,
+    val endTime: Long,
+    val updatedAt: Long?,
+)
+
 @Dao
 interface ChatEpisodeDAO {
     @Query("SELECT * FROM ChatEpisodeEntity WHERE assistant_id = :assistantId ORDER BY end_time DESC")
@@ -67,6 +94,114 @@ interface ChatEpisodeDAO {
 
     @Query("SELECT * FROM ChatEpisodeEntity WHERE assistant_id = :assistantId ORDER BY end_time DESC")
     fun getEpisodesOfAssistantFlow(assistantId: String): Flow<List<ChatEpisodeEntity>>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            start_time AS startTime,
+            end_time AS endTime,
+            significance AS significance,
+            project_id AS projectId
+        FROM ChatEpisodeEntity
+        WHERE assistant_id = :assistantId
+        ORDER BY end_time DESC
+        """
+    )
+    fun getEpisodeProjectionsOfAssistantFlow(assistantId: String): Flow<List<ChatEpisodeProjectionRow>>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            embedding IS NOT NULL AS hasEmbedding,
+            embedding_model_id AS embeddingModelId,
+            start_time AS startTime,
+            end_time AS endTime,
+            significance AS significance,
+            project_id AS projectId
+        FROM ChatEpisodeEntity
+        WHERE assistant_id = :assistantId
+        ORDER BY end_time DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getRecentEpisodeProjectionsOfAssistant(assistantId: String, limit: Int): List<ChatEpisodeProjectionRow>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM ChatEpisodeEntity
+        WHERE assistant_id = :assistantId
+          AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1))
+        """
+    )
+    suspend fun getExposedEpisodeCountOfAssistant(assistantId: String): Int
+
+    @Query("SELECT COUNT(*) FROM chatepisodeentity WHERE assistant_id = :assistantId AND project_id = :projectId")
+    suspend fun getEpisodeCountOfProject(assistantId: String, projectId: String): Int
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            end_time AS endTime,
+            updated_at AS updatedAt
+        FROM ChatEpisodeEntity
+        WHERE assistant_id = :assistantId
+          AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1))
+        ORDER BY end_time DESC
+        """
+    )
+    suspend fun getExposedEpisodeSummarySourcesOfAssistant(assistantId: String): List<ChatEpisodeSummarySourceRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            content AS content,
+            end_time AS endTime,
+            updated_at AS updatedAt
+        FROM chatepisodeentity
+        WHERE assistant_id = :assistantId AND project_id = :projectId
+        ORDER BY end_time DESC
+        """
+    )
+    suspend fun getProjectEpisodeSummarySources(assistantId: String, projectId: String): List<ChatEpisodeSummarySourceRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            end_time AS endTime,
+            updated_at AS updatedAt
+        FROM ChatEpisodeEntity
+        WHERE assistant_id = :assistantId
+          AND (project_id IS NULL OR project_id IN (SELECT id FROM projects WHERE expose_to_external = 1))
+        ORDER BY end_time DESC
+        """
+    )
+    suspend fun getExposedEpisodeSyncMetadataOfAssistant(assistantId: String): List<ChatEpisodeSyncMetadataRow>
+
+    @Query(
+        """
+        SELECT
+            id AS id,
+            end_time AS endTime,
+            updated_at AS updatedAt
+        FROM chatepisodeentity
+        WHERE assistant_id = :assistantId AND project_id = :projectId
+        ORDER BY end_time DESC
+        """
+    )
+    suspend fun getProjectEpisodeSyncMetadata(assistantId: String, projectId: String): List<ChatEpisodeSyncMetadataRow>
+
+    @Query("SELECT id FROM ChatEpisodeEntity WHERE assistant_id = :assistantId ORDER BY end_time DESC")
+    suspend fun getEpisodeIdsOfAssistant(assistantId: String): List<Int>
 
     @Query(
         """
